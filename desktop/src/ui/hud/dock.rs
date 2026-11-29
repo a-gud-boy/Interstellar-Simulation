@@ -7,9 +7,9 @@ use egui::{
 use crate::sims::{HudMetadata, SimTheme, Simulation};
 use crate::ui::HudAction;
 use crate::ui::theme::{
-    HUD_PAD, build_glass_shapes, draw_camera_icon, draw_eye_icon, draw_orbit_icon, draw_pause_icon,
-    draw_pill_button, draw_play_icon, draw_reset_icon, draw_swap_icon, semibold_family,
-    tracked_job, with_alpha,
+    HUD_PAD, INST_BG_HOVER, build_glass_shapes, draw_camera_icon, draw_eye_icon, draw_orbit_icon,
+    draw_pause_icon, draw_pill_button, draw_play_icon, draw_reset_icon, draw_swap_icon,
+    semibold_family, tracked_job, with_alpha,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -60,11 +60,15 @@ pub(crate) fn draw_bottom_dock(
                             }
 
                             let (fill, border, text_c) = if is_act {
-                                (theme.accent_soft, theme.accent_border, theme.accent_bright)
+                                (
+                                    with_alpha(theme.accent, 34),
+                                    theme.accent_border,
+                                    theme.accent_bright,
+                                )
                             } else if resp.hovered() {
                                 (
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                                    Color32::TRANSPARENT,
+                                    INST_BG_HOVER,
+                                    Color32::from_rgba_unmultiplied(235, 240, 248, 36),
                                     theme.text_primary,
                                 )
                             } else {
@@ -77,11 +81,20 @@ pub(crate) fn draw_bottom_dock(
 
                             ui.painter().rect(
                                 rect,
-                                CornerRadius::same(15),
+                                CornerRadius::same(3),
                                 fill,
                                 Stroke::new(1.0, border),
                                 StrokeKind::Inside,
                             );
+
+                            if is_act {
+                                let bar = Rect::from_min_max(
+                                    Pos2::new(rect.left() + 1.0, (rect.bottom() - 2.0).max(rect.top())),
+                                    Pos2::new(rect.right() - 1.0, rect.bottom()),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar, CornerRadius::ZERO, theme.accent);
+                            }
 
                             let k_rect = Rect::from_center_size(
                                 Pos2::new(rect.left() + 9.0 + k_w * 0.5, rect.center().y),
@@ -89,14 +102,14 @@ pub(crate) fn draw_bottom_dock(
                             );
                             ui.painter().rect(
                                 k_rect,
-                                CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(235, 240, 248, 12),
                                 Stroke::new(
                                     1.0,
                                     if is_act {
                                         with_alpha(theme.accent, 110)
                                     } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                                        Color32::from_rgba_unmultiplied(235, 240, 248, 36)
                                     },
                                 ),
                                 StrokeKind::Inside,
@@ -270,7 +283,7 @@ pub(crate) fn draw_bottom_dock(
                 bg_slot,
                 build_glass_shapes(
                     dock.response.rect,
-                    20.0,
+                    4.0,
                     screen_size,
                     glass_tex_id,
                     theme.glass_bg,

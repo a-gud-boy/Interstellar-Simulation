@@ -10,7 +10,8 @@ use crate::renderer::SharedGpuAssets;
 use crate::sims::registry::registry_entry;
 use crate::sims::{SimId, SimTheme, Simulation};
 use crate::ui::theme::{
-    apply_dark_widget_visuals, draw_close_icon, paint_glass_panel, semibold_family, tracked_job,
+    INST_BG_ELEVATED, apply_dark_widget_visuals, display_family, draw_close_icon,
+    paint_glass_panel, paint_top_accent_rule, semibold_family, tracked_job,
 };
 use crate::ui::{HudAction, HudState};
 
@@ -139,8 +140,8 @@ fn draw_keycap_grid(ui: &mut egui::Ui, rows: &[(&str, &str)], inner_w: f32, them
                 let (r, _) = ui.allocate_exact_size(Vec2::new(col_w, 32.0), Sense::hover());
                 ui.painter().rect(
                     r,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 9),
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(235, 240, 248, 8),
                     Stroke::new(1.0, theme.glass_border),
                     StrokeKind::Inside,
                 );
@@ -158,8 +159,8 @@ fn draw_keycap_grid(ui: &mut egui::Ui, rows: &[(&str, &str)], inner_w: f32, them
                 );
                 ui.painter().rect(
                     k_rect,
-                    CornerRadius::same(5),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(8, 9, 12, 180),
                     Stroke::new(1.0, theme.glass_border_strong),
                     StrokeKind::Inside,
                 );
@@ -236,17 +237,18 @@ pub(crate) fn draw_help_modal(
             paint_glass_panel(
                 ui.painter(),
                 dlg_rect,
-                16.0,
+                4.0,
                 screen_size,
                 glass_tex_id,
-                Color32::from_rgba_unmultiplied(11, 14, 24, 240),
+                INST_BG_ELEVATED,
                 theme.glass_border_strong,
             );
+            paint_top_accent_rule(ui.painter(), dlg_rect, theme.accent);
 
             egui::Frame::NONE
-                .inner_margin(Margin::symmetric(18, 14))
+                .inner_margin(Margin::symmetric(20, 16))
                 .show(ui, |ui| {
-                    let inner_w = (dlg_w - 36.0).max(240.0);
+                    let inner_w = (dlg_w - 40.0).max(240.0);
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
@@ -256,43 +258,33 @@ pub(crate) fn draw_help_modal(
                         ui.set_width(inner_w);
                         ui.vertical(|ui| {
                             ui.set_max_width(inner_w - 40.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.label(tracked_job(
-                                &format!(
-                                    "HELP & FLIGHT MANUAL · {} / 09 · {}",
-                                    entry.index,
-                                    entry.category_label.to_ascii_uppercase()
-                                ),
-                                FontId::monospace(10.0),
-                                theme.accent_bright,
-                                1.0,
-                            ));
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(
-                                egui::RichText::new(entry.title)
-                                    .size(18.0)
-                                    .family(semibold_family())
+                                egui::RichText::new(entry.title.replace(" — ", " · "))
+                                    .size(20.0)
+                                    .family(display_family())
                                     .color(theme.text_primary),
                             );
                             ui.label(
                                 egui::RichText::new(entry.tagline)
-                                    .size(12.0)
+                                    .size(12.2)
                                     .color(theme.text_secondary),
                             );
 
                             // Equation ribbon
                             egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                                .fill(Color32::from_rgba_unmultiplied(235, 240, 248, 8))
                                 .stroke(Stroke::new(1.0, theme.glass_border))
-                                .corner_radius(CornerRadius::same(7))
+                                .corner_radius(CornerRadius::same(3))
                                 .inner_margin(Margin::symmetric(9, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         ui.label(tracked_job(
-                                            "METRIC",
-                                            FontId::monospace(9.5),
+                                            "Metric",
+                                            FontId::new(10.0, semibold_family()),
                                             theme.text_muted,
-                                            0.9,
+                                            0.1,
                                         ));
                                         ui.label(
                                             egui::RichText::new(entry.equation)
@@ -306,18 +298,18 @@ pub(crate) fn draw_help_modal(
 
                         ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
                             let (c_rect, c_resp) =
-                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                             if c_resp.hovered() {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
                             ui.painter().rect(
                                 c_rect,
-                                CornerRadius::same(8),
+                                CornerRadius::same(3),
                                 Color32::from_rgba_unmultiplied(
-                                    255,
-                                    255,
-                                    255,
-                                    if c_resp.hovered() { 30 } else { 13 },
+                                    235,
+                                    240,
+                                    248,
+                                    if c_resp.hovered() { 26 } else { 10 },
                                 ),
                                 Stroke::new(1.0, theme.glass_border),
                                 StrokeKind::Inside,
@@ -354,20 +346,20 @@ pub(crate) fn draw_help_modal(
                                 (theme.accent_soft, theme.accent_border, theme.accent_bright)
                             } else if t_resp.hovered() {
                                 (
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                                    Color32::from_rgba_unmultiplied(235, 240, 248, 16),
                                     Color32::TRANSPARENT,
                                     theme.text_primary,
                                 )
                             } else {
                                 (
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 6),
+                                    Color32::from_rgba_unmultiplied(235, 240, 248, 6),
                                     Color32::TRANSPARENT,
                                     theme.text_secondary,
                                 )
                             };
                             ui.painter().rect(
                                 t_rect,
-                                CornerRadius::same(8),
+                                CornerRadius::same(3),
                                 bg,
                                 Stroke::new(1.0, border),
                                 StrokeKind::Inside,
@@ -422,16 +414,15 @@ pub(crate) fn draw_help_modal(
                                             egui::Frame::NONE
                                                 .fill(theme.accent_soft)
                                                 .stroke(Stroke::new(1.0, theme.accent_border))
-                                                .corner_radius(CornerRadius::same(10))
+                                                .corner_radius(CornerRadius::same(3))
                                                 .inner_margin(Margin::symmetric(12, 9))
                                                 .show(ui, |ui| {
                                                     ui.set_min_width(inner_w - 24.0);
                                                     ui.label(tracked_job(
-                                                        &sim_signature_title(sim.id())
-                                                            .to_ascii_uppercase(),
-                                                        FontId::new(10.2, semibold_family()),
+                                                        sim_signature_title(sim.id()),
+                                                        FontId::new(11.5, semibold_family()),
                                                         theme.accent_bright,
-                                                        0.9,
+                                                        0.1,
                                                     ));
                                                     ui.add_space(3.0);
                                                     ui.label(
@@ -443,10 +434,10 @@ pub(crate) fn draw_help_modal(
 
                                             ui.add_space(10.0);
                                             ui.label(tracked_job(
-                                                "CAMERA & NAVIGATION",
-                                                FontId::new(10.2, semibold_family()),
+                                                "Camera & navigation",
+                                                FontId::new(11.0, semibold_family()),
                                                 theme.text_muted,
-                                                1.0,
+                                                0.1,
                                             ));
                                             ui.add_space(6.0);
                                             draw_keycap_grid(
@@ -458,10 +449,10 @@ pub(crate) fn draw_help_modal(
 
                                             ui.add_space(6.0);
                                             ui.label(tracked_job(
-                                                "UNIVERSAL OBSERVATORY SHORTCUTS",
-                                                FontId::new(10.2, semibold_family()),
+                                                "Universal Observatory shortcuts",
+                                                FontId::new(11.0, semibold_family()),
                                                 theme.text_muted,
-                                                1.0,
+                                                0.1,
                                             ));
                                             ui.add_space(6.0);
                                             draw_keycap_grid(
@@ -490,24 +481,24 @@ pub(crate) fn draw_help_modal(
                                                     );
                                                     ui.painter().rect(
                                                         s_rect,
-                                                        CornerRadius::same(8),
+                                                        CornerRadius::same(3),
                                                         Color32::from_rgba_unmultiplied(
-                                                            255, 255, 255, 9,
+                                                            235, 240, 248, 8,
                                                         ),
                                                         Stroke::new(1.0, theme.glass_border),
                                                         StrokeKind::Inside,
                                                     );
                                                     let lg = ui.painter().layout_job(tracked_job(
-                                                        &lbl.to_ascii_uppercase(),
-                                                        FontId::monospace(9.3),
+                                                        lbl,
+                                                        FontId::new(10.0, semibold_family()),
                                                         theme.text_muted,
-                                                        0.8,
+                                                        0.1,
                                                     ));
                                                     let vg = ui.painter().layout_job(tracked_job(
                                                         val,
                                                         FontId::new(11.8, semibold_family()),
                                                         theme.text_primary,
-                                                        0.1,
+                                                        0.05,
                                                     ));
                                                     ui.painter().galley(
                                                         Pos2::new(
@@ -520,7 +511,7 @@ pub(crate) fn draw_help_modal(
                                                     ui.painter().galley(
                                                         Pos2::new(
                                                             s_rect.left() + 10.0,
-                                                            s_rect.top() + 21.0,
+                                                            s_rect.top() + 22.0,
                                                         ),
                                                         vg,
                                                         theme.text_primary,
@@ -531,10 +522,10 @@ pub(crate) fn draw_help_modal(
                                             ui.add_space(10.0);
                                             ui.horizontal(|ui| {
                                                 ui.label(tracked_job(
-                                                    "CURATED PHYSICS PRESETS",
-                                                    FontId::new(10.2, semibold_family()),
+                                                    "Presets",
+                                                    FontId::new(11.0, semibold_family()),
                                                     theme.text_muted,
-                                                    1.0,
+                                                    0.1,
                                                 ));
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(Align::Center),
@@ -580,14 +571,14 @@ pub(crate) fn draw_help_modal(
                                                         } else {
                                                             (
                                                                 Color32::from_rgba_unmultiplied(
-                                                                    255, 255, 255, 9,
+                                                                    235, 240, 248, 8,
                                                                 ),
                                                                 theme.glass_border,
                                                             )
                                                         };
                                                         ui.painter().rect(
                                                             p_rect,
-                                                            CornerRadius::same(8),
+                                                            CornerRadius::same(3),
                                                             bg,
                                                             Stroke::new(1.0, border),
                                                             StrokeKind::Inside,
@@ -602,9 +593,9 @@ pub(crate) fn draw_help_modal(
                                                         );
                                                         ui.painter().rect(
                                                             k_rect,
-                                                            CornerRadius::same(4),
+                                                            CornerRadius::same(2),
                                                             Color32::from_rgba_unmultiplied(
-                                                                255, 255, 255, 13,
+                                                                235, 240, 248, 12,
                                                             ),
                                                             Stroke::new(
                                                                 1.0,
@@ -648,54 +639,13 @@ pub(crate) fn draw_help_modal(
                                                                     semibold_family(),
                                                                 ),
                                                                 title_col,
-                                                                0.1,
+                                                                0.05,
                                                             ));
                                                         ui.painter().galley(
                                                             Pos2::new(title_x, p_rect.top() + 8.0),
                                                             ng,
                                                             title_col,
                                                         );
-
-                                                        if is_act {
-                                                            let tag_g = ui.painter().layout_job(
-                                                                tracked_job(
-                                                                    "ACTIVE",
-                                                                    FontId::new(
-                                                                        9.0,
-                                                                        semibold_family(),
-                                                                    ),
-                                                                    theme.accent_bright,
-                                                                    0.5,
-                                                                ),
-                                                            );
-                                                            let tw = tag_g.size().x + 10.0;
-                                                            let tag_rect = Rect::from_min_size(
-                                                                Pos2::new(
-                                                                    p_rect.right() - tw - 8.0,
-                                                                    p_rect.top() + 7.5,
-                                                                ),
-                                                                Vec2::new(tw, 15.0),
-                                                            );
-                                                            ui.painter().rect(
-                                                                tag_rect,
-                                                                CornerRadius::same(7),
-                                                                theme.accent_soft,
-                                                                Stroke::new(
-                                                                    1.0,
-                                                                    theme.accent_border,
-                                                                ),
-                                                                StrokeKind::Inside,
-                                                            );
-                                                            ui.painter().galley(
-                                                                Pos2::new(
-                                                                    tag_rect.left() + 5.0,
-                                                                    tag_rect.center().y
-                                                                        - tag_g.size().y * 0.5,
-                                                                ),
-                                                                tag_g,
-                                                                theme.accent_bright,
-                                                            );
-                                                        }
 
                                                         let mut d_job = LayoutJob::simple(
                                                             (*p_desc).to_string(),
@@ -753,9 +703,9 @@ pub(crate) fn draw_help_modal(
                                                         );
                                                         ui.painter().rect(
                                                             t_rect,
-                                                            CornerRadius::same(8),
+                                                            CornerRadius::same(3),
                                                             Color32::from_rgba_unmultiplied(
-                                                                255, 255, 255, 9,
+                                                                235, 240, 248, 8,
                                                             ),
                                                             Stroke::new(1.0, theme.glass_border),
                                                             StrokeKind::Inside,
@@ -802,10 +752,10 @@ pub(crate) fn draw_help_modal(
 
                                             ui.add_space(6.0);
                                             ui.label(tracked_job(
-                                                "QUICK ACTIONS",
-                                                FontId::new(10.2, semibold_family()),
+                                                "Quick actions",
+                                                FontId::new(11.0, semibold_family()),
                                                 theme.text_muted,
-                                                1.0,
+                                                0.1,
                                             ));
                                             ui.add_space(6.0);
 
@@ -948,7 +898,7 @@ fn draw_help_action_btn(
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(3),
         bg,
         Stroke::new(1.0, border),
         StrokeKind::Inside,

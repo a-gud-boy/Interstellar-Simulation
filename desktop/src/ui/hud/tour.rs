@@ -7,8 +7,8 @@ use egui::{
 
 use crate::sims::{SimId, SimTheme};
 use crate::ui::theme::{
-    HUD_PAD, build_glass_shapes, draw_badge, draw_close_icon, semibold_family, tracked_job,
-    with_alpha,
+    HUD_PAD, INST_BG, INST_BG_HOVER, build_glass_shapes, display_family, draw_badge,
+    draw_close_icon, paint_top_accent_rule, semibold_family, tracked_job, with_alpha,
 };
 use crate::ui::tour_data::preset_tour;
 use crate::ui::{HudAction, HudState};
@@ -77,44 +77,46 @@ pub(crate) fn draw_physics_tour(
 
                 let (fill, border) = if is_active {
                     (
-                        Color32::from_rgba_unmultiplied(15, 22, 36, 236),
+                        INST_BG_HOVER,
                         theme.accent_border,
                     )
                 } else if resp.hovered() {
                     (
-                        Color32::from_rgba_unmultiplied(15, 22, 36, 220),
+                        INST_BG_HOVER,
                         theme.glass_border_strong,
                     )
                 } else {
                     (
-                        Color32::from_rgba_unmultiplied(9, 13, 22, 200),
+                        INST_BG,
                         theme.glass_border,
                     )
                 };
 
                 ui.painter().rect(
                     pill_rect,
-                    CornerRadius::same(13),
+                    CornerRadius::same(3),
                     fill,
                     Stroke::new(1.0, border),
                     StrokeKind::Inside,
                 );
 
-                let num_c = Pos2::new(pill_rect.left() + 13.0, pill_rect.center().y);
+                let num_rect = Rect::from_center_size(
+                    Pos2::new(pill_rect.left() + 13.0, pill_rect.center().y),
+                    Vec2::splat(18.0),
+                );
                 if is_active {
                     ui.painter()
-                        .circle_stroke(num_c, 12.0, Stroke::new(1.2, theme.accent_border));
-                    ui.painter().circle_filled(num_c, 9.5, theme.accent);
+                        .rect_filled(num_rect, CornerRadius::same(2), theme.accent);
                 } else {
-                    ui.painter().circle_filled(
-                        num_c,
-                        9.5,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                    ui.painter().rect_filled(
+                        num_rect,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(235, 240, 248, 22),
                     );
                 }
 
                 let num_fg = if is_active {
-                    Color32::from_rgb(6, 9, 17)
+                    Color32::from_rgb(8, 9, 12)
                 } else {
                     theme.text_primary
                 };
@@ -127,8 +129,8 @@ pub(crate) fn draw_physics_tour(
                 ));
                 ui.painter().galley(
                     Pos2::new(
-                        num_c.x - num_g.size().x * 0.5,
-                        num_c.y - num_g.size().y * 0.5,
+                        num_rect.center().x - num_g.size().x * 0.5,
+                        num_rect.center().y - num_g.size().y * 0.5,
                     ),
                     num_g,
                     num_fg,
@@ -203,18 +205,18 @@ pub(crate) fn draw_physics_tour(
                                 ui.set_max_width((content_w - 32.0).max(120.0));
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 let ey_text =
-                                    format!("PHYSICS TOUR · {} / {}", active_idx + 1, count);
+                                    format!("Physics tour · {} / {}", active_idx + 1, count);
                                 ui.label(tracked_job(
                                     &ey_text,
-                                    FontId::new(10.0, semibold_family()),
+                                    FontId::new(10.5, semibold_family()),
                                     theme.accent_bright,
-                                    1.0,
+                                    0.15,
                                 ));
                                 let mut h_job = tracked_job(
                                     tour.headline,
-                                    FontId::new(13.5, semibold_family()),
+                                    FontId::new(15.0, display_family()),
                                     theme.text_primary,
-                                    0.1,
+                                    0.0,
                                 );
                                 h_job.wrap.max_width = (content_w - 34.0).max(120.0);
                                 ui.label(h_job);
@@ -228,12 +230,12 @@ pub(crate) fn draw_physics_tour(
                                 }
                                 ui.painter().rect(
                                     c_rect,
-                                    CornerRadius::same(7),
+                                    CornerRadius::same(3),
                                     Color32::from_rgba_unmultiplied(
-                                        255,
-                                        255,
-                                        255,
-                                        if c_resp.hovered() { 28 } else { 14 },
+                                        235,
+                                        240,
+                                        248,
+                                        if c_resp.hovered() { 26 } else { 10 },
                                     ),
                                     Stroke::new(1.0, theme.glass_border),
                                     StrokeKind::Inside,
@@ -268,8 +270,8 @@ pub(crate) fn draw_physics_tour(
                         );
                         ui.painter().rect(
                             f_rect,
-                            CornerRadius::same(6),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(235, 240, 248, 8),
                             Stroke::new(1.0, theme.glass_border),
                             StrokeKind::Inside,
                         );
@@ -338,13 +340,13 @@ pub(crate) fn draw_physics_tour(
                             callout_bg,
                             Shape::rect_filled(
                                 c_inner.response.rect,
-                                CornerRadius::same(8),
-                                with_alpha(theme.accent, 34),
+                                CornerRadius::same(3),
+                                with_alpha(theme.accent, 26),
                             ),
                         );
                         ui.painter().rect_stroke(
                             c_inner.response.rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(3),
                             Stroke::new(1.0, theme.accent_border),
                             StrokeKind::Inside,
                         );
@@ -365,11 +367,11 @@ pub(crate) fn draw_physics_tour(
                                 }
                                 ui.painter().rect(
                                     d_rect,
-                                    CornerRadius::same(11),
+                                    CornerRadius::same(2),
                                     if is_cur {
                                         theme.accent_soft
                                     } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+                                        Color32::from_rgba_unmultiplied(235, 240, 248, 10)
                                     },
                                     Stroke::new(
                                         1.0,
@@ -420,13 +422,14 @@ pub(crate) fn draw_physics_tour(
                 bg_slot,
                 build_glass_shapes(
                     inner.response.rect,
-                    12.0,
+                    4.0,
                     screen_size,
                     glass_tex_id,
                     theme.glass_bg_elevated,
                     theme.glass_border,
                 ),
             );
+            paint_top_accent_rule(ui.painter(), inner.response.rect, theme.accent);
         });
 }
 
@@ -444,8 +447,8 @@ fn draw_step_btn(ui: &mut egui::Ui, label: &str, theme: &SimTheme) -> egui::Resp
     }
     ui.painter().rect(
         rect,
-        CornerRadius::same(13),
-        Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 26 } else { 14 }),
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(235, 240, 248, if resp.hovered() { 24 } else { 10 }),
         Stroke::new(
             1.0,
             if resp.hovered() {
@@ -526,7 +529,7 @@ pub(crate) fn draw_recording_pill(
                             }
                             ui.painter().rect(
                                 s_rect,
-                                CornerRadius::same(10),
+                                CornerRadius::same(2),
                                 Color32::from_rgba_unmultiplied(239, 68, 68, 70),
                                 Stroke::new(
                                     1.0,
@@ -555,10 +558,10 @@ pub(crate) fn draw_recording_pill(
                 bg_slot,
                 build_glass_shapes(
                     inner.response.rect,
-                    16.0,
+                    3.0,
                     screen_size,
                     glass_tex_id,
-                    Color32::from_rgba_unmultiplied(24, 10, 14, 215),
+                    Color32::from_rgba_unmultiplied(24, 10, 14, 226),
                     Color32::from_rgba_unmultiplied(248, 113, 113, 170),
                 ),
             );

@@ -2,7 +2,7 @@ use egui::epaint::{CornerRadius, StrokeKind};
 use egui::{Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::sims::{SimTheme, Simulation};
-use crate::ui::theme::{apply_dark_widget_visuals, semibold_family, tracked_job, with_alpha};
+use crate::ui::theme::{apply_dark_widget_visuals, semibold_family, tracked_job};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_custom_slider(
@@ -59,9 +59,9 @@ pub(super) fn draw_custom_slider(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let thumb_r = 6.5_f32;
-    let span_x0 = hit_rect.left() + thumb_r;
-    let span_x1 = (hit_rect.right() - thumb_r).max(span_x0 + 1.0);
+    let thumb_half_w = 4.0_f32;
+    let span_x0 = hit_rect.left() + thumb_half_w;
+    let span_x1 = (hit_rect.right() - thumb_half_w).max(span_x0 + 1.0);
     let mut changed_reset = None;
 
     if (resp.clicked() || resp.dragged())
@@ -86,28 +86,31 @@ pub(super) fn draw_custom_slider(
     let cy = hit_rect.center().y;
 
     let track_rect = Rect::from_min_max(
-        Pos2::new(hit_rect.left(), cy - 2.0),
-        Pos2::new(hit_rect.right(), cy + 2.0),
+        Pos2::new(hit_rect.left(), cy - 1.0),
+        Pos2::new(hit_rect.right(), cy + 1.0),
     );
     ui.painter()
-        .rect_filled(track_rect, CornerRadius::same(2), theme.slider_track);
+        .rect_filled(track_rect, CornerRadius::same(1), theme.slider_track);
 
     let fill_rect = Rect::from_min_max(
-        Pos2::new(hit_rect.left(), cy - 2.0),
-        Pos2::new(thumb_x.max(hit_rect.left()), cy + 2.0),
+        Pos2::new(hit_rect.left(), cy - 1.0),
+        Pos2::new(thumb_x.max(hit_rect.left()), cy + 1.0),
     );
     ui.painter()
-        .rect_filled(fill_rect, CornerRadius::same(2), theme.accent);
+        .rect_filled(fill_rect, CornerRadius::same(1), theme.accent);
 
-    if resp.hovered() || resp.dragged() {
-        ui.painter()
-            .circle_filled(Pos2::new(thumb_x, cy), 9.5, with_alpha(theme.accent, 68));
-    }
-    ui.painter().circle(
-        Pos2::new(thumb_x, cy),
-        thumb_r,
-        Color32::from_rgb(0xf8, 0xfa, 0xfc),
-        Stroke::new(1.5, theme.accent),
+    let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(8.0, 14.0));
+    let thumb_stroke = if resp.hovered() || resp.dragged() {
+        Stroke::new(1.5, theme.accent)
+    } else {
+        Stroke::new(1.0, Color32::from_rgb(0x08, 0x09, 0x0c))
+    };
+    ui.painter().rect(
+        thumb_rect,
+        CornerRadius::same(2),
+        Color32::from_rgb(0xf2, 0xf5, 0xfa),
+        thumb_stroke,
+        StrokeKind::Inside,
     );
 
     if let Some([h0, h1]) = hints {
@@ -158,8 +161,8 @@ pub(super) fn draw_segmented_control(
     let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
     ui.painter().rect(
         outer_rect,
-        CornerRadius::same(8),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(235, 240, 248, 8),
         Stroke::new(1.0, theme.glass_border),
         StrokeKind::Inside,
     );
@@ -205,7 +208,7 @@ pub(super) fn draw_segmented_control(
 
         ui.painter().rect(
             btn_rect,
-            CornerRadius::same(6),
+            CornerRadius::same(2),
             fill,
             Stroke::new(1.0, border),
             StrokeKind::Inside,

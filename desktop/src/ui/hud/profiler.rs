@@ -7,7 +7,10 @@ use egui::{
 use crate::renderer::profiler::PassTimingsSnapshot;
 use crate::sims::SimTheme;
 use crate::ui::HudAction;
-use crate::ui::theme::{HUD_PAD, paint_glass_panel, semibold_family, tracked_job, with_alpha};
+use crate::ui::theme::{
+    HUD_PAD, INST_BG_HOVER, display_family, draw_close_icon, paint_glass_panel,
+    paint_top_accent_rule, tracked_job, with_alpha,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_gpu_profiler_card(
@@ -33,12 +36,13 @@ pub(crate) fn draw_gpu_profiler_card(
             paint_glass_panel(
                 ui.painter(),
                 rect,
-                12.0,
+                4.0,
                 screen_size,
                 glass_tex_id,
                 theme.glass_bg_elevated,
                 theme.glass_border_strong,
             );
+            paint_top_accent_rule(ui.painter(), rect, theme.accent);
 
             let p = ui.painter();
             let left = rect.left() + 12.0;
@@ -46,12 +50,12 @@ pub(crate) fn draw_gpu_profiler_card(
             let mut y = rect.top() + 10.0;
 
             let title = p.layout_job(tracked_job(
-                "GPU PASS PROFILER",
-                FontId::new(9.5, semibold_family()),
-                theme.accent_bright,
-                1.3,
+                "GPU profiler",
+                FontId::new(11.5, display_family()),
+                theme.text_primary,
+                0.0,
             ));
-            p.galley(Pos2::new(left, y), title, theme.accent_bright);
+            p.galley(Pos2::new(left, y), title, theme.text_primary);
 
             let total_text = format!("{:.2} ms", snap.total_ms);
             let total_g = p.layout_job(tracked_job(
@@ -61,56 +65,42 @@ pub(crate) fn draw_gpu_profiler_card(
                 0.0,
             ));
             p.galley(
-                Pos2::new(right - 24.0 - total_g.size().x, y - 1.0),
+                Pos2::new(right - 26.0 - total_g.size().x, y - 0.5),
                 total_g,
                 theme.text_primary,
             );
 
             let close_rect =
-                Rect::from_center_size(Pos2::new(right - 8.0, y + 6.0), Vec2::new(18.0, 18.0));
+                Rect::from_center_size(Pos2::new(right - 9.0, y + 7.0), Vec2::new(18.0, 18.0));
             let close_resp = ui.interact(close_rect, Id::unique("gp_close_btn"), Sense::click());
             if close_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            p.circle_filled(
-                close_rect.center(),
-                8.5,
-                Color32::from_rgba_unmultiplied(
-                    255,
-                    255,
-                    255,
-                    if close_resp.hovered() { 34 } else { 14 },
-                ),
+            p.rect_filled(
+                close_rect,
+                CornerRadius::same(2),
+                if close_resp.hovered() {
+                    INST_BG_HOVER
+                } else {
+                    Color32::from_rgba_unmultiplied(235, 240, 248, 12)
+                },
             );
-            let xg = p.layout_job(tracked_job(
-                "×",
-                FontId::proportional(11.0),
-                theme.text_secondary,
-                0.0,
-            ));
-            p.galley(
-                Pos2::new(
-                    close_rect.center().x - xg.size().x * 0.5,
-                    close_rect.center().y - xg.size().y * 0.5,
-                ),
-                xg,
-                theme.text_secondary,
-            );
+            draw_close_icon(p, close_rect.center(), theme.text_secondary);
             if close_resp.clicked() {
                 actions.push(HudAction::ToggleProfiler);
             }
 
-            y += 14.0;
+            y += 16.0;
             let badge_txt = if snap.hardware_supported {
-                "WGPU · TIMESTAMP QUERY"
+                "wgpu timestamp query"
             } else {
-                "WGPU · CPU FALLBACK"
+                "wgpu CPU fallback"
             };
             let bg_g = p.layout_job(tracked_job(
                 badge_txt,
-                FontId::monospace(9.0),
+                FontId::proportional(10.0),
                 theme.text_muted,
-                0.3,
+                0.0,
             ));
             p.galley(Pos2::new(left, y), bg_g, theme.text_muted);
             y += 16.0;
@@ -142,12 +132,12 @@ pub(crate) fn draw_gpu_profiler_card(
 
                 let track = Rect::from_min_max(
                     Pos2::new(left + 78.0, y + 4.0),
-                    Pos2::new(right - 46.0, y + 9.0),
+                    Pos2::new(right - 46.0, y + 8.0),
                 );
                 p.rect_filled(
                     track,
-                    CornerRadius::same(3),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                    CornerRadius::same(1),
+                    Color32::from_rgba_unmultiplied(235, 240, 248, 20),
                 );
                 if snap.hardware_supported {
                     let frac = (val / denom).clamp(0.02, 1.0);
@@ -155,13 +145,13 @@ pub(crate) fn draw_gpu_profiler_card(
                         track.min,
                         Pos2::new(track.left() + track.width() * frac, track.max.y),
                     );
-                    p.rect_filled(fill, CornerRadius::same(3), col);
+                    p.rect_filled(fill, CornerRadius::same(1), col);
                 }
 
                 let ms_str = if snap.hardware_supported {
                     format!("{val:.2}")
                 } else {
-                    "—".to_string()
+                    "-".to_string()
                 };
                 let mg = p.layout_job(tracked_job(
                     &ms_str,

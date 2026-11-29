@@ -10,7 +10,38 @@ use super::{
     catalog_entry, dialog_surface, draw_accent_pill_button, draw_glass_pill_button, hairline,
     hairline_soft,
 };
-use crate::ui::theme::{draw_close_icon, semibold_family, tracked_job, with_alpha};
+use crate::ui::theme::{
+    display_family, draw_close_icon, paint_top_accent_rule, semibold_family, tracked_job,
+    with_alpha,
+};
+
+fn draw_square_close_button(ui: &mut egui::Ui) -> egui::Response {
+    let (c_rect, c_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if c_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    ui.painter().rect(
+        c_rect,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(
+            235,
+            240,
+            248,
+            if c_resp.hovered() { 26 } else { 10 },
+        ),
+        Stroke::new(
+            1.0,
+            if c_resp.hovered() {
+                hairline()
+            } else {
+                hairline_soft()
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    draw_close_icon(ui.painter(), c_rect.center(), TEXT_PRIMARY);
+    c_resp
+}
 
 pub(super) fn draw_dossier_modal(
     ctx: &Context,
@@ -33,15 +64,15 @@ pub(super) fn draw_dossier_modal(
             ui.painter().rect_filled(
                 bg_rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(2, 4, 9, 208),
+                Color32::from_rgba_unmultiplied(6, 7, 10, 212),
             );
             if bg_resp.clicked() {
                 state.inspect_sim = None;
             }
         });
 
-    let dlg_w = (screen.width() - 48.0).clamp(320.0, 660.0);
-    let dlg_h = (screen.height() - 56.0).clamp(320.0, 540.0);
+    let dlg_w = (screen.width() - 48.0).clamp(320.0, 680.0);
+    let dlg_h = (screen.height() - 48.0).clamp(320.0, 624.0);
     let dlg_rect = Rect::from_center_size(screen.center(), Vec2::new(dlg_w, dlg_h));
 
     Area::new(Id::unique("home_dossier_dialog"))
@@ -54,11 +85,12 @@ pub(super) fn draw_dossier_modal(
 
             ui.painter().rect(
                 dlg_rect,
-                CornerRadius::same(16),
+                CornerRadius::same(4),
                 dialog_surface(),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                Stroke::new(1.0, hairline()),
                 StrokeKind::Inside,
             );
+            paint_top_accent_rule(ui.painter(), dlg_rect, entry.accent);
 
             let mut close_now = false;
             egui::Frame::NONE
@@ -73,21 +105,10 @@ pub(super) fn draw_dossier_modal(
                         ui.set_width(inner_w);
                         ui.vertical(|ui| {
                             ui.set_max_width(inner_w - 40.0);
-                            ui.label(tracked_job(
-                                &format!(
-                                    "{} / 09 · {} · {}",
-                                    entry.index,
-                                    entry.category_label.to_uppercase(),
-                                    entry.metric_name.to_uppercase()
-                                ),
-                                FontId::new(10.0, egui::FontFamily::Monospace),
-                                entry.accent_bright,
-                                1.0,
-                            ));
                             ui.label(
-                                egui::RichText::new(entry.title)
-                                    .size(20.0)
-                                    .family(semibold_family())
+                                egui::RichText::new(entry.title.replace(" — ", " · "))
+                                    .size(22.0)
+                                    .family(display_family())
                                     .color(Color32::WHITE),
                             );
                             ui.label(
@@ -97,43 +118,26 @@ pub(super) fn draw_dossier_modal(
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
-                            let (c_rect, c_resp) =
-                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                            if c_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            ui.painter().circle(
-                                c_rect.center(),
-                                15.0,
-                                Color32::from_rgba_unmultiplied(
-                                    255,
-                                    255,
-                                    255,
-                                    if c_resp.hovered() { 32 } else { 14 },
-                                ),
-                                Stroke::new(1.0, hairline()),
-                            );
-                            draw_close_icon(ui.painter(), c_rect.center(), TEXT_PRIMARY);
-                            if c_resp.clicked() {
+                            if draw_square_close_button(ui).clicked() {
                                 close_now = true;
                             }
                         });
                     });
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     let sep = ui
                         .allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover())
                         .0;
                     ui.painter()
                         .rect_filled(sep, CornerRadius::ZERO, hairline_soft());
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
 
                     ScrollArea::vertical()
-                        .max_height((dlg_h - 178.0).max(160.0))
+                        .max_height((dlg_h - 156.0).max(160.0))
                         .show(ui, |ui| {
                             ui.set_min_width(inner_w);
                             ui.set_max_width(inner_w);
-                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.spacing_mut().item_spacing.y = 8.0;
                             ui.label(
                                 egui::RichText::new(entry.description)
                                     .size(13.0)
@@ -142,12 +146,12 @@ pub(super) fn draw_dossier_modal(
 
                             let half_w = (inner_w - 10.0) * 0.5;
 
-                            // Formulation & Signature control cards (fixed size + wrapped galley)
+                            // Metric equation & Special control cards
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                for (k, v, is_mono) in [
-                                    ("SPACETIME FORMULATION", entry.equation, true),
-                                    ("SIGNATURE CONTROL", entry.special_control, false),
+                                for (k, v) in [
+                                    ("Metric equation", entry.equation),
+                                    ("Primary control", entry.special_control),
                                 ] {
                                     let (m_rect, _) = ui.allocate_exact_size(
                                         Vec2::new(half_w, 58.0),
@@ -155,16 +159,16 @@ pub(super) fn draw_dossier_modal(
                                     );
                                     ui.painter().rect(
                                         m_rect,
-                                        CornerRadius::same(10),
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+                                        CornerRadius::same(3),
+                                        Color32::from_rgba_unmultiplied(235, 240, 248, 8),
                                         Stroke::new(1.0, hairline_soft()),
                                         StrokeKind::Inside,
                                     );
                                     let kg = ui.painter().layout_job(tracked_job(
                                         k,
-                                        FontId::new(9.5, egui::FontFamily::Monospace),
+                                        FontId::new(10.5, semibold_family()),
                                         TEXT_MUTED,
-                                        0.9,
+                                        0.1,
                                     ));
                                     ui.painter().galley(
                                         Pos2::new(m_rect.left() + 10.0, m_rect.top() + 8.0),
@@ -173,14 +177,7 @@ pub(super) fn draw_dossier_modal(
                                     );
                                     let mut v_job = LayoutJob::simple(
                                         v.to_string(),
-                                        FontId::new(
-                                            11.0,
-                                            if is_mono {
-                                                egui::FontFamily::Monospace
-                                            } else {
-                                                egui::FontFamily::Proportional
-                                            },
-                                        ),
+                                        FontId::new(11.5, egui::FontFamily::Proportional),
                                         TEXT_PRIMARY,
                                         half_w - 20.0,
                                     );
@@ -188,7 +185,48 @@ pub(super) fn draw_dossier_modal(
                                     v_job.wrap.break_anywhere = false;
                                     let vg = ui.painter().layout_job(v_job);
                                     ui.painter().galley(
-                                        Pos2::new(m_rect.left() + 10.0, m_rect.top() + 23.0),
+                                        Pos2::new(m_rect.left() + 10.0, m_rect.top() + 24.0),
+                                        vg,
+                                        TEXT_PRIMARY,
+                                    );
+                                }
+                            });
+
+                            // 3-column architectural specs strip
+                            let col3_w = (inner_w - 20.0) / 3.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                for (k, v) in entry.specs {
+                                    let (s_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(col3_w, 46.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect(
+                                        s_rect,
+                                        CornerRadius::same(3),
+                                        Color32::from_rgba_unmultiplied(235, 240, 248, 6),
+                                        Stroke::new(1.0, hairline_soft()),
+                                        StrokeKind::Inside,
+                                    );
+                                    let kg = ui.painter().layout_job(tracked_job(
+                                        k,
+                                        FontId::new(10.0, semibold_family()),
+                                        TEXT_MUTED,
+                                        0.1,
+                                    ));
+                                    let vg = ui.painter().layout_job(tracked_job(
+                                        v,
+                                        FontId::new(12.0, semibold_family()),
+                                        TEXT_PRIMARY,
+                                        0.0,
+                                    ));
+                                    ui.painter().galley(
+                                        Pos2::new(s_rect.left() + 10.0, s_rect.top() + 7.0),
+                                        kg,
+                                        TEXT_MUTED,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(s_rect.left() + 10.0, s_rect.top() + 23.0),
                                         vg,
                                         TEXT_PRIMARY,
                                     );
@@ -196,10 +234,10 @@ pub(super) fn draw_dossier_modal(
                             });
 
                             ui.label(tracked_job(
-                                "CURATED PHYSICS PRESETS (CLICK TO LAUNCH DIRECTLY)",
-                                FontId::new(10.0, egui::FontFamily::Monospace),
+                                "Presets (click to launch directly)",
+                                FontId::new(11.5, semibold_family()),
                                 TEXT_SECONDARY,
-                                0.8,
+                                0.1,
                             ));
 
                             for pair in entry.presets.chunks(2).enumerate() {
@@ -218,11 +256,11 @@ pub(super) fn draw_dossier_modal(
                                         }
                                         ui.painter().rect(
                                             p_rect,
-                                            CornerRadius::same(10),
+                                            CornerRadius::same(3),
                                             if p_resp.hovered() {
-                                                with_alpha(entry.accent, 26)
+                                                with_alpha(entry.accent, 24)
                                             } else {
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+                                                Color32::from_rgba_unmultiplied(235, 240, 248, 8)
                                             },
                                             Stroke::new(
                                                 1.0,
@@ -238,7 +276,7 @@ pub(super) fn draw_dossier_modal(
                                             p_name,
                                             FontId::new(12.0, semibold_family()),
                                             Color32::WHITE,
-                                            0.1,
+                                            0.05,
                                         ));
                                         ui.painter().galley(
                                             Pos2::new(p_rect.left() + 10.0, p_rect.top() + 8.0),
@@ -283,7 +321,7 @@ pub(super) fn draw_dossier_modal(
                             ui.spacing_mut().item_spacing.x = 10.0;
                             if draw_accent_pill_button(
                                 ui,
-                                "Enter Simulation  →",
+                                "Launch simulator  →",
                                 entry.accent,
                                 entry.accent_bright,
                                 34.0,
@@ -331,7 +369,7 @@ pub(super) fn draw_controls_modal(
             ui.painter().rect_filled(
                 bg_rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(2, 4, 9, 208),
+                Color32::from_rgba_unmultiplied(6, 7, 10, 212),
             );
             if bg_resp.clicked() {
                 state.controls_open = false;
@@ -352,17 +390,18 @@ pub(super) fn draw_controls_modal(
 
             ui.painter().rect(
                 dlg_rect,
-                CornerRadius::same(16),
+                CornerRadius::same(4),
                 dialog_surface(),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                Stroke::new(1.0, hairline()),
                 StrokeKind::Inside,
             );
+            paint_top_accent_rule(ui.painter(), dlg_rect, active.accent);
 
             let mut close_now = false;
             egui::Frame::NONE
-                .inner_margin(Margin::same(20))
+                .inner_margin(Margin::same(22))
                 .show(ui, |ui| {
-                    let inner_w = (dlg_w - 40.0).max(200.0);
+                    let inner_w = (dlg_w - 44.0).max(200.0);
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
 
@@ -370,46 +409,20 @@ pub(super) fn draw_controls_modal(
                         ui.set_width(inner_w);
                         ui.vertical(|ui| {
                             ui.set_max_width(inner_w - 40.0);
-                            ui.label(tracked_job(
-                                "INTERSTELLAR OBSERVATORY · FLIGHT REFERENCE",
-                                FontId::new(10.0, egui::FontFamily::Monospace),
-                                active.accent_bright,
-                                1.0,
-                            ));
                             ui.label(
-                                egui::RichText::new("Universal Controls & Hardware")
-                                    .size(20.0)
-                                    .family(semibold_family())
+                                egui::RichText::new("Flight controls and hardware")
+                                    .size(23.0)
+                                    .family(display_family())
                                     .color(Color32::WHITE),
                             );
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Active Native Backend: {adapter_label}"
-                                ))
-                                .size(12.0)
-                                .monospace()
-                                .color(CYAN_GPU),
+                                egui::RichText::new(format!("Native backend: {adapter_label}"))
+                                    .size(12.0)
+                                    .color(CYAN_GPU),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
-                            let (c_rect, c_resp) =
-                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                            if c_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            ui.painter().circle(
-                                c_rect.center(),
-                                15.0,
-                                Color32::from_rgba_unmultiplied(
-                                    255,
-                                    255,
-                                    255,
-                                    if c_resp.hovered() { 32 } else { 14 },
-                                ),
-                                Stroke::new(1.0, hairline()),
-                            );
-                            draw_close_icon(ui.painter(), c_rect.center(), TEXT_PRIMARY);
-                            if c_resp.clicked() {
+                            if draw_square_close_button(ui).clicked() {
                                 close_now = true;
                             }
                         });
@@ -427,23 +440,23 @@ pub(super) fn draw_controls_modal(
                         ("Drag", "Orbit observer camera"),
                         ("Scroll / W S", "Radial zoom / altitude"),
                         ("Right-Drag", "Camera tilt & roll"),
-                        ("1 – 6", "Load physics preset"),
-                        ("Space", "Pause / 128× cinema still"),
+                        ("1 - 6", "Load physics preset"),
+                        ("Space", "Pause / 128x cinema still"),
                         ("O", "Toggle orbital cruise"),
                         ("T", "Toggle special sim action"),
-                        ("C", "Open / close Controls drawer"),
-                        ("I", "Interactive Physics Tour"),
+                        ("C", "Open / close controls drawer"),
+                        ("I", "Interactive physics tour"),
                         ("V", "Cinema PNG sequence recorder"),
-                        ("G", "Live GPU Pass Profiler"),
+                        ("G", "Live GPU pass profiler"),
                         ("R", "Reset camera & accumulation"),
                         ("P", "Save PNG capture"),
                         ("H", "Hide / restore HUD overlay"),
-                        ("? / F1", "Open in-sim Help Menu"),
+                        ("? / F1", "Open in-sim help menu"),
                     ];
                     let half_w = (inner_w - 10.0) * 0.5;
                     ScrollArea::vertical()
                         .id_salt("home_controls_scroll")
-                        .max_height((dlg_h - 196.0).max(160.0))
+                        .max_height((dlg_h - 190.0).max(160.0))
                         .show(ui, |ui| {
                             ui.set_min_width(inner_w);
                             ui.set_max_width(inner_w);
@@ -457,16 +470,16 @@ pub(super) fn draw_controls_modal(
                                         );
                                         ui.painter().rect(
                                             k_rect,
-                                            CornerRadius::same(8),
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+                                            CornerRadius::same(3),
+                                            Color32::from_rgba_unmultiplied(235, 240, 248, 8),
                                             Stroke::new(1.0, hairline_soft()),
                                             StrokeKind::Inside,
                                         );
                                         let k_g = ui.painter().layout_job(tracked_job(
                                             key_txt,
-                                            FontId::new(10.5, egui::FontFamily::Monospace),
+                                            FontId::new(10.5, semibold_family()),
                                             active.accent_bright,
-                                            0.2,
+                                            0.1,
                                         ));
                                         let pill_w = k_g.size().x + 12.0;
                                         let pill_rect = Rect::from_min_size(
@@ -478,8 +491,8 @@ pub(super) fn draw_controls_modal(
                                         );
                                         ui.painter().rect(
                                             pill_rect,
-                                            CornerRadius::same(5),
-                                            Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+                                            CornerRadius::same(2),
+                                            Color32::from_rgba_unmultiplied(8, 9, 12, 180),
                                             Stroke::new(1.0, hairline()),
                                             StrokeKind::Inside,
                                         );
@@ -514,11 +527,10 @@ pub(super) fn draw_controls_modal(
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "CLI Launchers: ./launch.sh --desktop  ·  ./launch.sh --desktop --{}",
+                            "CLI launchers: ./launch.sh --desktop · ./launch.sh --desktop --{}",
                             active.sim.cli_name()
                         ))
                         .size(11.0)
-                        .monospace()
                         .color(TEXT_SECONDARY),
                     );
 

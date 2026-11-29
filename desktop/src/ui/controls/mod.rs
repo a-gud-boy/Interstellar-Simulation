@@ -11,8 +11,9 @@ use crate::renderer::SharedGpuAssets;
 use crate::settings::QualityProfile;
 use crate::sims::{ControlKind, HudMetadata, SimTheme, Simulation};
 use crate::ui::theme::{
-    DRAWER_WIDTH, HUD_PAD, apply_dark_widget_visuals, draw_chevron_icon, draw_close_icon,
-    paint_glass_panel, semibold_family, tracked_job, with_alpha,
+    DRAWER_WIDTH, HUD_PAD, INST_BG_HOVER, apply_dark_widget_visuals, display_family,
+    draw_chevron_icon, draw_close_icon, paint_glass_panel, paint_top_accent_rule, semibold_family,
+    tracked_job, with_alpha,
 };
 use crate::ui::{HudAction, HudState};
 use widgets::{draw_custom_slider, draw_segmented_control, draw_select_control};
@@ -47,12 +48,13 @@ pub(crate) fn draw_controls_drawer(
             paint_glass_panel(
                 ui.painter(),
                 drawer_rect,
-                12.0,
+                4.0,
                 screen_size,
                 glass_tex_id,
                 theme.glass_bg_elevated,
                 theme.glass_border,
             );
+            paint_top_accent_rule(ui.painter(), drawer_rect, theme.accent);
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -64,9 +66,9 @@ pub(crate) fn draw_controls_drawer(
 
                 let title_galley = ui.painter().layout_job(tracked_job(
                     meta.drawer_title,
-                    FontId::new(12.0, semibold_family()),
+                    FontId::new(15.0, display_family()),
                     theme.text_primary,
-                    1.4,
+                    0.1,
                 ));
                 let sub_color = if let Some((warm, _, _)) = theme.warm {
                     warm
@@ -75,25 +77,25 @@ pub(crate) fn draw_controls_drawer(
                 };
                 let sub_galley = ui.painter().layout_job(tracked_job(
                     &meta.drawer_subtitle,
-                    FontId::monospace(10.8),
+                    FontId::proportional(11.0),
                     sub_color,
                     0.0,
                 ));
                 ui.painter().galley(
-                    Pos2::new(h_rect.left() + 14.0, h_rect.top() + 11.0),
+                    Pos2::new(h_rect.left() + 14.0, h_rect.top() + 10.0),
                     title_galley,
                     theme.text_primary,
                 );
                 ui.painter().galley(
-                    Pos2::new(h_rect.left() + 14.0, h_rect.top() + 29.0),
+                    Pos2::new(h_rect.left() + 14.0, h_rect.top() + 30.0),
                     sub_galley,
                     sub_color,
                 );
 
                 // Close [×] button
                 let close_rect = Rect::from_center_size(
-                    Pos2::new(h_rect.right() - 29.0, h_rect.center().y),
-                    Vec2::new(30.0, 30.0),
+                    Pos2::new(h_rect.right() - 28.0, h_rect.center().y),
+                    Vec2::new(28.0, 28.0),
                 );
                 let close_resp = ui.interact(
                     close_rect,
@@ -105,20 +107,13 @@ pub(crate) fn draw_controls_drawer(
                 }
                 ui.painter().rect(
                     close_rect,
-                    CornerRadius::same(8),
+                    CornerRadius::same(3),
                     if close_resp.hovered() {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+                        INST_BG_HOVER
                     } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+                        Color32::from_rgba_unmultiplied(235, 240, 248, 10)
                     },
-                    Stroke::new(
-                        1.0,
-                        if close_resp.hovered() {
-                            theme.glass_border
-                        } else {
-                            Color32::TRANSPARENT
-                        },
-                    ),
+                    Stroke::new(1.0, theme.glass_border),
                     StrokeKind::Inside,
                 );
                 draw_close_icon(
@@ -323,7 +318,7 @@ pub(crate) fn draw_controls_drawer(
                                     ui,
                                     hud,
                                     "__perf",
-                                    "DISPLAY & PERFORMANCE",
+                                    "Display & Performance",
                                     false,
                                     inner_w,
                                     theme,
@@ -401,7 +396,7 @@ pub(crate) fn draw_controls_drawer(
                                     ui,
                                     hud,
                                     "__recorder",
-                                    "CINEMA RECORDER",
+                                    "Cinema Recorder",
                                     false,
                                     inner_w,
                                     theme,
@@ -481,7 +476,7 @@ pub(crate) fn draw_controls_drawer(
                                         };
                                         ui.painter().rect(
                                             b_rect,
-                                            CornerRadius::same(8),
+                                            CornerRadius::same(3),
                                             bg,
                                             Stroke::new(1.0, border),
                                             StrokeKind::Inside,
