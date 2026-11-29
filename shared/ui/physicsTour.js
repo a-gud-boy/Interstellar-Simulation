@@ -141,7 +141,7 @@ export function createPhysicsTour({
     activeStep = ((activeStep % count) + count) % count;
     const current = tour.callouts[activeStep];
 
-    eyebrowEl.textContent = `PHYSICS TOUR · ${activeStep + 1} / ${count}`;
+    eyebrowEl.textContent = `Physics tour · ${activeStep + 1} / ${count}`;
     headlineEl.textContent = tour.headline;
     formulaEl.textContent = tour.formula;
     summaryEl.textContent = tour.summary;

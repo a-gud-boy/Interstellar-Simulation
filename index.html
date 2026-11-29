@@ -4,12 +4,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
-  <meta name="theme-color" content="#05070e" />
+  <meta name="theme-color" content="#08090c" />
   <meta
     name="description"
-    content="Interstellar Observatory — Nine real-time WebGL2 & WebGPU relativistic GPU ray-tracing simulators: Kerr Black Hole, Morris–Thorne Wormhole, Binary Black Holes, Alcubierre Warp Drive, Volumetric Supernova Remnant, Magnetar Pulsar, Relativistic Starflight, Gravitational Lensing Observatory, and Tidal Disruption Event."
+    content="Interstellar Observatory: nine real-time WebGL2 and WebGPU relativistic GPU ray-tracing simulators spanning Kerr black holes, traversable wormholes, binary inspirals, warp drives, supernovae, pulsars, starflight, gravitational lensing, and tidal disruption events."
   />
-  <title>Interstellar Observatory — Relativistic Spacetime GPU Simulators</title>
+  <title>Interstellar Observatory: Relativistic Spacetime GPU Simulators</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./shared/assets/app-icon.svg" />
   <link rel="icon" href="./favicon.ico" sizes="48x48" />
@@ -57,74 +57,46 @@
   <link rel="stylesheet" href="./home/styles.css" />
 </head>
 <body id="top" style="--active-accent: #f0b35a; --active-accent-bright: #f7ca82; --active-accent-rgb: 240, 179, 90;">
-  <a class="skip-link" href="#simulators">Skip to simulation deck</a>
+  <a class="skip-link" href="#simulators">Skip to simulation catalog</a>
+  <div id="scroll-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
 
-  <!-- Full-bleed passive stage background (zero canvas / zero WebGL / zero idle GPU) -->
-  <div class="stage-backdrop" aria-hidden="true">
-    <img
-      id="stage-bg-img"
-      class="stage-bg-img"
-      src="./home/previews/blackhole.webp"
-      alt=""
-      decoding="async"
-    />
-    <div class="stage-scrim-left"></div>
-    <div class="stage-scrim-top"></div>
-    <div class="stage-scrim-bottom"></div>
-    <div class="stage-ambient-glow"></div>
-  </div>
-
-  <!-- Foreground Observatory Flight Launcher -->
-  <div class="observatory-shell">
-    <header class="top-nav-pill" aria-label="Observatory Navigation">
+  <header class="obs-header" id="obs-header">
+    <div class="header-inner">
       <a class="brand-lockup" href="#top" aria-label="Interstellar Observatory home">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
-            <circle cx="16" cy="16" r="10.5" stroke="#f0b35a" stroke-width="1.6" stroke-opacity="0.88" />
-            <ellipse cx="16" cy="16" rx="14.5" ry="3.8" transform="rotate(-14 16 16)" stroke="#f7ca82" stroke-width="1.5" />
-            <circle cx="16" cy="16" r="5.6" fill="#03050a" stroke="#f7ca82" stroke-opacity="0.35" stroke-width="0.9" />
+          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+            <circle cx="14" cy="14" r="9.5" stroke="currentColor" stroke-opacity="0.72" stroke-width="1.4" />
+            <ellipse cx="14" cy="14" rx="13" ry="3.4" transform="rotate(-14 14 14)" stroke="var(--active-accent-bright)" stroke-width="1.4" />
+            <circle cx="14" cy="14" r="4.4" fill="#08090c" stroke="currentColor" stroke-opacity="0.35" stroke-width="1" />
           </svg>
         </span>
-        <span class="brand-wordmark">
-          <strong>INTERSTELLAR</strong>
-          <span class="brand-accent">OBSERVATORY</span>
-        </span>
-        <span class="brand-divider" aria-hidden="true"></span>
-        <span class="brand-version">v0.1.4.3 · 9 ENGINES</span>
+        <span class="brand-wordmark">Interstellar Observatory</span>
       </a>
 
-      <div
-        class="filter-bar"
-        id="category-filter-bar"
-        role="tablist"
-        aria-label="Filter simulators by domain"
-      >
-        <button type="button" class="filter-pill is-active" data-category="all" role="tab" aria-selected="true">All Engines</button>
-        <button type="button" class="filter-pill" data-category="gr" role="tab" aria-selected="false">General Relativity</button>
-        <button type="button" class="filter-pill" data-category="exotic" role="tab" aria-selected="false">Exotic Metrics</button>
-        <button type="button" class="filter-pill" data-category="astro" role="tab" aria-selected="false">Astrophysics</button>
-        <button type="button" class="filter-pill" data-category="sr" role="tab" aria-selected="false">Special Relativity</button>
-      </div>
+      <nav class="header-nav" aria-label="Observatory sections">
+        <a class="header-link" href="#simulators">Catalog</a>
+        <a class="header-link" href="#controls">Controls</a>
+      </nav>
 
-      <div class="topbar-actions">
+      <div class="header-actions">
         <button
           type="button"
           id="open-controls-btn"
-          class="topbar-btn"
+          class="header-btn"
           aria-haspopup="dialog"
           aria-controls="controls-dialog"
         >
-          Controls
+          Shortcuts
         </button>
         <div
-          class="backend-pill-group"
+          class="backend-seg"
           id="backend-radiogroup"
           role="radiogroup"
-          aria-label="Preferred GPU Backend"
+          aria-label="Preferred GPU backend"
         >
           <button
             type="button"
-            class="backend-pill is-active"
+            class="backend-btn is-active"
             data-backend="webgl2"
             role="radio"
             aria-checked="true"
@@ -133,7 +105,7 @@
           </button>
           <button
             type="button"
-            class="backend-pill"
+            class="backend-btn"
             data-backend="webgpu"
             role="radio"
             aria-checked="false"
@@ -142,105 +114,215 @@
           </button>
         </div>
       </div>
-    </header>
+    </div>
+  </header>
 
-    <main id="simulators" class="mission-stage">
-      <section class="mission-brief" aria-label="Active Simulation Telemetry">
-        <div class="eyebrow-row">
-          <span class="eyebrow-dot" aria-hidden="true"></span>
-          <span id="hero-eyebrow" class="hero-eyebrow">01 / 09 · GENERAL RELATIVITY</span>
-        </div>
-
-        <h1 id="hero-sim-title" class="hero-title">Gargantua</h1>
-        <p id="hero-subtitle" class="hero-subtitle">Gargantua — Kerr Black Hole · 3D Outgoing Kerr–Schild</p>
-
-        <p id="hero-desc" class="hero-desc">
-          Extremal Kerr black hole with an angularly integrated 3D volumetric accretion disk, relativistic Doppler beaming, photon-ring caustic, and 128-sample cinema still mode.
-        </p>
-
-        <div class="equation-ribbon" aria-label="Governing Metric Equation">
-          <span class="eq-label">METRIC</span>
-          <code id="hero-equation" class="hero-equation">g_μν = η_μν + 2H l_μ l_ν · a/M ≤ 0.998</code>
-        </div>
-
-        <dl id="hero-specs" class="hero-specs" aria-label="Simulation Specifications">
-          <div class="spec-col">
-            <dt>Spin Limit</dt>
-            <dd>a/M ≤ 0.998</dd>
-          </div>
-          <div class="spec-col">
-            <dt>Cinema Still</dt>
-            <dd>128× TAA</dd>
-          </div>
-          <div class="spec-col">
-            <dt>Sky Map</dt>
-            <dd>4K Milky Way</dd>
-          </div>
-        </dl>
-
-        <div class="hero-actions">
-          <a
-            id="hero-launch-btn"
-            class="cta-launch"
-            href="./sims/blackhole/"
-            data-sim-launch="blackhole"
-          >
-            <span>Enter Simulation</span>
-            <span class="cta-arrow" aria-hidden="true">→</span>
-          </a>
-          <button
-            type="button"
-            id="hero-inspect-btn"
-            class="cta-dossier"
-            aria-haspopup="dialog"
-            aria-controls="sim-dossier"
-          >
-            Presets &amp; Dossier
-          </button>
-          <div class="idle-status-pill" aria-label="Zero idle GPU overhead on homepage">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span>0% Idle GPU · 54 Presets</span>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <footer class="filmstrip-dock" aria-label="Simulation Engine Selector">
-      <div class="dock-header">
-        <span class="dock-title">SIMULATION ENGINES · SECTOR ARCHIVE</span>
-        <span class="dock-hint">Click to preview · Double-click or ↗ to launch · ← / →</span>
+  <main id="main-content">
+    <!-- Opening Full-Bleed Stage (zero canvas / zero WebGL / zero idle GPU) -->
+    <section class="hero-stage" id="hero-stage" aria-label="Featured simulator stage">
+      <div class="hero-media" aria-hidden="true">
+        <img
+          id="stage-bg-img"
+          class="stage-bg-img"
+          src="./home/previews/blackhole.webp"
+          alt="Gargantua spinning Kerr black hole with a glowing golden accretion disk warped above and below the circular event horizon shadow against the Milky Way."
+          decoding="async"
+        />
+        <div class="hero-vignette"></div>
+        <div class="hero-accent-wash"></div>
       </div>
 
-      <div
-        id="catalog-grid"
-        class="filmstrip-grid"
-        role="list"
-        aria-label="9 Relativistic Simulation Engines"
-      ></div>
+      <div class="hero-inner">
+        <div class="hero-content">
+          <h1 id="hero-sim-title" class="hero-title">Gargantua</h1>
+          <p id="hero-tagline" class="hero-tagline">
+            Extremal Kerr black hole with a 3D volumetric accretion disk and photon sub-rings.
+          </p>
+          <div class="hero-cta-row">
+            <a
+              id="hero-launch-btn"
+              class="cta-launch"
+              href="./sims/blackhole/"
+              data-sim-launch="blackhole"
+            >
+              <span>Launch simulator</span>
+              <span class="cta-arrow" aria-hidden="true">→</span>
+            </a>
+          </div>
+        </div>
 
-      <noscript>
-        <ul class="noscript-links">
-          <li><a href="./sims/blackhole/">01 · Gargantua — Kerr Black Hole</a></li>
-          <li><a href="./sims/wormhole/">02 · Morris–Thorne Wormhole</a></li>
-          <li><a href="./sims/binary/">03 · Binary Black Holes</a></li>
-          <li><a href="./sims/warp/">04 · Alcubierre Warp Drive</a></li>
-          <li><a href="./sims/supernova/">05 · Supernova Remnant</a></li>
-          <li><a href="./sims/pulsar/">06 · Magnetar Pulsar</a></li>
-          <li><a href="./sims/starflight/">07 · Relativistic Starflight</a></li>
-          <li><a href="./sims/lens-cluster/">08 · Gravitational Lens Cluster</a></li>
-          <li><a href="./sims/tde/">09 · Tidal Disruption Event</a></li>
-        </ul>
-      </noscript>
-    </footer>
-  </div>
+        <div
+          id="hero-stage-rail"
+          class="stage-rail"
+          role="tablist"
+          aria-label="Select featured simulator on stage"
+        ></div>
+      </div>
+    </section>
+
+    <!-- Catalog Section -->
+    <section id="simulators" class="obs-section catalog-section" aria-labelledby="catalog-heading">
+      <div class="section-shell">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <h2 id="catalog-heading" class="section-heading">Relativistic simulation engines</h2>
+            <p class="section-lead">
+              Nine GPU ray-tracers running identical geodesic physics across WebGL2, WebGPU, and native desktop builds.
+            </p>
+          </div>
+          <div
+            class="filter-bar"
+            id="category-filter-bar"
+            role="tablist"
+            aria-label="Filter simulators by physics domain"
+          ></div>
+        </div>
+
+        <div
+          id="catalog-grid"
+          class="catalog-grid"
+          role="list"
+          aria-label="Nine relativistic simulation engines"
+        ></div>
+
+        <noscript>
+          <ul class="noscript-links">
+            <li><a href="./sims/blackhole/">Gargantua: Kerr Black Hole</a></li>
+            <li><a href="./sims/wormhole/">Morris-Thorne Traversable Wormhole</a></li>
+            <li><a href="./sims/binary/">Binary Black Hole Inspiral</a></li>
+            <li><a href="./sims/warp/">Alcubierre Warp Drive</a></li>
+            <li><a href="./sims/supernova/">Supernova Remnant</a></li>
+            <li><a href="./sims/pulsar/">Magnetar and Millisecond Pulsar</a></li>
+            <li><a href="./sims/starflight/">Relativistic Starflight</a></li>
+            <li><a href="./sims/lens-cluster/">Gravitational Lensing Observatory</a></li>
+            <li><a href="./sims/tde/">Tidal Disruption Event</a></li>
+          </ul>
+        </noscript>
+      </div>
+    </section>
+
+    <!-- Flight Controls & CLI Reference Section -->
+    <section id="controls" class="obs-section controls-section-band" aria-labelledby="controls-heading">
+      <div class="section-shell">
+        <div class="section-head controls-head">
+          <h2 id="controls-heading" class="section-heading">Flight controls and local launch</h2>
+        </div>
+
+        <div class="controls-split">
+          <div class="controls-table-wrap">
+            <table class="controls-table">
+              <thead>
+                <tr>
+                  <th scope="col">Input</th>
+                  <th scope="col">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="key-cell"><kbd>Drag</kbd></td>
+                  <td>Orbit observer camera</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>Scroll / W S</kbd></td>
+                  <td>Radial zoom or altitude</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>Right-drag / Q E</kbd></td>
+                  <td>Camera roll and tilt</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>1 to 6</kbd></td>
+                  <td>Load curated physics preset</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>Space</kbd></td>
+                  <td>Pause for 128x cinema still</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>T</kbd></td>
+                  <td>Signature metric action</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>I</kbd></td>
+                  <td>Toggle interactive Physics Tour</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>C</kbd></td>
+                  <td>Open Physics and Optics drawer</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>G</kbd></td>
+                  <td>Toggle GPU pass profiler</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>P / V</kbd></td>
+                  <td>Save PNG or record sequence</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>L / H</kbd></td>
+                  <td>Copy shareable URL or hide HUD</td>
+                </tr>
+                <tr>
+                  <td class="key-cell"><kbd>? / F1</kbd></td>
+                  <td>Open in-sim Help manual</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="launch-column">
+            <p class="launch-prose">
+              Switch directly between WebGL2 and WebGPU at any time from the header or inside a simulator without losing camera pose. State links carry exact parameters and presets via URL hash.
+            </p>
+            <p class="launch-prose">
+              Run locally with hardware GPU offload or launch the native Rust wgpu desktop suite using the repository launcher script.
+            </p>
+
+            <div class="cli-list" aria-label="Command line and query launch options">
+              <div class="cli-row">
+                <div class="cli-code-wrap">
+                  <span class="cli-prefix">WebGPU</span>
+                  <code>./launch.sh --webgpu --sim pulsar</code>
+                </div>
+                <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --webgpu --sim pulsar">Copy</button>
+              </div>
+              <div class="cli-row">
+                <div class="cli-code-wrap">
+                  <span class="cli-prefix">Desktop</span>
+                  <code>./launch.sh --desktop</code>
+                </div>
+                <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --desktop">Copy</button>
+              </div>
+              <div class="cli-row">
+                <div class="cli-code-wrap">
+                  <span class="cli-prefix">Query</span>
+                  <code>?sim=blackhole&amp;backend=webgpu</code>
+                </div>
+                <button type="button" class="cli-copy-btn" data-copy-text="?sim=blackhole&backend=webgpu">Copy</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="obs-footer">
+    <div class="footer-inner">
+      <span class="footer-brand">Interstellar Observatory</span>
+      <div class="footer-meta">
+        <span>Release 0.1.4.3</span>
+        <a class="footer-top-link" href="#top">Back to top ↑</a>
+      </div>
+    </div>
+  </footer>
 
   <!-- Quick-Inspect Dossier Dialog -->
   <dialog id="sim-dossier" class="obs-dialog" aria-labelledby="dossier-title">
     <div class="dialog-surface">
       <header class="dialog-header">
-        <div>
-          <p id="dossier-badge" class="dialog-eyebrow">01 / 09 · GENERAL RELATIVITY</p>
-          <h2 id="dossier-title" class="dialog-title">Gargantua — Kerr Black Hole</h2>
+        <div class="dialog-title-group">
+          <h2 id="dossier-title" class="dialog-title">Gargantua Kerr Black Hole</h2>
           <p id="dossier-tagline" class="dialog-tagline"></p>
         </div>
         <button
@@ -257,12 +339,12 @@
         <p id="dossier-desc" class="dossier-desc"></p>
 
         <div class="dossier-meta-grid">
-          <div class="dossier-meta-card">
-            <span class="meta-k">Spacetime Formulation</span>
+          <div class="dossier-meta-cell">
+            <span class="meta-k">Spacetime formulation</span>
             <code id="dossier-equation" class="meta-eq"></code>
           </div>
-          <div class="dossier-meta-card">
-            <span class="meta-k">Signature Control</span>
+          <div class="dossier-meta-cell">
+            <span class="meta-k">Signature control</span>
             <p id="dossier-control" class="meta-v"></p>
           </div>
         </div>
@@ -271,13 +353,13 @@
 
         <div class="dossier-presets-block">
           <div class="dossier-section-head">
-            <span>Curated Physics Presets</span>
-            <span class="dossier-section-note">Click any preset to launch directly</span>
+            <span>Curated physics presets</span>
+            <span class="dossier-section-note">Select a preset to launch directly</span>
           </div>
           <div id="dossier-presets" class="dossier-presets-grid"></div>
         </div>
 
-        <div class="dossier-cli-row">
+        <div class="cli-row">
           <div class="cli-code-wrap">
             <span class="cli-prefix">CLI</span>
             <code id="dossier-cli-cmd">./launch.sh --blackhole</code>
@@ -307,61 +389,60 @@
     </div>
   </dialog>
 
-  <!-- Universal Controls & CLI Dialog -->
+  <!-- Universal Shortcuts & CLI Dialog -->
   <dialog id="controls-dialog" class="obs-dialog" aria-labelledby="controls-title">
     <div class="dialog-surface">
       <header class="dialog-header">
-        <div>
-          <p class="dialog-eyebrow">INTERSTELLAR OBSERVATORY · FLIGHT REFERENCE</p>
-          <h2 id="controls-title" class="dialog-title">Universal Controls &amp; Backends</h2>
-          <p class="dialog-tagline">Identical relativistic physics across WebGL2, WebGPU, and Native Rust wgpu desktop builds.</p>
+        <div class="dialog-title-group">
+          <h2 id="controls-title" class="dialog-title">Universal shortcuts and backends</h2>
+          <p class="dialog-tagline">Identical relativistic physics across WebGL2, WebGPU, and native Rust desktop builds.</p>
         </div>
         <button
           type="button"
           class="dialog-close"
           data-close-dialog="controls-dialog"
-          aria-label="Close controls dialog"
+          aria-label="Close shortcuts dialog"
         >
           ✕
         </button>
       </header>
 
       <div class="dialog-body">
-        <div class="keycap-grid" aria-label="Shared Simulator Keybindings">
+        <div class="keycap-grid" aria-label="Shared simulator keybindings">
           <div class="keycap-row"><kbd>Drag</kbd><span>Orbit observer camera</span></div>
-          <div class="keycap-row"><kbd>Scroll / W S</kbd><span>Radial zoom / altitude</span></div>
-          <div class="keycap-row"><kbd>Right-Drag</kbd><span>Camera tilt &amp; roll</span></div>
-          <div class="keycap-row"><kbd>1 – 6</kbd><span>Load physics preset</span></div>
-          <div class="keycap-row"><kbd>Space</kbd><span>Pause / 128× cinema still</span></div>
+          <div class="keycap-row"><kbd>Scroll / W S</kbd><span>Radial zoom or altitude</span></div>
+          <div class="keycap-row"><kbd>Right-drag</kbd><span>Camera tilt and roll</span></div>
+          <div class="keycap-row"><kbd>1 to 6</kbd><span>Load physics preset</span></div>
+          <div class="keycap-row"><kbd>Space</kbd><span>Pause for 128x cinema still</span></div>
           <div class="keycap-row"><kbd>O</kbd><span>Toggle orbital cruise</span></div>
-          <div class="keycap-row"><kbd>T</kbd><span>Sim action (Traverse / Bridge / Detonate / Flip / Drag)</span></div>
+          <div class="keycap-row"><kbd>T</kbd><span>Sim action (Traverse, Bridge, Detonate, Flip, Drag)</span></div>
           <div class="keycap-row"><kbd>I</kbd><span>Interactive Physics Tour overlay</span></div>
           <div class="keycap-row"><kbd>C</kbd><span>Toggle Controls drawer</span></div>
-          <div class="keycap-row"><kbd>V</kbd><span>Record Cinema WebM / PNG sequence</span></div>
+          <div class="keycap-row"><kbd>V</kbd><span>Record Cinema WebM or PNG zip</span></div>
           <div class="keycap-row"><kbd>L</kbd><span>Copy shareable URL state</span></div>
-          <div class="keycap-row"><kbd>M</kbd><span>Audio sonification (Binary GW / Pulsar)</span></div>
+          <div class="keycap-row"><kbd>M</kbd><span>Audio sonification (Binary GW or Pulsar)</span></div>
           <div class="keycap-row"><kbd>G</kbd><span>Toggle GPU pass profiler overlay</span></div>
-          <div class="keycap-row"><kbd>R</kbd><span>Reset camera &amp; accumulation</span></div>
+          <div class="keycap-row"><kbd>R</kbd><span>Reset camera and accumulation</span></div>
           <div class="keycap-row"><kbd>P</kbd><span>Save PNG capture</span></div>
-          <div class="keycap-row"><kbd>H</kbd><span>Hide / restore HUD overlay</span></div>
-          <div class="keycap-row"><kbd>? / F1</kbd><span>Open in-sim Help Menu</span></div>
+          <div class="keycap-row"><kbd>H</kbd><span>Hide or restore HUD overlay</span></div>
+          <div class="keycap-row"><kbd>? / F1</kbd><span>Open in-sim Help manual</span></div>
         </div>
 
         <div class="controls-section">
           <div class="dossier-section-head">
-            <span>Direct Query Routing &amp; CLI Launchers</span>
-            <span class="dossier-section-note">?sim=&lt;alias&gt;&amp;preset=&lt;id&gt;&amp;backend=webgpu#s=… supported</span>
+            <span>Direct query routing and CLI launchers</span>
+            <span class="dossier-section-note">Supports ?sim=&lt;alias&gt;&amp;preset=&lt;id&gt;&amp;backend=webgpu</span>
           </div>
           <div class="cli-snippets">
-            <div class="dossier-cli-row">
-              <div class="cli-code-wrap"><span class="cli-prefix">WEB</span><code>./launch.sh --webgpu --sim pulsar</code></div>
+            <div class="cli-row">
+              <div class="cli-code-wrap"><span class="cli-prefix">Web</span><code>./launch.sh --webgpu --sim pulsar</code></div>
               <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --webgpu --sim pulsar">Copy</button>
             </div>
-            <div class="dossier-cli-row">
-              <div class="cli-code-wrap"><span class="cli-prefix">NATIVE</span><code>./launch.sh --desktop</code></div>
+            <div class="cli-row">
+              <div class="cli-code-wrap"><span class="cli-prefix">Desktop</span><code>./launch.sh --desktop</code></div>
               <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --desktop">Copy</button>
             </div>
-            <div class="dossier-cli-row">
+            <div class="cli-row">
               <div class="cli-code-wrap"><span class="cli-prefix">URL</span><code>?sim=blackhole&amp;backend=webgpu</code></div>
               <button type="button" class="cli-copy-btn" data-copy-text="?sim=blackhole&backend=webgpu">Copy</button>
             </div>

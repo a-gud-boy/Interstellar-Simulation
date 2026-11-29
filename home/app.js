@@ -1,5 +1,5 @@
 /**
- * Interstellar Observatory — Full-Bleed Flight Launcher Controller
+ * Interstellar Observatory: Homepage Controller
  * Zero GPU initialization, zero <canvas>, zero idle rAF loops.
  */
 
@@ -42,6 +42,10 @@ function persistBackend(backend) {
 
 export function getSimMeta(sim) {
   return SIM_CATALOG_META[sim.id];
+}
+
+function sanitizeDisplayTitle(raw) {
+  return String(raw || '').replace(/\s+[—–]\s+/g, ': ');
 }
 
 function hexToRgbTuple(hex) {
@@ -100,45 +104,14 @@ function renderHeroStage(sim) {
     }
   }
 
-  const eyebrowEl = document.getElementById('hero-eyebrow');
-  if (eyebrowEl) {
-    eyebrowEl.textContent = `${meta.index} / ${String(SIMULATORS.length).padStart(2, '0')} · ${meta.categoryLabel.toUpperCase()}`;
-  }
-
   const titleEl = document.getElementById('hero-sim-title');
   if (titleEl) {
     titleEl.textContent = sim.shortLabel;
   }
 
-  const subtitleEl = document.getElementById('hero-subtitle');
-  if (subtitleEl) {
-    subtitleEl.textContent = `${sim.title} · ${meta.metricName}`;
-  }
-
-  const descEl = document.getElementById('hero-desc');
-  if (descEl) {
-    descEl.textContent = sim.description;
-  }
-
-  const eqEl = document.getElementById('hero-equation');
-  if (eqEl) {
-    eqEl.textContent = meta.equation;
-  }
-
-  const specsEl = document.getElementById('hero-specs');
-  if (specsEl) {
-    specsEl.replaceChildren(
-      ...meta.specs.map((spec) => {
-        const col = document.createElement('div');
-        col.className = 'spec-col';
-        const dt = document.createElement('dt');
-        dt.textContent = spec.label;
-        const dd = document.createElement('dd');
-        dd.textContent = spec.value;
-        col.append(dt, dd);
-        return col;
-      })
-    );
+  const taglineEl = document.getElementById('hero-tagline');
+  if (taglineEl) {
+    taglineEl.textContent = meta.tagline;
   }
 
   const launchBtn = document.getElementById('hero-launch-btn');
@@ -147,8 +120,17 @@ function renderHeroStage(sim) {
     launchBtn.setAttribute('data-sim-launch', sim.id);
     launchBtn.setAttribute(
       'aria-label',
-      `Enter ${sim.title} using ${state.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}`
+      `Launch ${sanitizeDisplayTitle(sim.title)} using ${state.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}`
     );
+  }
+
+  const rail = document.getElementById('hero-stage-rail');
+  if (rail) {
+    for (const tab of rail.querySelectorAll('.stage-rail-tab')) {
+      const active = tab.getAttribute('data-sim-id') === sim.id;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
   }
 
   const grid = document.getElementById('catalog-grid');
@@ -164,7 +146,30 @@ function renderHeroStage(sim) {
   }
 }
 
-function buildFilmstripCard(sim) {
+function renderStageRail() {
+  const rail = document.getElementById('hero-stage-rail');
+  if (!rail) return;
+
+  rail.replaceChildren(
+    ...SIMULATORS.map((sim) => {
+      const meta = getSimMeta(sim);
+      const rgb = hexToRgbTuple(meta.accent);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `stage-rail-tab${sim.id === state.spotlight ? ' is-active' : ''}`;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('data-sim-id', sim.id);
+      btn.setAttribute('aria-selected', sim.id === state.spotlight ? 'true' : 'false');
+      btn.style.setProperty('--card-accent-bright', meta.accentBright);
+      btn.style.setProperty('--card-accent-rgb', rgb);
+      btn.textContent = sim.shortLabel;
+      btn.addEventListener('click', () => setSpotlight(sim.id));
+      return btn;
+    })
+  );
+}
+
+function buildCatalogCard(sim) {
   const meta = getSimMeta(sim);
   const rgb = hexToRgbTuple(meta.accent);
 
@@ -179,7 +184,7 @@ function buildFilmstripCard(sim) {
   const selectBtn = document.createElement('button');
   selectBtn.type = 'button';
   selectBtn.className = 'sim-card-select';
-  selectBtn.setAttribute('aria-label', `Preview ${sim.title}`);
+  selectBtn.setAttribute('aria-label', `Preview ${sanitizeDisplayTitle(sim.title)} on stage`);
   selectBtn.setAttribute('aria-pressed', sim.id === state.spotlight ? 'true' : 'false');
 
   const img = document.createElement('img');
@@ -187,62 +192,61 @@ function buildFilmstripCard(sim) {
   img.src = meta.preview;
   img.alt = meta.previewAlt || sim.title;
   img.decoding = 'async';
+  selectBtn.appendChild(img);
 
-  const scrim = document.createElement('span');
-  scrim.className = 'sim-card-scrim';
-  scrim.setAttribute('aria-hidden', 'true');
-
-  const top = document.createElement('span');
-  top.className = 'sim-card-top';
-
-  const idx = document.createElement('span');
-  idx.className = 'sim-card-idx';
-  idx.textContent = meta.index;
-
-  const badge = document.createElement('span');
-  badge.className = 'sim-card-active-pill';
-  badge.textContent = 'ACTIVE';
-
-  top.append(idx, badge);
-
-  const bottom = document.createElement('span');
-  bottom.className = 'sim-card-bottom';
-
-  const metric = document.createElement('span');
-  metric.className = 'sim-card-metric';
-  metric.textContent = meta.metricName;
-
-  const name = document.createElement('strong');
-  name.className = 'sim-card-name';
-  name.textContent = sim.shortLabel;
-
-  bottom.append(metric, name);
-  selectBtn.append(img, scrim, top, bottom);
-
-  const launchLink = document.createElement('a');
-  launchLink.className = 'sim-card-go';
-  launchLink.href = buildSimHref(sim);
-  launchLink.setAttribute('data-sim-launch', sim.id);
-  launchLink.setAttribute('aria-label', `Launch ${sim.title}`);
-  launchLink.textContent = '↗';
-
-  selectBtn.addEventListener('click', () => {
-    setSpotlight(sim.id);
-  });
-
+  selectBtn.addEventListener('click', () => setSpotlight(sim.id));
   selectBtn.addEventListener('dblclick', () => {
     window.location.href = buildSimHref(sim);
   });
 
-  card.append(selectBtn, launchLink);
+  const body = document.createElement('div');
+  body.className = 'sim-card-body';
+
+  const head = document.createElement('div');
+  head.className = 'sim-card-head';
+
+  const name = document.createElement('h3');
+  name.className = 'sim-card-name';
+  name.textContent = sanitizeDisplayTitle(sim.title);
+
+  const metric = document.createElement('p');
+  metric.className = 'sim-card-metric';
+  metric.textContent = `${meta.categoryLabel} · ${meta.metricName}`;
+
+  head.append(name, metric);
+
+  const desc = document.createElement('p');
+  desc.className = 'sim-card-desc';
+  desc.textContent = sim.description;
+
+  const actions = document.createElement('div');
+  actions.className = 'sim-card-actions';
+
+  const launchLink = document.createElement('a');
+  launchLink.className = 'sim-card-launch';
+  launchLink.href = buildSimHref(sim);
+  launchLink.setAttribute('data-sim-launch', sim.id);
+  launchLink.textContent = 'Launch simulator →';
+
+  const dossierBtn = document.createElement('button');
+  dossierBtn.type = 'button';
+  dossierBtn.className = 'sim-card-dossier';
+  dossierBtn.textContent = 'Presets and dossier';
+  dossierBtn.setAttribute('aria-haspopup', 'dialog');
+  dossierBtn.setAttribute('aria-controls', 'sim-dossier');
+  dossierBtn.addEventListener('click', () => openDossierForSim(sim.id));
+
+  actions.append(launchLink, dossierBtn);
+  body.append(head, desc, actions);
+  card.append(selectBtn, body);
   return card;
 }
 
-function renderFilmstripDock() {
+function renderCatalogGrid() {
   const grid = document.getElementById('catalog-grid');
   if (!grid) return;
 
-  grid.replaceChildren(...SIMULATORS.map(buildFilmstripCard));
+  grid.replaceChildren(...SIMULATORS.map(buildCatalogCard));
   applyCategoryFilter(state.category);
 }
 
@@ -260,6 +264,7 @@ function applyCategoryFilter(categoryId) {
 
   const grid = document.getElementById('catalog-grid');
   if (grid) {
+    grid.classList.toggle('is-filtered', categoryId !== 'all');
     for (const card of grid.querySelectorAll('.sim-card')) {
       const visible =
         categoryId === 'all' || card.getAttribute('data-category') === categoryId;
@@ -288,7 +293,7 @@ function setSpotlight(simId) {
 function updateBackendUI() {
   const group = document.getElementById('backend-radiogroup');
   if (group) {
-    for (const btn of group.querySelectorAll('.backend-pill')) {
+    for (const btn of group.querySelectorAll('.backend-btn')) {
       const selected = btn.getAttribute('data-backend') === state.backend;
       btn.classList.toggle('is-active', selected);
       btn.setAttribute('aria-checked', selected ? 'true' : 'false');
@@ -315,7 +320,7 @@ function updateBackendUI() {
     if (launchBtn) {
       launchBtn.setAttribute(
         'aria-label',
-        `Enter ${activeSim.title} using ${state.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}`
+        `Launch ${sanitizeDisplayTitle(activeSim.title)} using ${state.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}`
       );
     }
   }
@@ -333,7 +338,7 @@ function initCategoryFilters() {
       btn.setAttribute('data-category', cat.id);
       btn.setAttribute('role', 'tab');
       btn.setAttribute('aria-selected', cat.id === state.category ? 'true' : 'false');
-      btn.textContent = cat.id === 'all' ? `All ${SIMULATORS.length}` : cat.label;
+      btn.textContent = cat.id === 'all' ? `All engines (${SIMULATORS.length})` : cat.label;
       btn.addEventListener('click', () => applyCategoryFilter(cat.id));
       return btn;
     })
@@ -344,7 +349,7 @@ function initBackendControls() {
   const group = document.getElementById('backend-radiogroup');
   if (!group) return;
 
-  for (const btn of group.querySelectorAll('.backend-pill')) {
+  for (const btn of group.querySelectorAll('.backend-btn')) {
     btn.addEventListener('click', () => {
       const next = btn.getAttribute('data-backend');
       if (next !== 'webgl2' && next !== 'webgpu') return;
@@ -361,16 +366,11 @@ function populateDossier(sim) {
   const meta = getSimMeta(sim);
   if (!meta) return;
 
-  const badge = document.getElementById('dossier-badge');
-  if (badge) {
-    badge.textContent = `${meta.index} / ${String(SIMULATORS.length).padStart(2, '0')} · ${meta.categoryLabel.toUpperCase()} · ${meta.metricName.toUpperCase()}`;
-  }
-
   const title = document.getElementById('dossier-title');
-  if (title) title.textContent = sim.title;
+  if (title) title.textContent = sanitizeDisplayTitle(sim.title);
 
   const tagline = document.getElementById('dossier-tagline');
-  if (tagline) tagline.textContent = meta.tagline;
+  if (tagline) tagline.textContent = `${meta.categoryLabel} · ${meta.metricName}`;
 
   const desc = document.getElementById('dossier-desc');
   if (desc) desc.textContent = sim.description;
@@ -440,6 +440,19 @@ function populateDossier(sim) {
   }
 }
 
+function openDossierForSim(simId) {
+  const dossierDialog = document.getElementById('sim-dossier');
+  const sim = getSimById(simId) || getSimById(state.spotlight) || SIMULATORS[0];
+  if (!dossierDialog || !sim) return;
+
+  populateDossier(sim);
+  if (typeof dossierDialog.showModal === 'function') {
+    dossierDialog.showModal();
+  } else {
+    dossierDialog.setAttribute('open', '');
+  }
+}
+
 function wireCopyButton(button, getText) {
   if (!button) return;
   button.addEventListener('click', async () => {
@@ -461,20 +474,6 @@ function wireCopyButton(button, getText) {
 function initDialogs() {
   const dossierDialog = document.getElementById('sim-dossier');
   const controlsDialog = document.getElementById('controls-dialog');
-
-  const inspectBtn = document.getElementById('hero-inspect-btn');
-  if (inspectBtn && dossierDialog) {
-    inspectBtn.addEventListener('click', () => {
-      const sim = getSimById(state.spotlight) || SIMULATORS[0];
-      if (!sim) return;
-      populateDossier(sim);
-      if (typeof dossierDialog.showModal === 'function') {
-        dossierDialog.showModal();
-      } else {
-        dossierDialog.setAttribute('open', '');
-      }
-    });
-  }
 
   const openControlsBtn = document.getElementById('open-controls-btn');
   if (openControlsBtn && controlsDialog) {
@@ -515,8 +514,34 @@ function initDialogs() {
   const dossierCopy = document.getElementById('dossier-copy-cli');
   wireCopyButton(dossierCopy, () => document.getElementById('dossier-cli-cmd')?.textContent || '');
 
-  for (const btn of document.querySelectorAll('#controls-dialog .cli-copy-btn[data-copy-text]')) {
+  for (const btn of document.querySelectorAll('.cli-copy-btn[data-copy-text]')) {
     wireCopyButton(btn, () => btn.getAttribute('data-copy-text') || '');
+  }
+}
+
+function initHeaderScrollObserver() {
+  const header = document.getElementById('obs-header');
+  const sentinel = document.getElementById('scroll-sentinel');
+  if (!header || !sentinel) return;
+
+  if (typeof IntersectionObserver === 'function') {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          header.classList.toggle('is-scrolled', !entry.isIntersecting);
+        }
+      },
+      { threshold: 0 }
+    );
+    observer.observe(sentinel);
+  } else {
+    window.addEventListener(
+      'scroll',
+      () => {
+        header.classList.toggle('is-scrolled', window.scrollY > 24);
+      },
+      { passive: true }
+    );
   }
 }
 
@@ -554,8 +579,10 @@ function initKeyboardNav() {
 }
 
 function bootHomepage() {
+  initHeaderScrollObserver();
+  renderStageRail();
   initCategoryFilters();
-  renderFilmstripDock();
+  renderCatalogGrid();
   initBackendControls();
   initDialogs();
   initKeyboardNav();
