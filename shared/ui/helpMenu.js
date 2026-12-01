@@ -289,14 +289,14 @@ export function createHelpMenu({
     panel.appendChild(callout);
 
     // Camera & Navigation
-    panel.appendChild(createEl('h3', 'help-section-title', 'Camera & Navigation'));
+    panel.appendChild(createEl('h3', 'help-section-title', 'Camera and navigation'));
     panel.appendChild(buildKeyGrid(helpProfile.cameraBindings));
 
     // Universal Observatory Shortcuts
-    panel.appendChild(createEl('h3', 'help-section-title', 'Universal Observatory Shortcuts'));
+    panel.appendChild(createEl('h3', 'help-section-title', 'Universal observatory shortcuts'));
     const universalRows = [
-      { keys: '1 – 6', desc: 'Load physics preset' },
-      { keys: 'Space', desc: 'Pause & 128× Cinema Still' },
+      { keys: '1 to 6', desc: 'Load physics preset' },
+      { keys: 'Space', desc: 'Pause & 128x Cinema Still' },
       { keys: 'O', desc: 'Toggle auto-orbit / cruise' },
       { keys: 'C', desc: 'Open / close Controls drawer' },
       { keys: 'I', desc: 'Interactive Physics Tour ([ / ] step)' },
@@ -376,8 +376,7 @@ export function createHelpMenu({
       const nameEl = createEl('strong', 'help-preset-name', presetName);
       keyNameWrap.append(keycap, nameEl);
 
-      const activeTag = createEl('span', 'help-preset-active-tag', 'Active');
-      cardHead.append(keyNameWrap, activeTag);
+      cardHead.append(keyNameWrap);
 
       const summaryEl = createEl('p', 'help-preset-summary', presetSummary);
       card.append(cardHead, summaryEl);
@@ -487,14 +486,13 @@ export function createHelpMenu({
     // Header
     const header = createEl('header', 'help-modal-header');
     const titleBlock = createEl('div', 'help-modal-title-block');
-    const idxText = catalogMeta.index || '01';
-    const catText = (catalogMeta.categoryLabel || sim.categoryLabel || 'Relativity').toUpperCase();
+    const catText = catalogMeta.categoryLabel || sim.categoryLabel || 'Relativity';
     const eyebrow = createEl(
       'p',
       'help-modal-eyebrow tabular',
-      `HELP & FLIGHT MANUAL · ${idxText} / 09 · ${catText}`
+      `Flight manual · ${catText}`
     );
-    const title = createEl('h2', 'help-modal-title', sim.title);
+    const title = createEl('h2', 'help-modal-title', sim.title.replace(/\s+[—–]\s+/g, ': '));
     title.id = 'help-menu-title';
     const tagline = createEl('p', 'help-modal-tagline', sim.tagline || '');
     titleBlock.append(eyebrow, title, tagline);
@@ -502,7 +500,7 @@ export function createHelpMenu({
     if (catalogMeta.equation) {
       const eqRibbon = createEl('div', 'help-modal-eq-ribbon');
       eqRibbon.append(
-        createEl('span', 'help-eq-label', 'METRIC'),
+        createEl('span', 'help-eq-label', 'Metric'),
         createEl('code', 'help-modal-eq tabular', catalogMeta.equation)
       );
       titleBlock.appendChild(eqRibbon);

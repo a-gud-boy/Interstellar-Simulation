@@ -8,9 +8,10 @@ use egui::{
 use crate::sims::registry::{SIM_REGISTRY, SimCategory, registry_entry};
 use crate::sims::{HudMetadata, SimId, SimTheme};
 use crate::ui::theme::{
-    HUD_PAD, apply_dark_widget_visuals, build_glass_shapes, draw_badge, draw_chevron_down_icon,
-    draw_eye_icon, draw_help_icon, draw_home_icon, draw_sliders_icon, draw_standalone_glass_pill,
-    paint_glass_panel, semibold_family, tracked_job, with_alpha,
+    HUD_PAD, INST_BG, INST_BG_HOVER, INST_BORDER_STRONG, apply_dark_widget_visuals,
+    build_glass_shapes, display_family, draw_badge, draw_chevron_down_icon, draw_eye_icon,
+    draw_help_icon, draw_home_icon, draw_sliders_icon, draw_standalone_glass_pill,
+    paint_glass_panel, paint_top_accent_rule, semibold_family, tracked_job, with_alpha,
 };
 use crate::ui::{HudAction, HudState};
 
@@ -107,26 +108,24 @@ pub(crate) fn draw_top_left_card(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(10.0, 7.0);
 
-                        // Top header row: glowing dot + brand title + preset/sky badges
+                        // Top header row: vertical spectral rule + display title + preset/sky badges
                         let row_resp = ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(7.0, 19.0), Sense::hover());
-                            let dot_c = dot_rect.center();
-                            ui.painter()
-                                .circle_filled(dot_c, 5.5, with_alpha(theme.accent, 68));
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (bar_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
                             let core_color = if theme.warm.is_some() {
                                 theme.accent_bright
                             } else {
                                 theme.accent
                             };
-                            ui.painter().circle_filled(dot_c, 3.2, core_color);
+                            ui.painter()
+                                .rect_filled(bar_rect, CornerRadius::same(1), core_color);
 
                             let title_job = tracked_job(
                                 meta.brand_title,
-                                FontId::new(12.6, semibold_family()),
+                                FontId::new(14.5, display_family()),
                                 theme.text_primary,
-                                1.7,
+                                0.15,
                             );
                             let title_galley = ui.painter().layout_job(title_job);
                             let (title_rect, _) = ui.allocate_exact_size(
@@ -155,14 +154,14 @@ pub(crate) fn draw_top_left_card(
                                     (warm_soft, warm_border, warm)
                                 } else {
                                     (
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+                                        Color32::from_rgba_unmultiplied(235, 240, 248, 12),
                                         theme.glass_border,
                                         theme.text_secondary,
                                     )
                                 }
                             } else {
                                 (
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+                                    Color32::from_rgba_unmultiplied(235, 240, 248, 12),
                                     theme.glass_border,
                                     theme.text_secondary,
                                 )
@@ -237,13 +236,14 @@ pub(crate) fn draw_top_left_card(
                 bg_slot,
                 build_glass_shapes(
                     rect,
-                    12.0,
+                    4.0,
                     screen_size,
                     glass_tex_id,
                     theme.glass_bg,
                     theme.glass_border,
                 ),
             );
+            paint_top_accent_rule(ui.painter(), rect, theme.accent);
         });
 }
 
@@ -264,28 +264,24 @@ pub(crate) fn draw_top_right_bar(
         .fade_in(false)
         .show(ctx, |ui| {
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                ui.set_height(36.0);
+                ui.set_height(34.0);
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
-                // Compact Observatory Home Button (exact 36x36 aligned to row center)
+                // Compact Observatory Home Button
                 let (home_rect, home_resp) =
-                    ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
                 if home_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 let (home_fill, home_border, home_fg) = if home_resp.hovered() {
-                    (
-                        Color32::from_rgba_unmultiplied(20, 24, 34, 200),
-                        theme.accent_border,
-                        theme.accent_bright,
-                    )
+                    (INST_BG_HOVER, theme.accent_border, theme.accent_bright)
                 } else {
-                    (theme.glass_bg, theme.glass_border, theme.text_secondary)
+                    (INST_BG, theme.glass_border, theme.text_secondary)
                 };
                 paint_glass_panel(
                     ui.painter(),
                     home_rect,
-                    18.0,
+                    3.0,
                     screen_size,
                     glass_tex_id,
                     home_fill,
@@ -299,37 +295,37 @@ pub(crate) fn draw_top_right_bar(
                     actions.push(HudAction::GoHome);
                 }
 
-                // Compact Simulation Selector Pill (fixed width regardless of catalog size)
+                // Compact Simulation Selector Trigger
                 let active_entry = registry_entry(active_id);
                 let font = FontId::new(12.0, semibold_family());
                 let label_galley = ui.painter().layout_job(tracked_job(
                     active_entry.switch_label,
                     font,
                     Color32::PLACEHOLDER,
-                    0.25,
+                    0.15,
                 ));
-                let pill_w = 12.0 + 13.0 + label_galley.size().x + 20.0 + 10.0;
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 36.0), Sense::click());
+                let pill_w = 12.0 + 11.0 + label_galley.size().x + 20.0 + 10.0;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 34.0), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 let (fill, border, fg, chev_col) = if hud.switcher_open {
                     (
-                        with_alpha(theme.accent_soft, 210),
+                        with_alpha(theme.accent, 34),
                         theme.accent_border,
                         theme.accent_bright,
                         theme.accent_bright,
                     )
                 } else if resp.hovered() {
                     (
-                        Color32::from_rgba_unmultiplied(20, 24, 34, 200),
-                        theme.glass_border_strong,
+                        INST_BG_HOVER,
+                        INST_BORDER_STRONG,
                         theme.text_primary,
                         theme.text_primary,
                     )
                 } else {
                     (
-                        theme.glass_bg,
+                        INST_BG,
                         theme.glass_border,
                         theme.text_primary,
                         theme.text_secondary,
@@ -338,7 +334,7 @@ pub(crate) fn draw_top_right_bar(
                 paint_glass_panel(
                     ui.painter(),
                     rect,
-                    18.0,
+                    3.0,
                     screen_size,
                     glass_tex_id,
                     fill,
@@ -346,17 +342,17 @@ pub(crate) fn draw_top_right_bar(
                 );
 
                 let cy = rect.center().y;
-                let dot_center = Pos2::new(rect.left() + 15.0, cy);
-                let dot_col = if let Some((warm, _, _)) = theme.warm {
+                let swatch_col = if let Some((warm, _, _)) = theme.warm {
                     warm
                 } else {
                     theme.accent
                 };
+                let swatch_rect =
+                    Rect::from_center_size(Pos2::new(rect.left() + 13.5, cy), Vec2::new(3.0, 12.0));
                 ui.painter()
-                    .circle_filled(dot_center, 5.2, with_alpha(dot_col, 64));
-                ui.painter().circle_filled(dot_center, 3.0, dot_col);
+                    .rect_filled(swatch_rect, CornerRadius::same(1), swatch_col);
 
-                let text_x = rect.left() + 25.0;
+                let text_x = rect.left() + 22.0;
                 let lw = label_galley.size().x;
                 ui.painter().galley_with_override_text_color(
                     Pos2::new(text_x, cy - label_galley.size().y * 0.5),
@@ -483,10 +479,10 @@ fn draw_sim_switcher_popover(
                         ui.horizontal(|ui| {
                             ui.set_width(inner_w);
                             ui.label(tracked_job(
-                                "SIMULATIONS",
-                                FontId::new(10.5, semibold_family()),
+                                "Simulations",
+                                FontId::new(12.0, display_family()),
                                 theme.text_primary,
-                                1.2,
+                                0.0,
                             ));
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(tracked_job(
@@ -586,10 +582,10 @@ fn draw_sim_switcher_popover(
                                     first_group = false;
 
                                     let cat_job = tracked_job(
-                                        &cat.label().to_ascii_uppercase(),
-                                        FontId::new(9.8, semibold_family()),
+                                        cat.label(),
+                                        FontId::new(10.5, semibold_family()),
                                         theme.text_muted,
-                                        0.9,
+                                        0.2,
                                     );
                                     let (cat_rect, _) = ui.allocate_exact_size(
                                         Vec2::new(row_w, 18.0),
@@ -619,16 +615,13 @@ fn draw_sim_switcher_popover(
                                         let (bg, border) = if is_curr {
                                             (theme.accent_soft, theme.accent_border)
                                         } else if row_resp.hovered() {
-                                            (
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                                                Color32::TRANSPARENT,
-                                            )
+                                            (INST_BG_HOVER, Color32::TRANSPARENT)
                                         } else {
                                             (Color32::TRANSPARENT, Color32::TRANSPARENT)
                                         };
                                         ui.painter().rect(
                                             row_rect,
-                                            CornerRadius::same(8),
+                                            CornerRadius::same(3),
                                             bg,
                                             Stroke::new(1.0, border),
                                             StrokeKind::Inside,
@@ -639,22 +632,17 @@ fn draw_sim_switcher_popover(
                                             entry.accent_rgb[1],
                                             entry.accent_rgb[2],
                                         );
-                                        let dot_pos = Pos2::new(
-                                            row_rect.left() + 13.0,
-                                            row_rect.top() + 15.0,
+                                        let swatch_rect = Rect::from_min_size(
+                                            Pos2::new(row_rect.left() + 10.0, row_rect.top() + 8.0),
+                                            Vec2::new(3.0, 14.0),
                                         );
-                                        if is_curr {
-                                            ui.painter().circle_filled(
-                                                dot_pos,
-                                                5.5,
-                                                with_alpha(theme.accent, 68),
-                                            );
-                                            ui.painter().circle_filled(dot_pos, 3.3, theme.accent);
-                                        } else {
-                                            ui.painter().circle_filled(dot_pos, 3.3, entry_accent);
-                                        }
+                                        ui.painter().rect_filled(
+                                            swatch_rect,
+                                            CornerRadius::same(1),
+                                            if is_curr { theme.accent } else { entry_accent },
+                                        );
 
-                                        let text_left = row_rect.left() + 25.0;
+                                        let text_left = row_rect.left() + 21.0;
                                         let title_col = if is_curr {
                                             theme.accent_bright
                                         } else {
@@ -664,45 +652,13 @@ fn draw_sim_switcher_popover(
                                             entry.switch_label,
                                             FontId::new(12.0, semibold_family()),
                                             title_col,
-                                            0.15,
+                                            0.1,
                                         ));
                                         ui.painter().galley(
                                             Pos2::new(text_left, row_rect.top() + 7.0),
                                             title_g,
                                             title_col,
                                         );
-
-                                        if is_curr {
-                                            let tag_g = ui.painter().layout_job(tracked_job(
-                                                "ACTIVE",
-                                                FontId::new(9.0, semibold_family()),
-                                                theme.accent_bright,
-                                                0.55,
-                                            ));
-                                            let tw = tag_g.size().x + 12.0;
-                                            let tag_rect = Rect::from_min_size(
-                                                Pos2::new(
-                                                    row_rect.right() - tw - 8.0,
-                                                    row_rect.top() + 6.5,
-                                                ),
-                                                Vec2::new(tw, 16.0),
-                                            );
-                                            ui.painter().rect(
-                                                tag_rect,
-                                                CornerRadius::same(8),
-                                                theme.accent_soft,
-                                                Stroke::new(1.0, theme.accent_border),
-                                                StrokeKind::Inside,
-                                            );
-                                            ui.painter().galley(
-                                                Pos2::new(
-                                                    tag_rect.left() + 6.0,
-                                                    tag_rect.center().y - tag_g.size().y * 0.5,
-                                                ),
-                                                tag_g,
-                                                theme.accent_bright,
-                                            );
-                                        }
 
                                         let mut tag_job = LayoutJob {
                                             wrap: TextWrapping {
@@ -779,13 +735,14 @@ fn draw_sim_switcher_popover(
                 bg_slot,
                 build_glass_shapes(
                     inner.response.rect,
-                    12.0,
+                    4.0,
                     screen_size,
                     glass_tex_id,
                     theme.glass_bg_elevated,
                     theme.glass_border_strong,
                 ),
             );
+            paint_top_accent_rule(ui.painter(), inner.response.rect, theme.accent);
         });
 
     let pop_rect = area_resp.response.rect;

@@ -295,13 +295,6 @@ export function mountSimSwitcher({
       nameEl.textContent = sim.shortLabel;
       head.appendChild(nameEl);
 
-      if (isCurrent) {
-        const activeTag = document.createElement('span');
-        activeTag.className = 'sim-switch-active-tag';
-        activeTag.textContent = 'Active';
-        head.appendChild(activeTag);
-      }
-
       const taglineEl = document.createElement('span');
       taglineEl.className = 'sim-switch-item-tagline';
       taglineEl.textContent = sim.tagline || sim.title;

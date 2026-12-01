@@ -3,13 +3,13 @@
  * Interstellar Observatory Homepage — Automated Hardware Chrome QA, Low-Resource Audit & Visual Capture Suite
  *
  * Verifies:
- *  1. Homepage Load & Zero Errors (1440x810): 0 console/runtime/HTTP errors, 8 cards, all preview <img> loaded, 0 horizontal overflow
+ *  1. Homepage Load & Zero Errors (1440x810): 0 console/runtime/HTTP errors, 9 cards, all preview <img> loaded, 0 horizontal overflow
  *  2. Strict Low-Resource Audit: 0 <canvas> elements, 0 idle rAF ticks over 1500ms, 0 milkyway_4k.jpg requests, total transfer < 1.2 MB
- *  3. Interactive UX Flows: hero spotlight switcher, category filter pills, global WebGL2 <-> WebGPU toggle,
- *     Quick-Inspect <dialog> dossier (open, 6 presets + equation, close button + Escape),
- *     and Navigation E2E (launch simulator with ?backend=webgpu + return via #sim-switch-home preserving ?backend=webgpu)
+ *  3. Interactive UX Flows: hero stage rail switcher, scrolled header separation, catalog category filters,
+ *     global WebGL2 <-> WebGPU toggle, Quick-Inspect <dialog> dossier (open, 6 presets + equation, close button + Escape),
+ *     Controls/Footer section + Shortcuts <dialog>, and Navigation E2E (launch ?backend=webgpu + return via #sim-switch-home)
  *  4. Routing Backwards Compatibility: /?sim=pulsar&backend=webgpu redirects to /sims/pulsar/?backend=webgpu; /?hub renders homepage
- *  5. Visual Screenshots at desktop (1440x810) and mobile (390x844, zero horizontal overflow)
+ *  5. Visual Screenshots at desktop (1440x810 hero + scrolled catalog + controls/footer) and mobile (390x844, zero horizontal overflow)
  */
 
 import fs from 'node:fs';
@@ -156,8 +156,9 @@ async function main() {
     await cdp.send('Page.navigate', { url: homeUrl });
 
     await waitForCondition(
-      `document.readyState === 'complete' && document.querySelectorAll('#catalog-grid .sim-card').length === 9 && document.getElementById('stage-bg-img')?.complete && document.getElementById('stage-bg-img')?.naturalWidth > 0`
+      `document.readyState === 'complete' && document.querySelectorAll('#catalog-grid .sim-card').length === 9 && document.querySelectorAll('#hero-stage-rail .stage-rail-tab').length === 9 && document.getElementById('stage-bg-img')?.complete && document.getElementById('stage-bg-img')?.naturalWidth > 0`
     );
+    await evalJS(`document.fonts ? document.fonts.ready : Promise.resolve()`, true);
     await sleep(300);
 
     // Capture full-bleed Observatory Hero screenshot
@@ -178,14 +179,17 @@ async function main() {
         };
         await new Promise((r) => setTimeout(r, 1500));
         window.requestAnimationFrame = origRaf;
+        const heroRect = document.getElementById('hero-stage')?.getBoundingClientRect();
+        const headerScrolledAtTop = document.getElementById('obs-header')?.classList.contains('is-scrolled');
         return {
           canvasCount,
           idleRafCount: rafCount,
           scrollWidth: document.documentElement.scrollWidth,
           innerWidth: window.innerWidth,
           overflowPx: document.documentElement.scrollWidth - window.innerWidth,
-          scrollHeight: document.documentElement.scrollHeight,
+          heroHeight: heroRect ? heroRect.height : 0,
           innerHeight: window.innerHeight,
+          headerScrolledAtTop,
         };
       })()`,
       true
@@ -193,6 +197,7 @@ async function main() {
 
     const loadStats = await evalJS(`(() => {
       const cards = Array.from(document.querySelectorAll('#catalog-grid .sim-card'));
+      const railTabs = Array.from(document.querySelectorAll('#hero-stage-rail .stage-rail-tab'));
       const imgs = Array.from(document.querySelectorAll('img')).map((img) => ({
         id: img.id || img.closest('.sim-card')?.dataset?.simId || 'img',
         src: img.getAttribute('src'),
@@ -202,9 +207,10 @@ async function main() {
       }));
       return {
         cardCount: cards.length,
+        railTabCount: railTabs.length,
         cardIds: cards.map((c) => c.dataset.simId),
         imgCount: imgs.length,
-        allImgsLoaded: imgs.length >= 8 && imgs.every((i) => i.complete && i.naturalWidth > 0),
+        allImgsLoaded: imgs.length >= 9 && imgs.every((i) => i.complete && i.naturalWidth > 0),
         imgs,
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
@@ -225,20 +231,20 @@ async function main() {
     // =========================================================================
     // TEST 3: Interactive UX Flows
     // =========================================================================
-    console.log('3. Testing interactive UX flows (Filmstrip Switcher, Filters, Backend Toggle, Dossier, Controls, Navigation E2E)...');
+    console.log('3. Testing interactive UX flows (Stage Rail, Scrolled Catalog, Filters, Backend Toggle, Dossier, Controls, Navigation E2E)...');
 
-    // 3a. Bottom filmstrip spotlight switcher (Black Hole -> Wormhole)
+    // 3a. Hero stage rail spotlight switcher (Black Hole -> Wormhole)
     const heroBefore = await evalJS(`({
       title: document.getElementById('hero-sim-title')?.textContent?.trim(),
       imgSrc: document.getElementById('stage-bg-img')?.getAttribute('src'),
       launchHref: document.getElementById('hero-launch-btn')?.getAttribute('href'),
     })`);
 
-    await evalJS(`document.querySelector('#catalog-grid .sim-card[data-sim-id="wormhole"] .sim-card-select')?.click()`);
+    await evalJS(`document.querySelector('#hero-stage-rail .stage-rail-tab[data-sim-id="wormhole"]')?.click()`);
     await waitForCondition(
       `document.getElementById('stage-bg-img')?.getAttribute('src')?.includes('wormhole.webp') && document.getElementById('stage-bg-img')?.complete && document.getElementById('stage-bg-img')?.naturalWidth > 0`
     );
-    await sleep(220);
+    await sleep(240);
 
     const shotWormholeSpotlight = await captureShot('02_desktop_wormhole_spotlight.png');
     console.log('Captured 02_desktop_wormhole_spotlight.png');
@@ -249,15 +255,27 @@ async function main() {
       imgWidth: document.getElementById('stage-bg-img')?.naturalWidth,
       launchHref: document.getElementById('hero-launch-btn')?.getAttribute('href'),
       activeCardId: document.querySelector('#catalog-grid .sim-card.is-active')?.getAttribute('data-sim-id'),
+      activeTabId: document.querySelector('#hero-stage-rail .stage-rail-tab.is-active')?.getAttribute('data-sim-id'),
       cardBtnPressed: document.querySelector('#catalog-grid .sim-card[data-sim-id="wormhole"] .sim-card-select')?.getAttribute('aria-pressed'),
     })`);
 
-    // Switch back to blackhole for clean baseline
+    // Switch back to blackhole via catalog plate click
     await evalJS(`document.querySelector('#catalog-grid .sim-card[data-sim-id="blackhole"] .sim-card-select')?.click()`);
     await waitForCondition(`document.getElementById('stage-bg-img')?.getAttribute('src')?.includes('blackhole.webp')`);
     await sleep(160);
 
-    // 3b. Category filter pills (General Relativity -> 3 cards; All -> 8 cards)
+    // 3b. Scroll to Catalog section and verify header separation + capture screenshot
+    await evalJS(`window.scrollTo({ top: document.getElementById('simulators').offsetTop - 64, behavior: 'instant' })`);
+    await sleep(260);
+    const catalogScrollState = await evalJS(`({
+      headerScrolled: document.getElementById('obs-header')?.classList.contains('is-scrolled'),
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    const shotDesktopCatalog = await captureShot('03_desktop_catalog.png');
+    console.log('Captured 03_desktop_catalog.png');
+
+    // 3c. Category filter tabs (General Relativity -> 3 cards; All -> 9 cards)
     await evalJS(`document.querySelector('#category-filter-bar button[data-category="gr"]')?.click()`);
     await sleep(150);
     const filterGR = await evalJS(`(() => {
@@ -268,8 +286,8 @@ async function main() {
         selected: document.querySelector('#category-filter-bar button[data-category="gr"]')?.getAttribute('aria-selected'),
       };
     })()`);
-    const shotFilteredGR = await captureShot('03_desktop_filtered_gr.png');
-    console.log('Captured 03_desktop_filtered_gr.png');
+    const shotFilteredGR = await captureShot('04_desktop_filtered_gr.png');
+    console.log('Captured 04_desktop_filtered_gr.png');
 
     await evalJS(`document.querySelector('#category-filter-bar button[data-category="all"]')?.click()`);
     await sleep(150);
@@ -281,7 +299,7 @@ async function main() {
       };
     })()`);
 
-    // 3c. Global Backend toggle (WebGL2 -> WebGPU)
+    // 3d. Global Backend toggle (WebGL2 -> WebGPU)
     await evalJS(`document.querySelector('#backend-radiogroup button[data-backend="webgpu"]')?.click()`);
     await sleep(120);
     const backendToggleCheck = await evalJS(`(() => {
@@ -292,13 +310,13 @@ async function main() {
         glChecked,
         gpuChecked,
         launchCount: dynamicLinks.length,
-        allHaveWebGPU: dynamicLinks.length >= 8 && dynamicLinks.every((l) => l.getAttribute('href')?.includes('backend=webgpu')),
+        allHaveWebGPU: dynamicLinks.length >= 9 && dynamicLinks.every((l) => l.getAttribute('href')?.includes('backend=webgpu')),
         sampleHrefs: dynamicLinks.slice(0, 4).map((a) => ({ id: a.id || a.dataset.simLaunch, href: a.getAttribute('href') })),
       };
     })()`);
 
-    // 3d. Quick-Inspect <dialog> dossier (Hero inspect button -> 6 presets & equation -> close -> Escape)
-    await evalJS(`document.getElementById('hero-inspect-btn')?.click()`);
+    // 3e. Quick-Inspect <dialog> dossier (Card dossier button -> 6 presets & equation -> close -> Escape)
+    await evalJS(`document.querySelector('.sim-card[data-sim-id="blackhole"] .sim-card-dossier')?.click()`);
     await waitForCondition(`document.getElementById('sim-dossier')?.open === true`);
     await sleep(200);
 
@@ -313,32 +331,37 @@ async function main() {
       webgpuHref: document.getElementById('dossier-launch-webgpu')?.getAttribute('href'),
     })`);
 
-    const shotDesktopDossier = await captureShot('04_desktop_dossier_open.png');
-    console.log('Captured 04_desktop_dossier_open.png');
+    const shotDesktopDossier = await captureShot('05_desktop_dossier_open.png');
+    console.log('Captured 05_desktop_dossier_open.png');
 
     await evalJS(`document.querySelector('#sim-dossier [data-close-dialog="sim-dossier"]')?.click()`);
     await sleep(140);
     const closedViaButton = await evalJS(`document.getElementById('sim-dossier')?.open === false`);
 
-    // Re-open via Hero Inspect button and verify Escape closes cleanly
-    await evalJS(`document.getElementById('hero-inspect-btn')?.click()`);
+    // Re-open via card dossier button and verify Escape closes cleanly
+    await evalJS(`document.querySelector('.sim-card[data-sim-id="blackhole"] .sim-card-dossier')?.click()`);
     await waitForCondition(`document.getElementById('sim-dossier')?.open === true`);
     await sleep(120);
     await pressKey('Escape', 'Escape', 27);
     const closedViaEscape = await evalJS(`document.getElementById('sim-dossier')?.open === false`);
 
-    // 3e. Controls <dialog> (Topbar Controls button -> screenshot -> Escape)
+    // 3f. Controls & Footer section + Shortcuts <dialog>
+    await evalJS(`window.scrollTo({ top: document.documentElement.scrollHeight - window.innerHeight, behavior: 'instant' })`);
+    await sleep(220);
+    const shotDesktopControlsFooter = await captureShot('06_desktop_controls_footer.png');
+    console.log('Captured 06_desktop_controls_footer.png');
+
     await evalJS(`document.getElementById('open-controls-btn')?.click()`);
     await waitForCondition(`document.getElementById('controls-dialog')?.open === true`);
-    await sleep(180);
-    const shotDesktopControls = await captureShot('05_desktop_controls_dialog.png');
-    console.log('Captured 05_desktop_controls_dialog.png');
+    await sleep(160);
     await pressKey('Escape', 'Escape', 27);
     const controlsClosedViaEscape = await evalJS(`document.getElementById('controls-dialog')?.open === false`);
 
-    // 3f. Navigation E2E: Launch simulator with ?backend=webgpu -> return via #sim-switch-home preserving ?backend=webgpu
+    // 3g. Navigation E2E: Launch simulator with ?backend=webgpu -> return via #sim-switch-home preserving ?backend=webgpu
     currentStep = '4a_launch_blackhole';
     console.log('4. Testing Navigation E2E (Homepage -> sims/blackhole ?backend=webgpu -> #sim-switch-home -> Homepage)...');
+    await evalJS(`window.scrollTo({ top: 0, behavior: 'instant' })`);
+    await sleep(100);
     await evalJS(`document.getElementById('hero-launch-btn')?.click()`);
     const simLaunchDiag = await waitForCondition(`(() => {
       const api = window.__GARGANTUA__;
@@ -423,6 +446,7 @@ async function main() {
     await waitForCondition(
       `document.readyState === 'complete' && document.querySelectorAll('#catalog-grid .sim-card').length === 9 && document.getElementById('stage-bg-img')?.complete && document.getElementById('stage-bg-img')?.naturalWidth > 0`
     );
+    await evalJS(`document.fonts ? document.fonts.ready : Promise.resolve()`, true);
     await sleep(300);
 
     const mobileHeroOverflow = await evalJS(`({
@@ -430,18 +454,18 @@ async function main() {
       innerWidth: window.innerWidth,
       overflowPx: document.documentElement.scrollWidth - window.innerWidth,
     })`);
-    const shotMobileHero = await captureShot('06_mobile_top.png');
-    console.log('Captured 06_mobile_top.png');
+    const shotMobileHero = await captureShot('07_mobile_top.png');
+    console.log('Captured 07_mobile_top.png');
 
-    await evalJS(`document.getElementById('catalog-grid')?.scrollIntoView({ behavior: 'instant', block: 'center' })`);
+    await evalJS(`window.scrollTo({ top: document.getElementById('simulators').offsetTop - 54, behavior: 'instant' })`);
     await sleep(350);
     const mobileCatalogOverflow = await evalJS(`({
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
       overflowPx: document.documentElement.scrollWidth - window.innerWidth,
     })`);
-    const shotMobileCatalog = await captureShot('07_mobile_filmstrip.png');
-    console.log('Captured 07_mobile_filmstrip.png');
+    const shotMobileCatalog = await captureShot('08_mobile_catalog.png');
+    console.log('Captured 08_mobile_catalog.png');
 
     // =========================================================================
     // Report & Assertions
@@ -449,6 +473,7 @@ async function main() {
     const report = {
       loadStats,
       idleAudit,
+      catalogScrollState,
       network: {
         requestCount: homepageReqList.length,
         totalBytes: homepageTotalBytes,
@@ -481,11 +506,12 @@ async function main() {
       screenshots: {
         desktopHero: shotDesktopHero,
         desktopWormholeSpotlight: shotWormholeSpotlight,
+        desktopCatalog: shotDesktopCatalog,
         desktopFilteredGR: shotFilteredGR,
         desktopDossier: shotDesktopDossier,
-        desktopControls: shotDesktopControls,
+        desktopControlsFooter: shotDesktopControlsFooter,
         mobileTop: shotMobileHero,
-        mobileFilmstrip: shotMobileCatalog,
+        mobileCatalog: shotMobileCatalog,
       },
       errors: { consoleErrors, consoleWarnings, exceptions, failedRequests },
     };
@@ -506,7 +532,11 @@ async function main() {
     check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
     check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
 
-    check(loadStats.cardCount === 9, 'All 9 simulator filmstrip cards rendered', loadStats.cardIds.join(', '));
+    check(
+      loadStats.cardCount === 9 && loadStats.railTabCount === 9,
+      'All 9 simulator catalog plates and 9 hero stage tabs rendered',
+      loadStats.cardIds.join(', ')
+    );
     check(
       loadStats.allImgsLoaded === true,
       'All homepage preview <img> elements decoded cleanly (complete && naturalWidth > 0)',
@@ -515,9 +545,15 @@ async function main() {
     check(
       idleAudit.scrollWidth <= idleAudit.innerWidth &&
         loadStats.scrollWidth <= loadStats.innerWidth &&
-        idleAudit.scrollHeight <= idleAudit.innerHeight + 1,
-      'Single-viewport desktop fit (zero horizontal or vertical overflow at 1440x810)',
-      `w=${idleAudit.scrollWidth}/${idleAudit.innerWidth}, h=${idleAudit.scrollHeight}/${idleAudit.innerHeight}`
+        catalogScrollState.scrollWidth <= catalogScrollState.innerWidth &&
+        idleAudit.heroHeight >= DESKTOP_H - 1,
+      'Zero horizontal overflow on desktop (hero + scrolled catalog) and full-bleed hero fills 100dvh',
+      `w=${idleAudit.scrollWidth}/${idleAudit.innerWidth}, heroH=${idleAudit.heroHeight}/${DESKTOP_H}`
+    );
+    check(
+      idleAudit.headerScrolledAtTop === false && catalogScrollState.headerScrolled === true,
+      'Header transitions cleanly from borderless at y=0 to solid separated bar when scrolled',
+      `atTop=${idleAudit.headerScrolledAtTop}, scrolled=${catalogScrollState.headerScrolled}`
     );
 
     check(idleAudit.canvasCount === 0, 'Zero <canvas> elements on homepage', `canvasCount=${idleAudit.canvasCount}`);
@@ -544,8 +580,9 @@ async function main() {
         heroAfter.imgWidth > 0 &&
         heroAfter.launchHref?.includes('sims/wormhole') &&
         heroAfter.activeCardId === 'wormhole' &&
+        heroAfter.activeTabId === 'wormhole' &&
         heroAfter.cardBtnPressed === 'true',
-      'Filmstrip spotlight switcher updates stage backdrop, title, active pill, and launch href',
+      'Stage rail switcher updates stage backdrop, title, active tab, catalog card, and launch href',
       `${heroBefore.title} -> ${heroAfter.title}`
     );
 
@@ -555,7 +592,7 @@ async function main() {
         filterGR.ids.includes('binary') &&
         filterGR.ids.includes('lens-cluster') &&
         filterAll.count === 9,
-      'Category filter pills filter General Relativity to 3 sims (blackhole, binary, lens-cluster) and restore all 9',
+      'Category filter tabs filter General Relativity to 3 sims (blackhole, binary, lens-cluster) and restore all 9',
       `GR=[${filterGR.ids.join(', ')}], All=${filterAll.count}`
     );
 
@@ -563,7 +600,7 @@ async function main() {
       backendToggleCheck.glChecked === 'false' &&
         backendToggleCheck.gpuChecked === 'true' &&
         backendToggleCheck.allHaveWebGPU === true,
-      'Global backend toggle WebGL2 -> WebGPU updates launch hrefs across Hero & Filmstrip',
+      'Global backend toggle WebGL2 -> WebGPU updates launch hrefs across Hero & Catalog',
       `${backendToggleCheck.launchCount} launch links synced`
     );
 
@@ -574,7 +611,7 @@ async function main() {
         closedViaButton === true &&
         closedViaEscape === true &&
         controlsClosedViaEscape === true,
-      'Quick-Inspect <dialog> dossier (6 presets + equation) and Controls <dialog> open and close cleanly',
+      'Quick-Inspect <dialog> dossier (6 presets + equation) and Shortcuts <dialog> open and close cleanly',
       `presets=${dossierOpenCheck.presetCount}, eq="${dossierOpenCheck.equation}"`
     );
 
@@ -615,10 +652,12 @@ async function main() {
     );
 
     check(
-      mobileHeroOverflow.scrollWidth <= mobileHeroOverflow.innerWidth &&
+      mobileHeroOverflow.scrollWidth <= MOBILE_W &&
+        mobileCatalogOverflow.scrollWidth <= MOBILE_W &&
+        mobileHeroOverflow.scrollWidth <= mobileHeroOverflow.innerWidth &&
         mobileCatalogOverflow.scrollWidth <= mobileCatalogOverflow.innerWidth,
-      'Zero horizontal overflow at mobile 390x844 (top + filmstrip)',
-      `top=${mobileHeroOverflow.scrollWidth}/${mobileHeroOverflow.innerWidth}, dock=${mobileCatalogOverflow.scrollWidth}/${mobileCatalogOverflow.innerWidth}`
+      'Zero horizontal overflow at mobile 390x844 (top + catalog)',
+      `top=${mobileHeroOverflow.scrollWidth}/${mobileHeroOverflow.innerWidth}, catalog=${mobileCatalogOverflow.scrollWidth}/${mobileCatalogOverflow.innerWidth}`
     );
 
     console.log(`\nHOMEPAGE QA REPORT WRITTEN: ${path.join(SHOT_DIR, 'homepage_qa_report.json')}`);

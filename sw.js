@@ -10,7 +10,7 @@
  *   fallback for offline launches.
  */
 
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const SHELL_CACHE = `interstellar-shell-${CACHE_VERSION}`;
 const ASSET_CACHE = `interstellar-assets-${CACHE_VERSION}`;
 
@@ -22,7 +22,13 @@ const SHELL_PRECACHE = [
   './home/app.js',
   './home/catalogData.js',
   './shared/simRegistry.js',
+  './shared/ui/fonts.css',
   './shared/ui/base.css',
+  './shared/assets/fonts/space-grotesk-500.woff2',
+  './shared/assets/fonts/space-grotesk-700.woff2',
+  './shared/assets/fonts/ibm-plex-sans-400.woff2',
+  './shared/assets/fonts/ibm-plex-sans-500.woff2',
+  './shared/assets/fonts/ibm-plex-sans-600.woff2',
   './shared/assets/app-icon.svg',
 ];
 

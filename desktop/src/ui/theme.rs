@@ -14,6 +14,12 @@ use crate::sims::SimTheme;
 pub(crate) const HUD_PAD: f32 = 16.0;
 pub(crate) const DRAWER_WIDTH: f32 = 352.0;
 
+pub(crate) const INST_BG: Color32 = Color32::from_rgba_premultiplied(9, 11, 15, 232);
+pub(crate) const INST_BG_ELEVATED: Color32 = Color32::from_rgba_premultiplied(13, 15, 22, 246);
+pub(crate) const INST_BG_HOVER: Color32 = Color32::from_rgba_premultiplied(19, 24, 34, 242);
+pub(crate) const INST_BORDER: Color32 = Color32::from_rgba_premultiplied(26, 26, 27, 28);
+pub(crate) const INST_BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(52, 53, 54, 56);
+
 pub(crate) type IconPainter<'a> = &'a dyn Fn(&Painter, Pos2, Color32);
 
 fn load_first_font_dedup<P: AsRef<Path>>(
@@ -102,29 +108,27 @@ pub fn configure_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     let mut loaded_by_path: HashMap<PathBuf, String> = HashMap::new();
 
+    fonts.font_data.insert(
+        "ibm_plex_regular".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../../assets/fonts/ibm-plex-sans-400.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "ibm_plex_semibold".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../../assets/fonts/ibm-plex-sans-600.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "space_grotesk_bold".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../../assets/fonts/space-grotesk-700.ttf"
+        ))),
+    );
+
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let (sans_reg, sans_semi, sans_fallback, math_fallback, mono_reg) = (
-        load_first_font_dedup(
-            &[
-                "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_sans",
-        ),
-        load_first_font_dedup(
-            &[
-                "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_semibold",
-        ),
+    let (sans_fallback, math_fallback) = (
         load_first_font_dedup(
             &[
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -140,43 +144,10 @@ pub fn configure_fonts(ctx: &Context) {
             &mut fonts.font_data,
             "sys_math_fallback",
         ),
-        load_first_font_dedup(
-            &[
-                "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_mono",
-        ),
     );
 
     #[cfg(target_os = "windows")]
-    let (sans_reg, sans_semi, sans_fallback, math_fallback, mono_reg) = (
-        load_windows_font_dedup(
-            &[
-                "Inter-Regular.otf",
-                "Inter-Regular.ttf",
-                "segoeui.ttf",
-                "arial.ttf",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_sans",
-        ),
-        load_windows_font_dedup(
-            &[
-                "Inter-SemiBold.otf",
-                "Inter-SemiBold.ttf",
-                "seguisb.ttf",
-                "segoeuib.ttf",
-                "arialbd.ttf",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_semibold",
-        ),
+    let (sans_fallback, math_fallback) = (
         load_windows_font_dedup(
             &["segoeui.ttf", "arial.ttf"],
             &mut loaded_by_path,
@@ -189,45 +160,10 @@ pub fn configure_fonts(ctx: &Context) {
             &mut fonts.font_data,
             "sys_math_fallback",
         ),
-        load_windows_font_dedup(
-            &[
-                "CascadiaMono.ttf",
-                "JetBrainsMono-Regular.ttf",
-                "consola.ttf",
-                "lucon.ttf",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_mono",
-        ),
     );
 
     #[cfg(target_os = "macos")]
-    let (sans_reg, sans_semi, sans_fallback, math_fallback, mono_reg) = (
-        load_macos_font_dedup(
-            &[
-                "Inter-Regular.otf",
-                "Inter-Regular.ttf",
-                "SFNS.ttf",
-                "Arial.ttf",
-                "HelveticaNeue.ttc",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_sans",
-        ),
-        load_macos_font_dedup(
-            &[
-                "Inter-SemiBold.otf",
-                "Inter-SemiBold.ttf",
-                "Arial Bold.ttf",
-                "SFNS.ttf",
-                "HelveticaNeue.ttc",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_semibold",
-        ),
+    let (sans_fallback, math_fallback) = (
         load_macos_font_dedup(
             &["SFNS.ttf", "Arial.ttf", "HelveticaNeue.ttc"],
             &mut loaded_by_path,
@@ -245,52 +181,33 @@ pub fn configure_fonts(ctx: &Context) {
             &mut fonts.font_data,
             "sys_math_fallback",
         ),
-        load_macos_font_dedup(
-            &[
-                "JetBrainsMono-Regular.ttf",
-                "SFNSMono.ttf",
-                "Menlo.ttc",
-                "Monaco.ttf",
-                "Andale Mono.ttf",
-            ],
-            &mut loaded_by_path,
-            &mut fonts.font_data,
-            "sys_mono",
-        ),
     );
 
-    let mut prop_list = Vec::new();
-    let mut semi_list = Vec::new();
-    let mut mono_list = Vec::new();
+    let mut prop_list = vec!["ibm_plex_regular".to_owned()];
+    let mut semi_list = vec!["ibm_plex_semibold".to_owned()];
+    let mut display_list = vec![
+        "space_grotesk_bold".to_owned(),
+        "ibm_plex_semibold".to_owned(),
+    ];
+    let mut mono_list = vec!["ibm_plex_regular".to_owned()];
 
-    if let Some(k) = sans_reg {
-        prop_list.push(k.clone());
-        if sans_semi.is_none() {
-            semi_list.push(k);
-        }
-    }
-    if let Some(k) = sans_semi {
-        semi_list.push(k);
-    }
-    if let Some(k) = mono_reg {
-        mono_list.push(k);
-    }
     if let Some(k) = sans_fallback {
         prop_list.push(k.clone());
         semi_list.push(k.clone());
+        display_list.push(k.clone());
         mono_list.push(k);
     }
     if let Some(k) = math_fallback {
         prop_list.push(k.clone());
         semi_list.push(k.clone());
+        display_list.push(k.clone());
         mono_list.push(k);
     }
 
     if let Some(existing) = fonts.families.get(&FontFamily::Proportional).cloned() {
         prop_list.extend(existing.clone());
-        semi_list.extend(existing);
-    }
-    if let Some(existing) = fonts.families.get(&FontFamily::Monospace).cloned() {
+        semi_list.extend(existing.clone());
+        display_list.extend(existing.clone());
         mono_list.extend(existing);
     }
 
@@ -298,6 +215,9 @@ pub fn configure_fonts(ctx: &Context) {
     fonts
         .families
         .insert(FontFamily::Name("semibold".into()), semi_list);
+    fonts
+        .families
+        .insert(FontFamily::Name("display".into()), display_list);
     fonts.families.insert(FontFamily::Monospace, mono_list);
 
     ctx.set_fonts(fonts);
@@ -307,8 +227,20 @@ pub(crate) fn semibold_family() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
+pub(crate) fn display_family() -> FontFamily {
+    FontFamily::Name("display".into())
+}
+
 pub(crate) fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+pub(crate) fn paint_top_accent_rule(painter: &Painter, rect: Rect, accent: Color32) {
+    let rule = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+        Pos2::new(rect.right() - 1.0, (rect.top() + 3.0).min(rect.bottom())),
+    );
+    painter.rect_filled(rule, CornerRadius::ZERO, accent);
 }
 
 pub(crate) fn build_glass_shapes(
@@ -323,11 +255,11 @@ pub(crate) fn build_glass_shapes(
     let mut shapes = Vec::with_capacity(3);
 
     let mut shadow = RectShape::filled(
-        rect.translate(Vec2::new(0.0, 6.0)),
+        rect.translate(Vec2::new(0.0, 8.0)),
         cr,
-        Color32::from_black_alpha(64),
+        Color32::from_black_alpha(110),
     );
-    shadow.blur_width = 14.0;
+    shadow.blur_width = 16.0;
     shapes.push(Shape::Rect(shadow));
 
     if let Some(tex_id) = glass_tex_id {
@@ -384,39 +316,39 @@ pub(crate) fn paint_glass_panel(
 pub(crate) fn apply_dark_widget_visuals(ui: &mut Ui, theme: &SimTheme) {
     let v = ui.visuals_mut();
     v.dark_mode = true;
-    v.panel_fill = Color32::from_rgba_unmultiplied(15, 19, 28, 240);
-    v.window_fill = Color32::from_rgba_unmultiplied(15, 19, 28, 240);
-    v.window_stroke = Stroke::new(1.0, theme.glass_border_strong);
-    v.window_corner_radius = CornerRadius::same(8);
-    v.popup_shadow.color = Color32::from_black_alpha(120);
+    v.panel_fill = INST_BG_ELEVATED;
+    v.window_fill = INST_BG_ELEVATED;
+    v.window_stroke = Stroke::new(1.0, INST_BORDER_STRONG);
+    v.window_corner_radius = CornerRadius::same(3);
+    v.popup_shadow.color = Color32::from_black_alpha(140);
 
-    v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(15, 19, 28, 232);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, theme.glass_border_strong);
+    v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(13, 16, 23, 242);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, INST_BORDER_STRONG);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, theme.text_primary);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(3);
 
-    v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(15, 19, 28, 232);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(15, 19, 28, 232);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme.glass_border_strong);
+    v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(13, 16, 23, 242);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(13, 16, 23, 242);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, INST_BORDER_STRONG);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, theme.text_primary);
-    v.widgets.inactive.corner_radius = CornerRadius::same(8);
+    v.widgets.inactive.corner_radius = CornerRadius::same(3);
 
-    v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(24, 30, 44, 242);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(24, 30, 44, 242);
+    v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(22, 27, 38, 246);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(22, 27, 38, 246);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent_border);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, theme.text_primary);
-    v.widgets.hovered.corner_radius = CornerRadius::same(8);
+    v.widgets.hovered.corner_radius = CornerRadius::same(3);
 
     v.widgets.active.bg_fill = theme.accent_soft;
     v.widgets.active.weak_bg_fill = theme.accent_soft;
     v.widgets.active.bg_stroke = Stroke::new(1.0, theme.accent_border);
     v.widgets.active.fg_stroke = Stroke::new(1.0, theme.accent_bright);
-    v.widgets.active.corner_radius = CornerRadius::same(8);
+    v.widgets.active.corner_radius = CornerRadius::same(3);
 
     v.selection.bg_fill = theme.accent_soft;
     v.selection.stroke = Stroke::new(1.0, theme.accent_bright);
 
-    ui.spacing_mut().scroll.bar_width = 5.0;
+    ui.spacing_mut().scroll.bar_width = 4.0;
     ui.spacing_mut().scroll.handle_min_length = 24.0;
 }
 
@@ -722,19 +654,19 @@ pub(crate) fn tracked_job(
 }
 
 pub(crate) fn draw_badge(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) {
-    let font = FontId::new(10.3, semibold_family());
+    let font = FontId::new(10.5, semibold_family());
     let job = tracked_job(text, font, fg, 0.2);
     let galley = ui.painter().layout_job(job);
-    let size = Vec2::new(galley.size().x + 14.0, 19.0);
+    let size = Vec2::new(galley.size().x + 12.0, 20.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect(
         rect,
-        CornerRadius::same(10),
+        CornerRadius::same(2),
         bg,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    let text_pos = Pos2::new(rect.left() + 7.0, rect.center().y - galley.size().y * 0.5);
+    let text_pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
     ui.painter().galley(text_pos, galley, fg);
 }
 
@@ -753,7 +685,7 @@ pub(crate) fn draw_pill_button(
     let font = FontId::new(11.5, semibold_family());
     let galley = ui
         .painter()
-        .layout_job(tracked_job(label, font, Color32::PLACEHOLDER, 0.25));
+        .layout_job(tracked_job(label, font, Color32::PLACEHOLDER, 0.15));
 
     let dot_w = if warm_dot { 11.0 } else { 0.0 };
     let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
@@ -768,11 +700,15 @@ pub(crate) fn draw_pill_button(
     }
 
     let (fill, border, fg) = if active {
-        (theme.accent_soft, theme.accent_border, theme.accent_bright)
+        (
+            with_alpha(theme.accent, 34),
+            with_alpha(theme.accent, 145),
+            theme.accent_bright,
+        )
     } else if resp.hovered() {
         (
-            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            Color32::TRANSPARENT,
+            INST_BG_HOVER,
+            Color32::from_rgba_unmultiplied(235, 240, 248, 36),
             theme.text_primary,
         )
     } else {
@@ -783,9 +719,18 @@ pub(crate) fn draw_pill_button(
         )
     };
 
-    let cr = CornerRadius::same((min_height * 0.5).ceil() as u8);
+    let cr = CornerRadius::same(3);
     ui.painter()
         .rect(rect, cr, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+
+    if active {
+        let bottom_rule = Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, (rect.bottom() - 2.0).max(rect.top())),
+            Pos2::new(rect.right() - 1.0, rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(bottom_rule, CornerRadius::ZERO, theme.accent);
+    }
 
     let mut cursor_x = rect.left() + pad_x;
     let cy = rect.center().y;
@@ -822,9 +767,9 @@ pub(crate) fn draw_pill_button(
         let k_border = if active {
             with_alpha(theme.accent, 110)
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+            Color32::from_rgba_unmultiplied(235, 240, 248, 36)
         };
-        let k_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 13);
+        let k_bg = Color32::from_rgba_unmultiplied(235, 240, 248, 12);
         let k_fg = if active {
             theme.accent_bright
         } else {
@@ -832,7 +777,7 @@ pub(crate) fn draw_pill_button(
         };
         ui.painter().rect(
             k_rect,
-            CornerRadius::same(4),
+            CornerRadius::same(2),
             k_bg,
             Stroke::new(1.0, k_border),
             StrokeKind::Inside,
@@ -867,12 +812,12 @@ pub(crate) fn draw_standalone_glass_pill(
     let font = FontId::new(12.0, semibold_family());
     let galley = ui
         .painter()
-        .layout_job(tracked_job(label, font, Color32::PLACEHOLDER, 0.35));
+        .layout_job(tracked_job(label, font, Color32::PLACEHOLDER, 0.2));
     let keycap_w = keycap
         .map(|k| (k.len() as f32 * 6.5 + 8.0).max(16.0) + 6.0)
         .unwrap_or(0.0);
-    let w = 13.0 * 2.0 + 20.0 + galley.size().x + keycap_w;
-    let h = 36.0;
+    let w = 12.0 * 2.0 + 20.0 + galley.size().x + keycap_w;
+    let h = 34.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -880,31 +825,27 @@ pub(crate) fn draw_standalone_glass_pill(
 
     let (fill, border, fg) = if active {
         (
-            with_alpha(theme.accent_soft, 210),
+            with_alpha(theme.accent, 34),
             theme.accent_border,
             theme.accent_bright,
         )
     } else if resp.hovered() {
-        (
-            Color32::from_rgba_unmultiplied(20, 24, 34, 200),
-            theme.glass_border_strong,
-            theme.text_primary,
-        )
+        (INST_BG_HOVER, INST_BORDER_STRONG, theme.text_primary)
     } else {
-        (theme.glass_bg, theme.glass_border, theme.text_primary)
+        (INST_BG, INST_BORDER, theme.text_primary)
     };
 
     paint_glass_panel(
         ui.painter(),
         rect,
-        18.0,
+        3.0,
         screen_size,
         glass_tex_id,
         fill,
         border,
     );
 
-    let mut x = rect.left() + 13.0;
+    let mut x = rect.left() + 12.0;
     let cy = rect.center().y;
     icon(ui.painter(), Pos2::new(x + 7.0, cy), fg);
     x += 20.0;
@@ -923,9 +864,9 @@ pub(crate) fn draw_standalone_glass_pill(
         let k_rect = Rect::from_center_size(Pos2::new(x + kw * 0.5, cy), Vec2::new(kw, 16.0));
         ui.painter().rect(
             k_rect,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 13),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(235, 240, 248, 12),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 240, 248, 36)),
             StrokeKind::Inside,
         );
         let k_galley = ui.painter().layout_job(tracked_job(

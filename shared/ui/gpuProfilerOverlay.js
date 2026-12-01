@@ -14,8 +14,8 @@ export function createGpuProfilerOverlay(mountEl) {
   root.innerHTML = `
     <div class="gp-header">
       <div class="gp-title-wrap">
-        <span class="gp-eyebrow">GPU PASS PROFILER</span>
-        <span class="gp-badge" id="gp-backend-badge">WEBGL2 · TIMER</span>
+        <span class="gp-eyebrow">GPU pass profiler</span>
+        <span class="gp-badge" id="gp-backend-badge">WebGL2 · Timer</span>
       </div>
       <div class="gp-total-wrap">
         <span class="gp-total-val" id="gp-total-val">-- ms</span>
