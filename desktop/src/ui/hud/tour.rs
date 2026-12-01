@@ -76,20 +76,11 @@ pub(crate) fn draw_physics_tour(
                 }
 
                 let (fill, border) = if is_active {
-                    (
-                        INST_BG_HOVER,
-                        theme.accent_border,
-                    )
+                    (INST_BG_HOVER, theme.accent_border)
                 } else if resp.hovered() {
-                    (
-                        INST_BG_HOVER,
-                        theme.glass_border_strong,
-                    )
+                    (INST_BG_HOVER, theme.glass_border_strong)
                 } else {
-                    (
-                        INST_BG,
-                        theme.glass_border,
-                    )
+                    (INST_BG, theme.glass_border)
                 };
 
                 ui.painter().rect(

@@ -23,12 +23,7 @@ fn draw_square_close_button(ui: &mut egui::Ui) -> egui::Response {
     ui.painter().rect(
         c_rect,
         CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(
-            235,
-            240,
-            248,
-            if c_resp.hovered() { 26 } else { 10 },
-        ),
+        Color32::from_rgba_unmultiplied(235, 240, 248, if c_resp.hovered() { 26 } else { 10 }),
         Stroke::new(
             1.0,
             if c_resp.hovered() {

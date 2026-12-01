@@ -118,11 +118,8 @@ pub(crate) fn draw_top_left_card(
                             } else {
                                 theme.accent
                             };
-                            ui.painter().rect_filled(
-                                bar_rect,
-                                CornerRadius::same(1),
-                                core_color,
-                            );
+                            ui.painter()
+                                .rect_filled(bar_rect, CornerRadius::same(1), core_color);
 
                             let title_job = tracked_job(
                                 meta.brand_title,
@@ -618,10 +615,7 @@ fn draw_sim_switcher_popover(
                                         let (bg, border) = if is_curr {
                                             (theme.accent_soft, theme.accent_border)
                                         } else if row_resp.hovered() {
-                                            (
-                                                INST_BG_HOVER,
-                                                Color32::TRANSPARENT,
-                                            )
+                                            (INST_BG_HOVER, Color32::TRANSPARENT)
                                         } else {
                                             (Color32::TRANSPARENT, Color32::TRANSPARENT)
                                         };

@@ -58,8 +58,10 @@ pub(super) fn draw_filmstrip_dock(
                 } else {
                     x0 + slot_w
                 };
-                let slot_rect =
-                    Rect::from_min_max(Pos2::new(x0, rail_rect.top()), Pos2::new(x1, rail_rect.bottom()));
+                let slot_rect = Rect::from_min_max(
+                    Pos2::new(x0, rail_rect.top()),
+                    Pos2::new(x1, rail_rect.bottom()),
+                );
                 let resp = ui.interact(
                     slot_rect,
                     ui.scope_id().with(("rail_slot", idx)),
@@ -71,8 +73,11 @@ pub(super) fn draw_filmstrip_dock(
 
                 let is_active = item.sim == state.spotlight;
                 if is_active {
-                    ui.painter()
-                        .rect_filled(slot_rect, CornerRadius::ZERO, with_alpha(item.accent, 26));
+                    ui.painter().rect_filled(
+                        slot_rect,
+                        CornerRadius::ZERO,
+                        with_alpha(item.accent, 26),
+                    );
                     let bar = Rect::from_min_max(
                         Pos2::new(slot_rect.left() + 1.0, slot_rect.top() + 1.0),
                         Pos2::new(slot_rect.right() - 1.0, slot_rect.top() + 3.0),

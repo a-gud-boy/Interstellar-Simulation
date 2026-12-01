@@ -89,7 +89,10 @@ pub(crate) fn draw_bottom_dock(
 
                             if is_act {
                                 let bar = Rect::from_min_max(
-                                    Pos2::new(rect.left() + 1.0, (rect.bottom() - 2.0).max(rect.top())),
+                                    Pos2::new(
+                                        rect.left() + 1.0,
+                                        (rect.bottom() - 2.0).max(rect.top()),
+                                    ),
                                     Pos2::new(rect.right() - 1.0, rect.bottom()),
                                 );
                                 ui.painter()

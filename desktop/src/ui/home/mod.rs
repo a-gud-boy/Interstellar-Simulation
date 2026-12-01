@@ -273,8 +273,7 @@ pub(super) fn draw_accent_pill_button(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let fill = if resp.hovered() { bright } else { accent };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(3), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
     ui.painter().galley(
         Pos2::new(
             rect.center().x - g.size().x * 0.5,
@@ -364,8 +363,7 @@ fn draw_floating_topbar(
                 ui.spacing_mut().item_spacing.x = 10.0;
 
                 // Brand lockup
-                let (mark_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+                let (mark_rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
                 draw_brand_mark(
                     ui.painter(),
                     mark_rect.center(),
@@ -581,15 +579,7 @@ pub fn draw_homepage(
     draw_stage_backdrop(ctx, state, screen, active);
     draw_floating_topbar(ctx, screen, pad_x, state, active);
     draw_mission_brief(ctx, screen, pad_x, dock_top_y, state, active, &mut action);
-    cards::draw_filmstrip_dock(
-        ctx,
-        screen,
-        pad_x,
-        dock_top_y,
-        rail_h,
-        state,
-        &mut action,
-    );
+    cards::draw_filmstrip_dock(ctx, screen, pad_x, dock_top_y, rail_h, state, &mut action);
 
     if state.controls_open {
         dossier::draw_controls_modal(ctx, screen, state, active, adapter_label);
