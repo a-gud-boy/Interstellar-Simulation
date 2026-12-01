@@ -10,6 +10,7 @@
 
 import { loadSkyTextureWebGL, loadSkyTextureWebGPU } from '../assets/skyLoader.js';
 import { mountSimSwitcher } from '../ui/simSwitcher.js';
+import { initLiquidGlass } from '../ui/liquidGlass.js';
 import { createPhysicsTour } from '../ui/physicsTour.js';
 import { createGpuProfilerOverlay } from '../ui/gpuProfilerOverlay.js';
 import { createHelpMenu } from '../ui/helpMenu.js';
@@ -207,6 +208,8 @@ export async function createSimApp(config) {
 
   let activeBackend = urlState.backend || resolveInitialBackend(storageKey);
   state.backend = activeBackend;
+
+  initLiquidGlass();
 
   const simSwitcher = mountSimSwitcher({
     currentSimId: simId,

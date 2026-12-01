@@ -81,22 +81,24 @@ pub(crate) fn draw_bottom_dock(
 
                             ui.painter().rect(
                                 rect,
-                                CornerRadius::same(3),
+                                CornerRadius::same(15),
                                 fill,
                                 Stroke::new(1.0, border),
                                 StrokeKind::Inside,
                             );
 
-                            if is_act {
-                                let bar = Rect::from_min_max(
-                                    Pos2::new(
-                                        rect.left() + 1.0,
-                                        (rect.bottom() - 2.0).max(rect.top()),
+                            if is_act && rect.width() > 20.0 {
+                                let pad = 10.0_f32.min(rect.width() * 0.3);
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(rect.left() + pad, rect.top() + 1.5),
+                                        Pos2::new(rect.right() - pad, rect.top() + 1.5),
+                                    ],
+                                    Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 110),
                                     ),
-                                    Pos2::new(rect.right() - 1.0, rect.bottom()),
                                 );
-                                ui.painter()
-                                    .rect_filled(bar, CornerRadius::ZERO, theme.accent);
                             }
 
                             let k_rect = Rect::from_center_size(
@@ -105,7 +107,7 @@ pub(crate) fn draw_bottom_dock(
                             );
                             ui.painter().rect(
                                 k_rect,
-                                CornerRadius::same(2),
+                                CornerRadius::same(6),
                                 Color32::from_rgba_unmultiplied(235, 240, 248, 12),
                                 Stroke::new(
                                     1.0,
