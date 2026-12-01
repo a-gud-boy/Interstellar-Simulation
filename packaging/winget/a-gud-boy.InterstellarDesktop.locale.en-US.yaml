@@ -7,7 +7,7 @@ PublisherUrl: https://github.com/a-gud-boy/Interstellar-Simulation
 PublisherSupportUrl: https://github.com/a-gud-boy/Interstellar-Simulation/issues
 PackageName: Interstellar Observatory
 PackageUrl: https://github.com/a-gud-boy/Interstellar-Simulation
-License: MIT
+License: GPL-3.0-only
 ShortDescription: Nine real-time relativistic GPU ray-tracing simulators built with Rust and wgpu.
 Tags:
   - astrophysics

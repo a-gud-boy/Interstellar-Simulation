@@ -10,7 +10,7 @@ description: >-
 
 # Verify Simulation (`verify-sim`)
 
-Execute the three-tier verification sequence for one target simulation directory (`<sim>` ∈ `sims/blackhole`, `sims/wormhole`, `sims/binary`, `sims/warp`, `sims/supernova`, `sims/pulsar`, `sims/starflight`), or run unified verification via `node scripts/run-tests.mjs` (`--physics`, `--desktop`, `--browser`, `--firefox`, `--all`, `--sim <name>`). Always run commands from the **repository root**.
+Execute the three-tier verification sequence for one target simulation directory (`<sim>` ∈ `sims/blackhole`, `sims/wormhole`, `sims/binary`, `sims/warp`, `sims/supernova`, `sims/pulsar`, `sims/starflight`, `sims/lens-cluster`, `sims/tde`), or run unified verification via `node scripts/run-tests.mjs` (`--physics`, `--desktop`, `--browser`, `--firefox`, `--all`, `--sim <name>`). Always run commands from the **repository root**.
 
 ## Rules
 
@@ -23,17 +23,17 @@ Execute the three-tier verification sequence for one target simulation directory
 
 ### 1. Resolve Target Simulation
 
-Identify `<sim>` from the user's request or the active edited simulation directory (`sims/blackhole`, `sims/wormhole`, `sims/binary`, `sims/warp`, `sims/supernova`, `sims/pulsar`, `sims/starflight`, or `shared/` / `desktop/`). If ambiguous, ask before running.
+Identify `<sim>` from the user's request or the active edited simulation directory (`sims/blackhole`, `sims/wormhole`, `sims/binary`, `sims/warp`, `sims/supernova`, `sims/pulsar`, `sims/starflight`, `sims/lens-cluster`, `sims/tde`, or `shared/` / `desktop/`). If ambiguous, ask before running.
 
 ### 2. Stage 1 — Physics & Dual-Backend Contract Suite (Fail Fast)
 
-Run for one simulation (or run `node scripts/run-tests.mjs --physics` to validate `shared/tests/shared_check.mjs` + all 7 sims, and `node scripts/run-tests.mjs --desktop` for Rust `desktop/` parity & WGSL validation):
+Run for one simulation (or run `node scripts/run-tests.mjs --physics` to validate `shared/tests/shared_check.mjs` + all 9 sims, and `node scripts/run-tests.mjs --desktop` for Rust `desktop/` parity & WGSL validation):
 
 ```bash
 node <sim>/tests/physics_check.mjs
 # or unified runner:
 node scripts/run-tests.mjs --physics --sim <sim>
-# full suite (shared + all 7 sims):
+# full suite (shared + all 9 sims):
 node scripts/run-tests.mjs --physics
 ```
 

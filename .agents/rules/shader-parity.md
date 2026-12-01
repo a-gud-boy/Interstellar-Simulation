@@ -10,7 +10,7 @@ All simulators maintain 1:1 visual and physical parity between **WebGL2** (`WebG
 ## Mandatory Rules
 
 1. **Symmetric Edits**: Any change to physics equations, geodesic integrators, volumetric transfer, uniforms, buffer layouts, or HDR post-processing (`TAA`, bloom, anamorphic flare, AgX composite) in one backend **must** be mirrored in the other backend in the same change.
-   - Changes in `shared/shaders/` (`common.glsl.js`/`common.wgsl.js`, `post.glsl.js`/`post.wgsl.js`, `postConfig.js`) affect **all 7 simulators** — keep GLSL and WGSL exports and optical profiles synchronized.
+   - Changes in `shared/shaders/` (`common.glsl.js`/`common.wgsl.js`, `post.glsl.js`/`post.wgsl.js`, `postConfig.js`) affect **all 9 simulators** — keep GLSL and WGSL exports and optical profiles synchronized.
 2. **Uniform Alignment & Padding**:
    - Pack WGSL `var<uniform>` structs (and WebGL2 `layout(std140)` UBOs where used) strictly as 16-byte aligned `vec4` members (`vec4f`/`vec4<f32>` or `vec4i`) with explicit trailing padding so total byte size is a multiple of 16.
    - Keep `ArrayBuffer` byte allocation, `Float32Array` / `Int32Array` write indices, and struct member order in exact lockstep—never write integer fields through `Float32Array` when WGSL declares `vec4i` (or vice versa).

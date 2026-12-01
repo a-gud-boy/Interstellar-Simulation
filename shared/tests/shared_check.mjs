@@ -125,7 +125,7 @@ assert(
   `files=[${milkywayFiles.join(', ')}], bytes=${skyBytes}`
 );
 
-console.log('\n=== 3. Shared HTML / CSS / Engine / Switcher Wiring Across All 8 Simulators ===');
+console.log('\n=== 3. Shared HTML / CSS / Engine / Switcher Wiring Across All 9 Simulators ===');
 const baseCss = fs.readFileSync(path.join(REPO_ROOT, 'shared/ui/base.css'), 'utf8');
 assert(
   baseCss.includes('.sim-canvas') &&
@@ -293,7 +293,7 @@ assert(
   );
 }
 
-// Verify all 8 CameraController.js use createCanvasRectCache without pointermove reflows
+// Verify all 9 CameraController.js use createCanvasRectCache without pointermove reflows
 const camReflowFree = SIMULATORS.every((sim) => {
   const src = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/CameraController.js'), 'utf8');
   return src.includes('createCanvasRectCache') && !src.includes('getBoundingClientRect');

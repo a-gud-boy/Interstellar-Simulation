@@ -75,7 +75,7 @@ function renderMetainfoXml(version) {
   <name>Interstellar Observatory</name>
   <summary>Real-time relativistic spacetime GPU ray-tracing suite</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <developer id="io.github.a_gud_boy">
     <name>Interstellar Simulation Contributors</name>
   </developer>
@@ -206,7 +206,7 @@ PublisherUrl: ${REPO_URL}
 PublisherSupportUrl: ${REPO_URL}/issues
 PackageName: Interstellar Observatory
 PackageUrl: ${REPO_URL}
-License: MIT
+License: GPL-3.0-only
 ShortDescription: Nine real-time relativistic GPU ray-tracing simulators built with Rust and wgpu.
 Tags:
   - astrophysics

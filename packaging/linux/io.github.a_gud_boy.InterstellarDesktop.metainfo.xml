@@ -4,7 +4,7 @@
   <name>Interstellar Observatory</name>
   <summary>Real-time relativistic spacetime GPU ray-tracing suite</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <developer id="io.github.a_gud_boy">
     <name>Interstellar Simulation Contributors</name>
   </developer>
