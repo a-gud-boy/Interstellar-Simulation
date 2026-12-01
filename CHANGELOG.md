@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.4.4-beta] - 2026-12-02
+
+- **Precision Astronomical Instrument Redesign (Web + Native Rust Desktop)**:
+  - Unified both the web Observatory Homepage / Shared In-Sim HUD (`index.html`, `home/*`, `shared/ui/*`) and the native Rust `wgpu` + `egui` desktop UI (`desktop/src/ui/*`, `desktop/src/sims/mod.rs`) around matte obsidian carbon surfaces (`#08090c` / `#0d1017`), crisp `1px` optical hairlines, tight `2px`–`4px` architectural radii, `2px` top spectral rules, and machined rectangular range sliders while preserving per-simulator spectral accents.
+  - Vendored SIL OFL **Space Grotesk** and **IBM Plex Sans** fonts for both web (`shared/assets/fonts/*.woff2`, `shared/ui/fonts.css`, `sw.js` `v3`) and native desktop (`desktop/assets/fonts/*.ttf`) alongside system/math glyph fallbacks.
+  - Redesigned the Observatory Homepage opening stage with a borderless single-line header (`IntersectionObserver` scroll separation on web, zero idle `rAF`), monumental horizon-anchored display title, lower-edge 9-engine **Optical Engine Selector Rail**, scrollable filterable catalog, and refined Quick-Inspect Dossier & Shortcuts modals.
+  - Expanded desktop `CATALOG` in `desktop/src/ui/home/mod.rs` from 8 to all 9 simulators (adding `TDE Shred`), aligned packaging licenses to `GPL-3.0-only`, and bumped web and native desktop versions to `0.1.4.4 beta` (`desktop/Cargo.toml` `0.1.4-beta.4`).
+
 ## [v0.1.4.3-beta] - 2026-11-28
 
 - **Universal In-Sim Help Menu (`?` / `F1`, Web + Native Rust Desktop)**:

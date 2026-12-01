@@ -10,7 +10,7 @@
 import { getSimById } from '../simRegistry.js';
 import { SIM_CATALOG_META } from '../../home/catalogData.js';
 
-export const HELP_VERSION_LABEL = '0.1.4.3 beta';
+export const HELP_VERSION_LABEL = '0.1.4.4 beta';
 
 const DEFAULT_CAMERA_BINDINGS = Object.freeze([
   Object.freeze({ keys: 'Drag', desc: 'Orbit azimuth & elevation' }),

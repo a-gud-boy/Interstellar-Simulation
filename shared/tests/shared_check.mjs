@@ -639,7 +639,7 @@ const helpMod = await import(path.join(REPO_ROOT, 'shared/ui/helpMenu.js'));
   });
   assert(
     typeof helpMod.createHelpMenu === 'function' &&
-      helpMod.HELP_VERSION_LABEL === '0.1.4.3 beta' &&
+      helpMod.HELP_VERSION_LABEL === '0.1.4.4 beta' &&
       allSimsHaveHelpProfile,
     `helpMenu.js exports createHelpMenu & covers all ${SIMULATORS.length} simulators in SIM_HELP_PROFILES`
   );

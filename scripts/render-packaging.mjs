@@ -95,9 +95,9 @@ function renderMetainfoXml(version) {
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="${version}" date="2026-11-28">
+    <release version="${version}" date="2026-12-02">
       <description>
-        <p>Universal in-sim Help Menu across all nine web and native desktop simulators.</p>
+        <p>Precision Astronomical Instrument redesign across the web and native Rust desktop Observatory UI, with self-hosted typography and 9-engine catalog parity.</p>
       </description>
     </release>
   </releases>
