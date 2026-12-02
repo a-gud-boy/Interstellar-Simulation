@@ -658,7 +658,7 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
   });
   assert(
     typeof helpMod.createHelpMenu === 'function' &&
-      helpMod.HELP_VERSION_LABEL === '0.1.4.4 beta' &&
+      helpMod.HELP_VERSION_LABEL === '0.1.4.5 beta' &&
       allSimsHaveHelpProfile,
     `helpMenu.js exports createHelpMenu & covers all ${SIMULATORS.length} simulators in SIM_HELP_PROFILES`
   );

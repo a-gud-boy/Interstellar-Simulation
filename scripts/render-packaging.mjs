@@ -97,7 +97,7 @@ function renderMetainfoXml(version) {
   <releases>
     <release version="${version}" date="2026-12-02">
       <description>
-        <p>Precision Astronomical Instrument redesign across the web and native Rust desktop Observatory UI, with self-hosted typography and 9-engine catalog parity.</p>
+        <p>Smoked Obsidian Liquid Glass UI across the Observatory Homepage, Shared In-Sim HUD, and native Rust desktop app, with Snell-Law SVG bezel refraction and frosted fallbacks.</p>
       </description>
     </release>
   </releases>

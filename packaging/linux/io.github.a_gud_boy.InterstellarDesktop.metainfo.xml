@@ -24,9 +24,9 @@
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="0.1.4-beta.4" date="2026-12-02">
+    <release version="0.1.4-beta.5" date="2026-12-02">
       <description>
-        <p>Precision Astronomical Instrument redesign across the web and native Rust desktop Observatory UI, with self-hosted typography and 9-engine catalog parity.</p>
+        <p>Smoked Obsidian Liquid Glass UI across the Observatory Homepage, Shared In-Sim HUD, and native Rust desktop app, with Snell-Law SVG bezel refraction and frosted fallbacks.</p>
       </description>
     </release>
   </releases>

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.4.5-beta] - 2026-12-02
+
+- **Smoked Obsidian Liquid Glass UI (Web + Native Rust Desktop)**:
+  - Added a shared pure-SVG optical refraction engine (`shared/ui/liquidGlass.js`) computing Snell's Law convex squircle bezel displacement maps with subtle RGB chromatic dispersion (`#lg-refract-pill`, `#lg-refract-sheet`) for Chromium `backdrop-filter: url(#...)`, passive delegated pointer specular tracking, and graceful frosted/solid fallbacks for Firefox, Safari, `reduced-glass`, and `prefers-reduced-transparency`.
+  - Redesigned the Observatory Homepage (`home/styles.css`, `home/app.js`, `sw.js` `v4`) around floating Liquid Glass capsule navigation, illuminated CTA and stage selector rail, atmospheric cosmic radial washes, concentric `26px` catalog plates with Fresnel specular rims, and `28px` elevated Dossier & Shortcuts dialogs.
+  - Upgraded the shared In-Sim HUD (`shared/ui/base.css`, `shared/engine/SimAppShell.js`) across all 9 simulators with Liquid Glass telemetry vessels, circular Home orb, floating capsule controls and command dock, glass droplet sliders, and concentric Help/Profiler/Tour overlays.
+  - Brought Liquid Glass parity to the native Rust `wgpu` + `egui` desktop app (`desktop/shaders/glass_blur.wgsl`, `desktop/src/ui/theme.rs`, `desktop/src/ui/controls/widgets.rs`, `desktop/src/ui/hud/dock.rs`, `desktop/src/ui/home/cards.rs`) with smoked-glass chroma/luminance lift, Fresnel specular top rims, concentric capsule geometry, and droplet sliders, and bumped web and native desktop versions to `0.1.4.5 beta` (`desktop/Cargo.toml` `0.1.4-beta.5`).
+
 ## [v0.1.4.4-beta] - 2026-12-02
 
 - **Precision Astronomical Instrument Redesign (Web + Native Rust Desktop)**:
