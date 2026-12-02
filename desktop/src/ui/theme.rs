@@ -14,11 +14,11 @@ use crate::sims::SimTheme;
 pub(crate) const HUD_PAD: f32 = 16.0;
 pub(crate) const DRAWER_WIDTH: f32 = 352.0;
 
-pub(crate) const INST_BG: Color32 = Color32::from_rgba_premultiplied(9, 11, 15, 232);
-pub(crate) const INST_BG_ELEVATED: Color32 = Color32::from_rgba_premultiplied(13, 15, 22, 246);
-pub(crate) const INST_BG_HOVER: Color32 = Color32::from_rgba_premultiplied(19, 24, 34, 242);
-pub(crate) const INST_BORDER: Color32 = Color32::from_rgba_premultiplied(26, 26, 27, 28);
-pub(crate) const INST_BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(52, 53, 54, 56);
+pub(crate) const INST_BG: Color32 = Color32::from_rgba_premultiplied(11, 15, 24, 168);
+pub(crate) const INST_BG_ELEVATED: Color32 = Color32::from_rgba_premultiplied(13, 18, 28, 206);
+pub(crate) const INST_BG_HOVER: Color32 = Color32::from_rgba_premultiplied(24, 32, 48, 192);
+pub(crate) const INST_BORDER: Color32 = Color32::from_rgba_premultiplied(46, 50, 58, 48);
+pub(crate) const INST_BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(78, 84, 96, 82);
 
 pub(crate) type IconPainter<'a> = &'a dyn Fn(&Painter, Pos2, Color32);
 
@@ -236,11 +236,18 @@ pub(crate) fn with_alpha(c: Color32, a: u8) -> Color32 {
 }
 
 pub(crate) fn paint_top_accent_rule(painter: &Painter, rect: Rect, accent: Color32) {
-    let rule = Rect::from_min_max(
-        Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
-        Pos2::new(rect.right() - 1.0, (rect.top() + 3.0).min(rect.bottom())),
+    let inset_x = (rect.height() * 0.25).clamp(12.0, 24.0);
+    if rect.width() <= inset_x * 2.0 + 8.0 {
+        return;
+    }
+    let glint = Rect::from_min_max(
+        Pos2::new(rect.left() + inset_x, rect.top() + 1.0),
+        Pos2::new(
+            rect.right() - inset_x,
+            (rect.top() + 2.2).min(rect.bottom()),
+        ),
     );
-    painter.rect_filled(rule, CornerRadius::ZERO, accent);
+    painter.rect_filled(glint, CornerRadius::same(1), with_alpha(accent, 115));
 }
 
 pub(crate) fn build_glass_shapes(
@@ -251,15 +258,25 @@ pub(crate) fn build_glass_shapes(
     fill: Color32,
     border: Color32,
 ) -> Shape {
-    let cr = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
-    let mut shapes = Vec::with_capacity(3);
+    // Map legacy compact radii into concentric Liquid Glass geometry
+    let resolved_r = if radius <= 5.0 {
+        if rect.height() <= 46.0 {
+            rect.height() * 0.5
+        } else {
+            20.0
+        }
+    } else {
+        radius
+    };
+    let cr = CornerRadius::same(resolved_r.round().clamp(0.0, 255.0) as u8);
+    let mut shapes = Vec::with_capacity(6);
 
     let mut shadow = RectShape::filled(
-        rect.translate(Vec2::new(0.0, 8.0)),
+        rect.translate(Vec2::new(0.0, 10.0)),
         cr,
-        Color32::from_black_alpha(110),
+        Color32::from_black_alpha(128),
     );
-    shadow.blur_width = 16.0;
+    shadow.blur_width = 22.0;
     shapes.push(Shape::Rect(shadow));
 
     if let Some(tex_id) = glass_tex_id {
@@ -283,6 +300,7 @@ pub(crate) fn build_glass_shapes(
         shapes.push(Shape::Rect(blur_shape));
     }
 
+    // Smoked obsidian translucent glass body + outer boundary
     shapes.push(Shape::Rect(RectShape::new(
         rect,
         cr,
@@ -290,6 +308,30 @@ pub(crate) fn build_glass_shapes(
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     )));
+
+    // Inner Fresnel specular glass sheen (subtle top luminous rim)
+    let inner_rect = rect.shrink(1.0);
+    if inner_rect.width() > 4.0 && inner_rect.height() > 4.0 {
+        let inner_cr =
+            CornerRadius::same((resolved_r - 1.0).max(0.0).round().clamp(0.0, 255.0) as u8);
+        shapes.push(Shape::Rect(RectShape::stroke(
+            inner_rect,
+            inner_cr,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+            StrokeKind::Inside,
+        )));
+
+        let cap_pad = resolved_r.clamp(6.0, inner_rect.width() * 0.35);
+        if inner_rect.width() > cap_pad * 2.0 + 4.0 {
+            shapes.push(Shape::line_segment(
+                [
+                    Pos2::new(inner_rect.left() + cap_pad, inner_rect.top() + 0.5),
+                    Pos2::new(inner_rect.right() - cap_pad, inner_rect.top() + 0.5),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 86)),
+            ));
+        }
+    }
 
     Shape::Vec(shapes)
 }
@@ -319,31 +361,31 @@ pub(crate) fn apply_dark_widget_visuals(ui: &mut Ui, theme: &SimTheme) {
     v.panel_fill = INST_BG_ELEVATED;
     v.window_fill = INST_BG_ELEVATED;
     v.window_stroke = Stroke::new(1.0, INST_BORDER_STRONG);
-    v.window_corner_radius = CornerRadius::same(3);
+    v.window_corner_radius = CornerRadius::same(16);
     v.popup_shadow.color = Color32::from_black_alpha(140);
 
-    v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(13, 16, 23, 242);
+    v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(16, 22, 34, 210);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, INST_BORDER_STRONG);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, theme.text_primary);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(3);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(12);
 
-    v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(13, 16, 23, 242);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(13, 16, 23, 242);
+    v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(16, 22, 34, 210);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(16, 22, 34, 210);
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, INST_BORDER_STRONG);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, theme.text_primary);
-    v.widgets.inactive.corner_radius = CornerRadius::same(3);
+    v.widgets.inactive.corner_radius = CornerRadius::same(12);
 
-    v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(22, 27, 38, 246);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(22, 27, 38, 246);
+    v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(28, 36, 54, 224);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(28, 36, 54, 224);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent_border);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, theme.text_primary);
-    v.widgets.hovered.corner_radius = CornerRadius::same(3);
+    v.widgets.hovered.corner_radius = CornerRadius::same(12);
 
     v.widgets.active.bg_fill = theme.accent_soft;
     v.widgets.active.weak_bg_fill = theme.accent_soft;
     v.widgets.active.bg_stroke = Stroke::new(1.0, theme.accent_border);
     v.widgets.active.fg_stroke = Stroke::new(1.0, theme.accent_bright);
-    v.widgets.active.corner_radius = CornerRadius::same(3);
+    v.widgets.active.corner_radius = CornerRadius::same(12);
 
     v.selection.bg_fill = theme.accent_soft;
     v.selection.stroke = Stroke::new(1.0, theme.accent_bright);
@@ -657,16 +699,16 @@ pub(crate) fn draw_badge(ui: &mut Ui, text: &str, bg: Color32, border: Color32, 
     let font = FontId::new(10.5, semibold_family());
     let job = tracked_job(text, font, fg, 0.2);
     let galley = ui.painter().layout_job(job);
-    let size = Vec2::new(galley.size().x + 12.0, 20.0);
+    let size = Vec2::new(galley.size().x + 16.0, 20.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(10),
         bg,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    let text_pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
+    let text_pos = Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5);
     ui.painter().galley(text_pos, galley, fg);
 }
 
@@ -719,17 +761,19 @@ pub(crate) fn draw_pill_button(
         )
     };
 
-    let cr = CornerRadius::same(3);
+    let cr = CornerRadius::same((min_height * 0.5).round().clamp(8.0, 24.0) as u8);
     ui.painter()
         .rect(rect, cr, fill, Stroke::new(1.0, border), StrokeKind::Inside);
 
-    if active {
-        let bottom_rule = Rect::from_min_max(
-            Pos2::new(rect.left() + 1.0, (rect.bottom() - 2.0).max(rect.top())),
-            Pos2::new(rect.right() - 1.0, rect.bottom()),
+    if active && rect.width() > 20.0 {
+        let sheen_pad = (min_height * 0.35).min(rect.width() * 0.3);
+        ui.painter().line_segment(
+            [
+                Pos2::new(rect.left() + sheen_pad, rect.top() + 1.5),
+                Pos2::new(rect.right() - sheen_pad, rect.top() + 1.5),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
         );
-        ui.painter()
-            .rect_filled(bottom_rule, CornerRadius::ZERO, theme.accent);
     }
 
     let mut cursor_x = rect.left() + pad_x;
@@ -838,7 +882,7 @@ pub(crate) fn draw_standalone_glass_pill(
     paint_glass_panel(
         ui.painter(),
         rect,
-        3.0,
+        h * 0.5,
         screen_size,
         glass_tex_id,
         fill,

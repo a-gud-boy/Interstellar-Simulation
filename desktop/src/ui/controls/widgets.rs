@@ -59,9 +59,9 @@ pub(super) fn draw_custom_slider(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let thumb_half_w = 4.0_f32;
-    let span_x0 = hit_rect.left() + thumb_half_w;
-    let span_x1 = (hit_rect.right() - thumb_half_w).max(span_x0 + 1.0);
+    let thumb_radius = 7.0_f32;
+    let span_x0 = hit_rect.left() + thumb_radius;
+    let span_x1 = (hit_rect.right() - thumb_radius).max(span_x0 + 1.0);
     let mut changed_reset = None;
 
     if (resp.clicked() || resp.dragged())
@@ -86,31 +86,42 @@ pub(super) fn draw_custom_slider(
     let cy = hit_rect.center().y;
 
     let track_rect = Rect::from_min_max(
-        Pos2::new(hit_rect.left(), cy - 1.0),
-        Pos2::new(hit_rect.right(), cy + 1.0),
+        Pos2::new(hit_rect.left(), cy - 2.2),
+        Pos2::new(hit_rect.right(), cy + 2.2),
     );
     ui.painter()
-        .rect_filled(track_rect, CornerRadius::same(1), theme.slider_track);
+        .rect_filled(track_rect, CornerRadius::same(3), theme.slider_track);
 
     let fill_rect = Rect::from_min_max(
-        Pos2::new(hit_rect.left(), cy - 1.0),
-        Pos2::new(thumb_x.max(hit_rect.left()), cy + 1.0),
+        Pos2::new(hit_rect.left(), cy - 2.2),
+        Pos2::new(thumb_x.max(hit_rect.left()), cy + 2.2),
     );
     ui.painter()
-        .rect_filled(fill_rect, CornerRadius::same(1), theme.accent);
+        .rect_filled(fill_rect, CornerRadius::same(3), theme.accent_bright);
 
-    let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(8.0, 14.0));
-    let thumb_stroke = if resp.hovered() || resp.dragged() {
-        Stroke::new(1.5, theme.accent)
+    let thumb_center = Pos2::new(thumb_x, cy);
+    let active_r = if resp.hovered() || resp.dragged() {
+        thumb_radius + 1.0
     } else {
-        Stroke::new(1.0, Color32::from_rgb(0x08, 0x09, 0x0c))
+        thumb_radius
     };
-    ui.painter().rect(
-        thumb_rect,
-        CornerRadius::same(2),
-        Color32::from_rgb(0xf2, 0xf5, 0xfa),
-        thumb_stroke,
-        StrokeKind::Inside,
+    ui.painter().circle_filled(
+        thumb_center + Vec2::new(0.0, 1.5),
+        active_r + 1.5,
+        Color32::from_black_alpha(95),
+    );
+    ui.painter().circle(
+        thumb_center,
+        active_r,
+        Color32::from_rgb(0xf4, 0xf7, 0xfc),
+        Stroke::new(
+            1.2,
+            if resp.hovered() || resp.dragged() {
+                theme.accent_bright
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+            },
+        ),
     );
 
     if let Some([h0, h1]) = hints {
@@ -161,8 +172,8 @@ pub(super) fn draw_segmented_control(
     let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
     ui.painter().rect(
         outer_rect,
-        CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(235, 240, 248, 8),
+        CornerRadius::same(17),
+        Color32::from_rgba_unmultiplied(12, 16, 26, 150),
         Stroke::new(1.0, theme.glass_border),
         StrokeKind::Inside,
     );
@@ -208,7 +219,7 @@ pub(super) fn draw_segmented_control(
 
         ui.painter().rect(
             btn_rect,
-            CornerRadius::same(2),
+            CornerRadius::same(14),
             fill,
             Stroke::new(1.0, border),
             StrokeKind::Inside,

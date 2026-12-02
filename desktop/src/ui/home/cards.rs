@@ -6,7 +6,6 @@ use egui::{
 
 use super::{
     CATALOG, CatalogEntry, CategoryFilter, HomeAction, HomeState, TEXT_PRIMARY, TEXT_SECONDARY,
-    hairline, hairline_soft,
 };
 use crate::ui::theme::{semibold_family, tracked_job, with_alpha};
 
@@ -42,25 +41,37 @@ pub(super) fn draw_filmstrip_dock(
             ui.set_min_size(rail_rect.size());
             ui.set_max_size(rail_rect.size());
 
+            let rail_cr = CornerRadius::same((rail_h * 0.5).round().clamp(12.0, 28.0) as u8);
             ui.painter().rect(
                 rail_rect,
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(8, 9, 12, 224),
-                Stroke::new(1.0, hairline()),
+                rail_cr,
+                Color32::from_rgba_unmultiplied(12, 16, 26, 178),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
                 StrokeKind::Inside,
             );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rail_rect.left() + 18.0, rail_rect.top() + 1.0),
+                    Pos2::new(rail_rect.right() - 18.0, rail_rect.top() + 1.0),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 92)),
+            );
 
-            let slot_w = rail_w / filtered.len() as f32;
+            let pad = 4.0;
+            let inner_w = (rail_w - pad * 2.0).max(100.0);
+            let slot_w = inner_w / filtered.len() as f32;
+            let pill_cr =
+                CornerRadius::same(((rail_h - pad * 2.0) * 0.5).round().clamp(8.0, 24.0) as u8);
             for (idx, item) in filtered.iter().enumerate() {
-                let x0 = rail_rect.left() + idx as f32 * slot_w;
+                let x0 = rail_rect.left() + pad + idx as f32 * slot_w;
                 let x1 = if idx + 1 == filtered.len() {
-                    rail_rect.right()
+                    rail_rect.right() - pad
                 } else {
                     x0 + slot_w
                 };
                 let slot_rect = Rect::from_min_max(
-                    Pos2::new(x0, rail_rect.top()),
-                    Pos2::new(x1, rail_rect.bottom()),
+                    Pos2::new(x0 + 1.0, rail_rect.top() + pad),
+                    Pos2::new(x1 - 1.0, rail_rect.bottom() - pad),
                 );
                 let resp = ui.interact(
                     slot_rect,
@@ -73,32 +84,27 @@ pub(super) fn draw_filmstrip_dock(
 
                 let is_active = item.sim == state.spotlight;
                 if is_active {
-                    ui.painter().rect_filled(
+                    ui.painter().rect(
                         slot_rect,
-                        CornerRadius::ZERO,
-                        with_alpha(item.accent, 26),
+                        pill_cr,
+                        with_alpha(item.accent, 44),
+                        Stroke::new(1.0, with_alpha(item.accent, 145)),
+                        StrokeKind::Inside,
                     );
-                    let bar = Rect::from_min_max(
-                        Pos2::new(slot_rect.left() + 1.0, slot_rect.top() + 1.0),
-                        Pos2::new(slot_rect.right() - 1.0, slot_rect.top() + 3.0),
-                    );
-                    ui.painter()
-                        .rect_filled(bar, CornerRadius::ZERO, item.accent);
+                    if slot_rect.width() > 24.0 {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(slot_rect.left() + 10.0, slot_rect.top() + 1.5),
+                                Pos2::new(slot_rect.right() - 10.0, slot_rect.top() + 1.5),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 115)),
+                        );
+                    }
                 } else if resp.hovered() {
                     ui.painter().rect_filled(
                         slot_rect,
-                        CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(235, 240, 248, 12),
-                    );
-                }
-
-                if idx > 0 {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(slot_rect.left(), slot_rect.top() + 6.0),
-                            Pos2::new(slot_rect.left(), slot_rect.bottom() - 6.0),
-                        ],
-                        Stroke::new(1.0, hairline_soft()),
+                        pill_cr,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
                     );
                 }
 

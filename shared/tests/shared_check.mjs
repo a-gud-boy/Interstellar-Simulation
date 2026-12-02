@@ -631,6 +631,25 @@ const gfxMod = await import(path.join(REPO_ROOT, 'shared/engine/graphicsProfile.
 const recMod = await import(path.join(REPO_ROOT, 'shared/engine/cinemaRecorder.js'));
 const tourDataMod = await import(path.join(REPO_ROOT, 'shared/ui/physicsTourData.js'));
 const helpMod = await import(path.join(REPO_ROOT, 'shared/ui/helpMenu.js'));
+const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
+
+{
+  const profile = lgMod.computeSnellBezelProfile(10, 1.5);
+  const xUri = lgMod.buildBezelDisplacementSvgUri({ axis: 'x', bezelPct: 12, ior: 1.52 });
+  const yUri = lgMod.buildBezelDisplacementSvgUri({ axis: 'y', bezelPct: 24, ior: 1.52 });
+  assert(
+    Array.isArray(profile) &&
+      profile.length === 11 &&
+      profile[0].deflection > 0.5 &&
+      profile[profile.length - 1].deflection === 0 &&
+      xUri.startsWith('data:image/svg+xml;charset=utf-8,') &&
+      yUri.startsWith('data:image/svg+xml;charset=utf-8,') &&
+      decodeURIComponent(xUri).includes('rgb(128,0,0)') &&
+      decodeURIComponent(yUri).includes('rgb(0,128,0)') &&
+      typeof lgMod.initLiquidGlass === 'function',
+    'shared/ui/liquidGlass.js generates valid Snell-Law convex bezel SVG displacement maps with neutral center'
+  );
+}
 
 {
   const allSimsHaveHelpProfile = SIMULATORS.every((s) => {

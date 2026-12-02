@@ -5,6 +5,7 @@
 
 import { SIMULATORS, getSimById } from '../shared/simRegistry.js';
 import { registerObservatorySw } from '../shared/engine/pwaRegister.js';
+import { initLiquidGlass } from '../shared/ui/liquidGlass.js';
 import { CATEGORIES, SIM_CATALOG_META } from './catalogData.js';
 
 const BACKEND_STORAGE_KEY = 'interstellar-backend';
@@ -579,6 +580,7 @@ function initKeyboardNav() {
 }
 
 function bootHomepage() {
+  initLiquidGlass();
   initHeaderScrollObserver();
   renderStageRail();
   initCategoryFilters();

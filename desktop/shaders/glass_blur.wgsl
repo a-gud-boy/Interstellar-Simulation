@@ -37,7 +37,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var col = c0 + c1 + c2;
   if (abs(satBoost - 1.0) > 1e-3) {
     let luma = dot(col, vec3f(0.2126, 0.7152, 0.0722));
-    col = clamp(mix(vec3f(luma), col, satBoost), vec3f(0.0), vec3f(1.0));
+    // Liquid Glass vibrancy: preserve cosmic chroma & lift luminance subtly through smoked glass
+    let boosted = mix(vec3f(luma), col, satBoost * 1.28) * 1.08;
+    col = clamp(boosted, vec3f(0.0), vec3f(1.0));
   }
   return vec4f(col, 1.0);
 }
