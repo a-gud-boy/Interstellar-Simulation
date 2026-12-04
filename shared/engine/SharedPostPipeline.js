@@ -1,5 +1,5 @@
 /**
- * SharedWebGPUPostPipeline.js — Shared WebGPU rgba16float/rg11b10ufloat HDR post pipeline:
+ * SharedPostPipeline.js — Shared WebGPU rgba16float/rg11b10ufloat HDR post pipeline:
  *  - Scene HDR target + ping-pong TAA history targets
  *  - HDR YCoCg variance-clipped TAA + 128-sample unbiased progressive accumulation
  *  - Karis prefilter + 6-level Jimenez 13-tap downsample / 9-tap tent upsample HDR bloom
@@ -52,12 +52,12 @@ export function formatWgslMessages(name, messages) {
   const errs = messages.filter((m) => m.type === 'error');
   if (errs.length === 0) return null;
   return (
-    `[WebGPURenderer] ${name} WGSL compile failed:\n` +
+    `[Renderer] ${name} WGSL compile failed:\n` +
     errs.map((m) => `  line ${m.lineNum}:${m.linePos} — ${m.message}`).join('\n')
   );
 }
 
-export class SharedWebGPUPostPipeline {
+export class SharedPostPipeline {
   /**
    * @param {{
    *   device: GPUDevice,

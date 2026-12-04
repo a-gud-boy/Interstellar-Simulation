@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.5.0-beta] - 2026-12-04
+
+- **WebGPU-Only Cutover & Single-Source WGSL Unification (Web + Native Rust Desktop)**:
+  - Archived the final dual-backend (WebGL2 + WebGPU) state under tag `v1-dual-backend`, then removed the entire WebGL2/GLSL rendering stack (22 files, ~16.9k LOC: `SharedWebGLPostPipeline.js`, `common.glsl.js`, `post.glsl.js`, all 9 `WebGLRenderer.js`, and all 10 GLSL shaders).
+  - Standardized engine naming across the web suite: renamed `SharedWebGPUPostPipeline.js` → `SharedPostPipeline.js`, all 9 `WebGPURenderer.js` → `Renderer.js`, `launchChromeDualCDP` → `launchChromeCDP`, and shared helpers (`createPassProfiler`, `createBlackbodyLUT`, `createBlueNoiseLUT`, `loadSkyTexture`, etc.).
+  - Removed legacy `?backend=` URL routing/preservation, `--webgl2`/`--webgpu` flags from `./launch.sh`, Controls drawer backend toggles, homepage backend switcher, and `backend`/`switchBackend` debug handle APIs; bumped PWA `sw.js` cache to `v5`.
+  - Added a rich WebGPU-unavailable fallback experience: structured diagnostic `#webgpu-error` overlay (`NO_NAVIGATOR_GPU`, `NO_ADAPTER`, `DEVICE_LOST`, `INIT_FAILED`) with browser/Vulkan tips and Native Desktop app links across all 9 simulators, plus a subtle non-blocking `#webgpu-compat-banner` on the Observatory Homepage when `navigator.gpu` is absent.
+  - Repurposed `scripts/parity-diff.mjs` (`node scripts/run-tests.mjs --parity`) to measure **WebGPU vs Native Rust Desktop (`wgpu`)** PSNR/SSIM parity directly, updated all physics/browser/Firefox QA suites, removed obsolete roadmaps from `docs/` (keeping `docs/ideas.md`), updated all docs and agent rules, and bumped web and native desktop versions to `0.1.5.0 beta` (`desktop/Cargo.toml` `0.1.5-beta.0`).
+
 ## [v0.1.4.5-beta] - 2026-12-02
 
 - **Smoked Obsidian Liquid Glass UI (Web + Native Rust Desktop)**:

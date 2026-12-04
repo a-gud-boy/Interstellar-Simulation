@@ -1,13 +1,12 @@
 /**
  * main.js — Gargantua entry point wired to shared SimAppShell.js:
- *  - WebGL2 + WebGPU dual-backend switching, 4K sky loading, HUD & keyboard shortcuts
+ *  - WebGPU rendering, 4K sky loading, HUD & keyboard shortcuts
  *  - Programmatic inspection and verification API on window.__GARGANTUA__
  */
 
 import { PRESETS, createInitialState, getPresetById } from './engine/Presets.js';
 import { CameraController } from './engine/CameraController.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import { createSimApp } from '../../../shared/engine/SimAppShell.js';
 
@@ -16,24 +15,18 @@ async function bootstrap() {
     simId: 'blackhole',
     logPrefix: '[Gargantua]',
     canvasId: 'blackhole-canvas',
-    canvasAriaLabel: 'Interactive relativistic black hole simulation',
-    storageKey: 'gargantua.backend',
     screenshotPrefix: 'gargantua',
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU & baking 3D volumetric plasma…',
-      webgl2: 'Baking 3D volumetric plasma & Kerr geodesics…',
-    },
+    Renderer,
+    loadingMessage: 'Initializing WebGPU & baking 3D volumetric plasma…',
     createCamera: (canvas, initialCamera, ctx) =>
       new CameraController(canvas, initialCamera, {
         onResetRequest: () => ctx.handleAction('resetCamera'),
       }),
-    buildTelemetry: ({ state, camera, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, camera, renderer, fpsSmoothed }) => {
       const kerr = camera
         ? camera.getRelativisticTelemetry(state.spin)
         : {
@@ -47,7 +40,6 @@ async function bootstrap() {
           };
 
       return {
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         rOverM: kerr.rOverM,

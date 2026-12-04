@@ -1,6 +1,6 @@
 # Interstellar Desktop (Native Rust + wgpu + egui)
 
-Native Linux, Windows, and macOS desktop port of all 9 dual-backend relativistic GPU ray-tracing simulators from the Interstellar Simulation suite, matching the web version 1:1 in physics, shaders, HDR post-processing, and Observatory HUD styling.
+Native Linux, Windows, and macOS desktop port of all 9 WebGPU relativistic GPU ray-tracing simulators from the Interstellar Simulation suite, sharing canonical `.wgsl` shaders and matching the web version 1:1 in physics, HDR post-processing, and Observatory HUD styling.
 
 ## Included Simulators
 
@@ -90,7 +90,7 @@ Notes:
 - `--vsync <on|off>`: Toggle Fifo VSync vs Mailbox/Immediate presentation (frame-capped at `--max-fps`)
 - `--max-fps <n>`: Maximum frame rate limit (default `165`)
 - `--smoke-frames <n>`: Render `n` live windowed frames and exit cleanly
-- `--export-parity <dir>`: Render headless clean-canvas PNGs + `manifest.json` for cross-backend visual parity diffing (combine with `--sim <name|csv|all>`, defaults to 960×540 unless `--width`/`--height` set)
+- `--export-parity <dir>`: Render headless clean-canvas PNGs + `manifest.json` for WebGPU vs Native Desktop visual parity diffing (`scripts/parity-diff.mjs`; combine with `--sim <name|csv|all>`, defaults to 960×540 unless `--width`/`--height` set)
 
 ## Controls & Shortcuts
 

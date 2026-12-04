@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#08090c" />
   <meta
     name="description"
-    content="Interstellar Observatory: nine real-time WebGL2 and WebGPU relativistic GPU ray-tracing simulators spanning Kerr black holes, traversable wormholes, binary inspirals, warp drives, supernovae, pulsars, starflight, gravitational lensing, and tidal disruption events."
+    content="Interstellar Observatory: nine real-time WebGPU relativistic GPU ray-tracing simulators spanning Kerr black holes, traversable wormholes, binary inspirals, warp drives, supernovae, pulsars, starflight, gravitational lensing, and tidal disruption events."
   />
   <title>Interstellar Observatory: Relativistic Spacetime GPU Simulators</title>
   <link rel="manifest" href="./manifest.webmanifest" />
@@ -44,6 +44,7 @@
         const target = resolveSimByAlias(rawSim);
         params.delete('sim');
         params.delete('hub');
+        params.delete('backend');
         const qs = params.toString();
         const hash = window.location.hash || '';
         window.location.replace(`./${target.dir}/${qs ? `?${qs}` : ''}${hash}`);
@@ -88,37 +89,39 @@
         >
           Shortcuts
         </button>
-        <div
-          class="backend-seg"
-          id="backend-radiogroup"
-          role="radiogroup"
-          aria-label="Preferred GPU backend"
-        >
-          <button
-            type="button"
-            class="backend-btn is-active"
-            data-backend="webgl2"
-            role="radio"
-            aria-checked="true"
-          >
-            WebGL2
-          </button>
-          <button
-            type="button"
-            class="backend-btn"
-            data-backend="webgpu"
-            role="radio"
-            aria-checked="false"
-          >
-            WebGPU
-          </button>
-        </div>
       </div>
     </div>
   </header>
 
+  <!-- Subtle non-blocking WebGPU compatibility banner (shown only when navigator.gpu is absent) -->
+  <aside
+    id="webgpu-compat-banner"
+    class="webgpu-compat-banner"
+    role="status"
+    aria-live="polite"
+    hidden
+  >
+    <div class="webgpu-compat-inner">
+      <div class="webgpu-compat-copy">
+        <strong>WebGPU is not active in this browser.</strong>
+        <span>
+          You can browse all previews and physics dossiers here, or open interactive simulations in a WebGPU browser (Chrome, Edge, Safari 26+, Firefox) or the
+          <a href="#controls">Native Rust Desktop app</a>.
+        </span>
+      </div>
+      <button
+        type="button"
+        id="webgpu-compat-dismiss"
+        class="webgpu-compat-dismiss"
+        aria-label="Dismiss WebGPU notice"
+      >
+        ✕
+      </button>
+    </div>
+  </aside>
+
   <main id="main-content">
-    <!-- Opening Full-Bleed Stage (zero canvas / zero WebGL / zero idle GPU) -->
+    <!-- Opening Full-Bleed Stage (zero canvas / zero WebGPU / zero idle GPU) -->
     <section class="hero-stage" id="hero-stage" aria-label="Featured simulator stage">
       <div class="hero-media" aria-hidden="true">
         <img
@@ -167,7 +170,7 @@
           <div class="section-head-copy">
             <h2 id="catalog-heading" class="section-heading">Relativistic simulation engines</h2>
             <p class="section-lead">
-              Nine GPU ray-tracers running identical geodesic physics across WebGL2, WebGPU, and native desktop builds.
+              Nine GPU ray-tracers running identical single-source WGSL geodesic physics across WebGPU and native Rust desktop builds.
             </p>
           </div>
           <div
@@ -272,19 +275,19 @@
 
           <div class="launch-column">
             <p class="launch-prose">
-              Switch directly between WebGL2 and WebGPU at any time from the header or inside a simulator without losing camera pose. State links carry exact parameters and presets via URL hash.
+              All nine engines run on a unified WebGPU + WGSL pipeline matching the native Rust desktop build 1:1. Shareable state links carry exact camera pose, parameters, and presets via URL hash.
             </p>
             <p class="launch-prose">
-              Run locally with hardware GPU offload or launch the native Rust wgpu desktop suite using the repository launcher script.
+              Run locally with hardware NVIDIA/Vulkan offload or launch the native Rust wgpu desktop suite using the repository launcher script.
             </p>
 
             <div class="cli-list" aria-label="Command line and query launch options">
               <div class="cli-row">
                 <div class="cli-code-wrap">
                   <span class="cli-prefix">WebGPU</span>
-                  <code>./launch.sh --webgpu --sim pulsar</code>
+                  <code>./launch.sh --sim pulsar</code>
                 </div>
-                <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --webgpu --sim pulsar">Copy</button>
+                <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --sim pulsar">Copy</button>
               </div>
               <div class="cli-row">
                 <div class="cli-code-wrap">
@@ -296,9 +299,9 @@
               <div class="cli-row">
                 <div class="cli-code-wrap">
                   <span class="cli-prefix">Query</span>
-                  <code>?sim=blackhole&amp;backend=webgpu</code>
+                  <code>?sim=blackhole&amp;preset=m87</code>
                 </div>
-                <button type="button" class="cli-copy-btn" data-copy-text="?sim=blackhole&backend=webgpu">Copy</button>
+                <button type="button" class="cli-copy-btn" data-copy-text="?sim=blackhole&preset=m87">Copy</button>
               </div>
             </div>
           </div>
@@ -311,7 +314,7 @@
     <div class="footer-inner">
       <span class="footer-brand">Interstellar Observatory</span>
       <div class="footer-meta">
-        <span>Release 0.1.4.5</span>
+        <span>Release 0.1.5.0</span>
         <a class="footer-top-link" href="#top">Back to top ↑</a>
       </div>
     </div>
@@ -370,20 +373,12 @@
 
       <footer class="dialog-footer">
         <a
-          id="dossier-launch-webgl2"
-          class="dialog-btn-secondary"
+          id="dossier-launch"
+          class="dialog-btn-primary"
           href="./sims/blackhole/"
           data-sim-launch="blackhole"
         >
-          Launch WebGL2
-        </a>
-        <a
-          id="dossier-launch-webgpu"
-          class="dialog-btn-primary"
-          href="./sims/blackhole/?backend=webgpu"
-          data-sim-launch="blackhole"
-        >
-          Launch WebGPU →
+          Launch Simulator →
         </a>
       </footer>
     </div>
@@ -394,8 +389,8 @@
     <div class="dialog-surface">
       <header class="dialog-header">
         <div class="dialog-title-group">
-          <h2 id="controls-title" class="dialog-title">Universal shortcuts and backends</h2>
-          <p class="dialog-tagline">Identical relativistic physics across WebGL2, WebGPU, and native Rust desktop builds.</p>
+          <h2 id="controls-title" class="dialog-title">Universal shortcuts and launch options</h2>
+          <p class="dialog-tagline">Identical relativistic physics across WebGPU and native Rust desktop builds.</p>
         </div>
         <button
           type="button"
@@ -431,20 +426,20 @@
         <div class="controls-section">
           <div class="dossier-section-head">
             <span>Direct query routing and CLI launchers</span>
-            <span class="dossier-section-note">Supports ?sim=&lt;alias&gt;&amp;preset=&lt;id&gt;&amp;backend=webgpu</span>
+            <span class="dossier-section-note">Supports ?sim=&lt;alias&gt;&amp;preset=&lt;id&gt;</span>
           </div>
           <div class="cli-snippets">
             <div class="cli-row">
-              <div class="cli-code-wrap"><span class="cli-prefix">Web</span><code>./launch.sh --webgpu --sim pulsar</code></div>
-              <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --webgpu --sim pulsar">Copy</button>
+              <div class="cli-code-wrap"><span class="cli-prefix">Web</span><code>./launch.sh --sim pulsar</code></div>
+              <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --sim pulsar">Copy</button>
             </div>
             <div class="cli-row">
               <div class="cli-code-wrap"><span class="cli-prefix">Desktop</span><code>./launch.sh --desktop</code></div>
               <button type="button" class="cli-copy-btn" data-copy-text="./launch.sh --desktop">Copy</button>
             </div>
             <div class="cli-row">
-              <div class="cli-code-wrap"><span class="cli-prefix">URL</span><code>?sim=blackhole&amp;backend=webgpu</code></div>
-              <button type="button" class="cli-copy-btn" data-copy-text="?sim=blackhole&backend=webgpu">Copy</button>
+              <div class="cli-code-wrap"><span class="cli-prefix">URL</span><code>?sim=blackhole&amp;preset=m87</code></div>
+              <button type="button" class="cli-copy-btn" data-copy-text="?sim=blackhole&preset=m87">Copy</button>
             </div>
           </div>
         </div>

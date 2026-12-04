@@ -16,9 +16,9 @@ Thank you for contributing to **Interstellar Simulation**!
 Serve the repository root (not an individual simulator directory) using [`./launch.sh`](./launch.sh):
 
 ```bash
-./launch.sh                  # Observatory Homepage (Chrome, WebGL2 default)
+./launch.sh                  # Observatory Homepage (Chrome, WebGPU)
 ./launch.sh --blackhole      # Launch a specific simulator
-./launch.sh --sim warp --webgpu
+./launch.sh --sim warp
 ./launch.sh --firefox --pulsar
 ./launch.sh --desktop        # Native Rust desktop app
 ```
@@ -31,9 +31,9 @@ Enable the tracked repository hooks once per clone so `physics_check.mjs` and `d
 git config core.hooksPath .githooks
 ```
 
-## Dual-Backend & Cross-Platform Parity
+## Cross-Platform Single-Source WGSL Parity
 
-All simulators maintain strict parity across **WebGL2** (`*.frag.js` / `WebGLRenderer.js`), **WebGPU** (`*.wgsl.js` / `WebGPURenderer.js`), and the **Native Rust Desktop** (`desktop/`). Whenever you change shader uniforms, buffer layouts, physics equations, or post-processing parameters, update all corresponding backends and run the verification suite below.
+All simulators maintain strict parity across **WebGPU** (`*.wgsl` / `*.wgsl.js` / `Renderer.js`) and the **Native Rust Desktop** (`desktop/`, which compiles the exact same canonical `.wgsl` files via `include_str!`). Whenever you edit a canonical `.wgsl` shader, run `node scripts/sync-wgsl.mjs --write` to update its `.wgsl.js` wrapper, keep uniform buffer layouts & physics equations aligned between web and `desktop/`, and run the verification suite below.
 
 ## Verification
 

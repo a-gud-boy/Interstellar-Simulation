@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Wormhole Simulator (Unified WebGL2 + WebGPU) — Automated Headed Firefox NVIDIA Wayland QA Suite
+ * Wormhole Simulator (WebGPU) — Automated Headed Firefox NVIDIA Wayland QA Suite
  */
 
 import path from 'node:path';

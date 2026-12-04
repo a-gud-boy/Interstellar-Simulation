@@ -24,7 +24,7 @@ Options:
   --homepage         Run shared/tests/homepage_qa.mjs (Chrome X11 NVIDIA; skips if prereqs absent)
   --browser          Run homepage_qa.mjs (when unscoped) and <sim>/tests/browser_qa.mjs (Chrome X11 NVIDIA)
   --firefox          Run <sim>/tests/firefox_qa.mjs (Firefox Wayland NVIDIA; skips if prereqs absent)
-  --parity           Run scripts/parity-diff.mjs (WebGL2 vs WebGPU PSNR/SSIM diffing; skips if prereqs absent)
+  --parity           Run scripts/parity-diff.mjs (WebGPU vs Native Desktop wgpu PSNR/SSIM diffing; skips if prereqs absent)
   --all              Run --physics, --desktop, --browser (incl. --homepage), and --firefox
   --sim <name>       Scope web suites to specific simulator(s) (repeatable or comma-separated)
   -h, --help         Show this help message and exit`);
@@ -235,6 +235,10 @@ function main() {
     if (!fs.existsSync('/usr/bin/google-chrome')) missing.push('/usr/bin/google-chrome');
     if (!process.env.DISPLAY) missing.push('DISPLAY (headed X11)');
     if (!hasNvidiaGpu()) missing.push('nvidia-smi');
+    const hasDesktopBin =
+      fs.existsSync(path.join(REPO_ROOT, 'desktop/target/release/interstellar-desktop')) ||
+      fs.existsSync(path.join(REPO_ROOT, 'desktop/target/debug/interstellar-desktop'));
+    if (!hasDesktopBin && !commandExists('cargo')) missing.push('desktop binary or cargo');
 
     if (missing.length > 0) {
       skipStep(results, 'parity_diff', `missing prerequisites: ${missing.join(', ')}`);

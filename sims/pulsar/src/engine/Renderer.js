@@ -1,5 +1,5 @@
 /**
- * WebGPURenderer.js — WebGPU rg11b10ufloat/rgba16float multi-pass HDR rendering pipeline
+ * Renderer.js — WebGPU rg11b10ufloat/rgba16float multi-pass HDR rendering pipeline
  * for Relativistic Magnetar & Millisecond Pulsar Simulator:
  *  - Startup 3D Compute Shader 128x128x128 volume noise baker (NOISE_BAKE_COMPUTE_WGSL)
  *  - Pass 1: Kerr-Schild curved relativistic pulsar, magnetosphere & PWN ray-tracer (PULSAR_WGSL)
@@ -13,19 +13,19 @@
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { PULSAR_WGSL } from '../shaders/pulsar.wgsl.js';
 import {
-  SharedWebGPUPostPipeline,
+  SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
   halton,
   formatAdapterName,
   formatWgslMessages,
-} from '../../../../shared/engine/SharedWebGPUPostPipeline.js';
-import { createWebGPUPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+} from '../../../../shared/engine/SharedPostPipeline.js';
+import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
 import { computePulsarTelemetry } from './Physics.js';
 import {
-  createProceduralSkyTextureWebGPU,
-  createPlaceholderSkyTextureWebGPU,
+  createProceduralSkyTexture,
+  createPlaceholderSkyTexture,
 } from '../../../../shared/assets/skyLoader.js';
-import { createBlackbodyLUTWebGPU, createBlueNoiseLUTWebGPU } from '../../../../shared/assets/physicalLuts.js';
+import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
 
 const VOLUME_SIZE = 128;
 const MAX_DPR = 1.5;
@@ -72,7 +72,7 @@ function fillPhysicsStateSignature(state, out) {
   out[18] = Number.isFinite(Number(state?.pwnJetPower)) ? Number(state.pwnJetPower) : 1.15;
 }
 
-export class WebGPURenderer {
+export class Renderer {
   constructor({ canvas, adapter, adapterInfo, device, context, canvasFormat, hdrFormat, onDeviceLost }) {
     this.canvas = canvas;
     this.adapter = adapter;
@@ -124,12 +124,16 @@ export class WebGPURenderer {
 
   static async create(canvas, options = {}) {
     if (typeof navigator === 'undefined' || !navigator.gpu) {
-      throw new Error('WebGPU (navigator.gpu) is unavailable in this browser.');
+      const err = new Error('WebGPU (navigator.gpu) is unavailable in this browser.');
+      err.code = 'NO_NAVIGATOR_GPU';
+      throw err;
     }
 
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) {
-      throw new Error('No WebGPU GPU adapter found.');
+      const err = new Error('No WebGPU GPU adapter found.');
+      err.code = 'NO_ADAPTER';
+      throw err;
     }
 
     const rawInfo = adapter.info || {};
@@ -167,7 +171,7 @@ export class WebGPURenderer {
       alphaMode: 'opaque',
     });
 
-    const renderer = new WebGPURenderer({
+    const renderer = new Renderer({
       canvas,
       adapter,
       adapterInfo,
@@ -179,7 +183,7 @@ export class WebGPURenderer {
     });
 
     device.addEventListener?.('uncapturederror', (event) => {
-      const msg = `[WebGPURenderer] Uncaptured GPU error: ${event?.error?.message || String(event?.error)}`;
+      const msg = `[Renderer] Uncaptured GPU error: ${event?.error?.message || String(event?.error)}`;
       console.error(msg);
       if (!renderer.errors.includes(msg)) {
         renderer.errors.push(msg);
@@ -192,7 +196,7 @@ export class WebGPURenderer {
         renderer._deviceLost = true;
         renderer._inFlight = 0;
         const msg = `WebGPU device lost (${info?.reason || 'unknown'}): ${info?.message || 'GPU reset'}`;
-        console.error('[WebGPURenderer]', msg);
+        console.error('[Renderer]', msg);
         if (!renderer.errors.includes(msg)) {
           renderer.errors.push(msg);
         }
@@ -338,8 +342,8 @@ export class WebGPURenderer {
       });
     }
 
-    this.profiler = createWebGPUPassProfiler(device);
-    this.post = new SharedWebGPUPostPipeline({
+    this.profiler = createPassProfiler(device);
+    this.post = new SharedPostPipeline({
       profiler: this.profiler,
       device,
       context: this.context,
@@ -352,7 +356,7 @@ export class WebGPURenderer {
 
     const validationErr = await device.popErrorScope();
     if (validationErr) {
-      const msg = `[WebGPURenderer] Pipeline creation validation error: ${validationErr.message}`;
+      const msg = `[Renderer] Pipeline creation validation error: ${validationErr.message}`;
       console.error(msg);
       this.errors.push(msg);
     }
@@ -366,14 +370,14 @@ export class WebGPURenderer {
 
     this.pulsarUniformBuf = makeUbo('pulsar-ubo', 176);
 
-    const blackbodyRes = createBlackbodyLUTWebGPU(device, 512);
+    const blackbodyRes = createBlackbodyLUT(device, 512);
     this.blackbodyTex = blackbodyRes.texture;
     this.blackbodyView = blackbodyRes.view;
 
-    this.blueNoiseTex = createBlueNoiseLUTWebGPU(device, 128);
+    this.blueNoiseTex = createBlueNoiseLUT(device, 128);
     this.blueNoiseView = this.blueNoiseTex.createView();
 
-    this.procSkyTex = createPlaceholderSkyTextureWebGPU(device);
+    this.procSkyTex = createPlaceholderSkyTexture(device);
     this._procSkyBaked = false;
     this.procSkyView = this.procSkyTex.createView();
     this.skyTex = this.procSkyTex;
@@ -558,7 +562,7 @@ export class WebGPURenderer {
   _ensureProceduralSky() {
     if (this._procSkyBaked || this._disposed || this._deviceLost) return;
     const oldPlaceholder = this.procSkyTex;
-    const baked = createProceduralSkyTextureWebGPU(
+    const baked = createProceduralSkyTexture(
       this.device,
       (t, w, h, m) => this.generateMipmaps(t, w, h, m),
       2048,

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Tidal Disruption Event Observatory (WebGL2 + WebGPU) — Automated Hardware NVIDIA Chrome QA Suite
+ * Tidal Disruption Event Observatory (WebGPU) — Automated Hardware NVIDIA Chrome QA Suite
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
 import { SIMULATORS } from '../../../shared/simRegistry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -21,7 +21,7 @@ async function main() {
 
   const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8794 });
   const debugPort = 9550 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: VIEWPORT_W,
     viewportH: VIEWPORT_H,
@@ -87,26 +87,31 @@ async function main() {
       );
     };
 
-    const waitForReadyBackend = async (expectedBackend, timeoutMs = 45000) => {
+    const waitForReady = async (
+      globalVar = '__TDE__',
+      expectedPath = '/sims/tde/',
+      timeoutMs = 45000
+    ) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        const diag = await evalJS(
-          `window.__TDE__?.getDiagnostics ? window.__TDE__.getDiagnostics() : null`
-        );
+        const res = await evalJS(`(() => {
+          const api = window['${globalVar}'];
+          const d = api?.getDiagnostics ? api.getDiagnostics() : null;
+          return { path: window.location.pathname, d };
+        })()`);
         if (
-          diag &&
-          diag.backend === expectedBackend &&
-          !diag.switchingBackend &&
-          diag.allShadersCompiled === true &&
-          diag.skyMapLoaded === true &&
-          diag.volumeBaked === true &&
-          (diag.samples || 0) >= 1
+          res?.path?.includes(expectedPath) &&
+          res?.d &&
+          res.d.allShadersCompiled === true &&
+          res.d.skyMapLoaded === true &&
+          res.d.volumeBaked === true &&
+          (res.d.samples || 0) >= 1
         ) {
-          return diag;
+          return res.d;
         }
         await sleep(200);
       }
-      throw new Error(`Timed out waiting for TDE backend=${expectedBackend}`);
+      throw new Error(`Timed out waiting for ${globalVar} WebGPU ready at ${expectedPath}`);
     };
 
     const checkCapturePngSize = async () => {
@@ -162,13 +167,6 @@ async function main() {
       return { stats, shot: file };
     };
 
-    const compareThumbs = (a, b) => {
-      if (!a?.length || !b?.length || a.length !== b.length) return 255;
-      let sum = 0;
-      for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
-      return Number((sum / a.length).toFixed(2));
-    };
-
     const pressKey = async (key, code, keyCode) => {
       const payload = { type: 'keyDown', key, code, windowsVirtualKeyCode: keyCode };
       if (key.length === 1) payload.text = key;
@@ -179,12 +177,13 @@ async function main() {
     };
 
     const url = `http://127.0.0.1:${port}/sims/tde/`;
-    console.log(`1. Navigating to ${url} (default WebGL2 boot)...`);
+    console.log(`1. Navigating to ${url} (WebGPU boot)...`);
     await cdp.send('Page.navigate', { url });
-    const diagWebGLInit = await waitForReadyBackend('webgl2');
+    const diagWebGPU = await waitForReady('__TDE__', '/sims/tde/');
     await waitFrames(18);
+    const skyRequests = getSkyRequestCount();
 
-    const liveFpsWebGL = await evalJS(`(() => new Promise(r => {
+    const liveFpsWebGPU = await evalJS(`(() => new Promise(r => {
       let n = 0; const t0 = performance.now();
       function f() { if (++n >= 24) r(Number((n * 1000 / Math.max(performance.now() - t0, 1)).toFixed(1))); else requestAnimationFrame(f); }
       requestAnimationFrame(f);
@@ -194,6 +193,12 @@ async function main() {
       const d = document.getElementById('controls-drawer');
       return !d?.classList.contains('is-open') && d?.getAttribute('aria-hidden') === 'true';
     })()`);
+
+    await evalJS(`document.getElementById('controls-toggle')?.click()`);
+    await sleep(320);
+    const backendControlRemoved = await evalJS(`document.getElementById('ctrl-backend') === null`);
+    await evalJS(`document.getElementById('controls-close')?.click()`);
+    await sleep(250);
 
     const hudLayoutCheck = await evalJS(`(async () => {
       const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -239,40 +244,15 @@ async function main() {
     })()`, true);
 
     const presetIds = ['self_intersection', 'tidal_rip', 'deep_plunge', 'eddington_flare', 'jetted_tde', 'hills_horizon'];
-    const webglShots = {};
-    for (const id of presetIds) {
-      await evalJS(`window.__TDE__.applyPreset('${id}', true)`);
-      await waitFrames(14);
-      webglShots[id] = await inspectCanvasVisual(`tde_${id}_webgl2.png`);
-    }
-
-    const webglCaptureBytes = await checkCapturePngSize();
-    const skyFetchesBeforeSwitch = getSkyRequestCount();
-    const diagWebGPU = await evalJS(`(async () => {
-      await window.__TDE__.setBackend('webgpu');
-      return window.__TDE__.getDiagnostics();
-    })()`, true);
-    await waitForReadyBackend('webgpu');
-    await waitFrames(16);
-    const skyFetchesAfterSwitch = getSkyRequestCount();
-
-    const liveFpsWebGPU = await evalJS(`(() => new Promise(r => {
-      let n = 0; const t0 = performance.now();
-      function f() { if (++n >= 24) r(Number((n * 1000 / Math.max(performance.now() - t0, 1)).toFixed(1))); else requestAnimationFrame(f); }
-      requestAnimationFrame(f);
-    }))()`, true);
-
     const webgpuShots = {};
-    const parityDiffs = {};
     for (const id of presetIds) {
       await evalJS(`window.__TDE__.applyPreset('${id}', true)`);
       await waitFrames(14);
-      const shotObj = await inspectCanvasVisual(`tde_${id}_webgpu.png`);
-      webgpuShots[id] = shotObj;
-      parityDiffs[id] = compareThumbs(webglShots[id].stats.thumb, shotObj.stats.thumb);
+      webgpuShots[id] = await inspectCanvasVisual(`tde_${id}_webgpu.png`);
     }
 
     const webgpuCaptureBytes = await checkCapturePngSize();
+
     // Hotkey T triggers Disruption Evolution Sweep
     await evalJS(`window.__TDE__.applyPreset('self_intersection', true)`);
     await waitFrames(8);
@@ -297,16 +277,7 @@ async function main() {
     await pressKey(' ', 'Space', 32);
     const resumedAfterSpace = await evalJS(`!window.__TDE__.getState().paused`);
 
-    // Switch back to WebGL2
-    await evalJS(`window.__TDE__.setBackend('webgl2')`, true);
-    const diagWebGLAfterSwitch = await waitForReadyBackend('webgl2');
-
-    // Direct ?backend=webgpu & root ?sim=tde redirect check
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/tde/?backend=webgpu` });
-    const diagDirectWebGPU = await waitForReadyBackend('webgpu');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=tde&backend=webgpu` });
-    const diagRootRedirect = await waitForReadyBackend('webgpu');
-
+    // Switcher link verification, cross-sim WebGPU boot, & root ?sim=tde redirect
     const switcherCheck = await evalJS(`(() => {
       const nav = document.querySelector('nav[aria-label="Simulation switcher"]');
       const links = Array.from(nav?.querySelectorAll('a[data-sim-href]') || []);
@@ -315,30 +286,34 @@ async function main() {
         hasNav: Boolean(nav),
         count: links.length,
         currentId: cur?.id || null,
-        allPropagateWebgpu: links.every((a) => a.href.includes('backend=webgpu')),
+        noBackendParams: links.every((a) => !String(a.getAttribute('href') || '').includes('backend=')),
+        targetHrefsClean: links
+          .filter((a) => a.id !== 'sim-switch-tde')
+          .every((a) => /^\\.\\.\\/\\.\\.\\/sims\\/[^?]+\\/$/.test(a.getAttribute('href') || '')),
       };
     })()`);
 
+    await evalJS(`document.querySelector('nav[aria-label="Simulation switcher"] a[data-sim-href*="sims/blackhole"]')?.click()`);
+    const diagBlackholeSwitch = await waitForReady('__GARGANTUA__', '/sims/blackhole/');
+    await waitFrames(8);
+
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=tde` });
+    const diagRootRedirect = await waitForReady('__TDE__', '/sims/tde/');
+
     const report = {
-      diagWebGLInit,
-      liveFpsWebGL,
-      drawerClosedInitially,
-      hudLayoutCheck,
-      skyFetchesBeforeSwitch,
-      skyFetchesAfterSwitch,
       diagWebGPU,
       liveFpsWebGPU,
-      webglShots,
+      skyRequests,
+      drawerClosedInitially,
+      backendControlRemoved,
+      hudLayoutCheck,
       webgpuShots,
-      webglCaptureBytes,
       webgpuCaptureBytes,
-      parityDiffs,
       afterSweepPhase,
       accumulation: { pausedAfterSpace, samples: diagProg?.samples ?? 0, resumedAfterSpace },
-      diagWebGLAfterSwitch,
-      diagDirectWebGPU,
-      diagRootRedirect,
       switcherCheck,
+      diagBlackholeSwitch,
+      diagRootRedirect,
       errors: { consoleErrors, consoleWarnings, exceptions, failedRequests },
     };
 
@@ -357,13 +332,19 @@ async function main() {
     check(consoleErrors.length === 0, 'Zero JS console errors', consoleErrors.join(' | '));
     check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
     check(failedRequests.length === 0, 'Zero failed HTTP requests', failedRequests.join(' | '));
-    check(diagWebGLInit?.backend === 'webgl2', 'Default boot uses WebGL2');
-    check(diagWebGLInit?.allShadersCompiled === true, 'WebGL2 TDE shaders compiled');
-    check(diagWebGLInit?.volumeBaked === true, 'WebGL2 baked 128^3 3D plasma noise');
-    check(diagWebGLInit?.skyMapLoaded === true, 'WebGL2 loaded 4K Milky Way sky');
-    check(/nvidia|rtx/i.test(String(diagWebGLInit?.webglRenderer || '')), 'WebGL2 hardware NVIDIA GL', diagWebGLInit?.webglRenderer);
-    check(liveFpsWebGL >= 20, 'WebGL2 runs >= 20 FPS', `fps=${liveFpsWebGL}`);
+    check(diagWebGPU?.allShadersCompiled === true, 'WebGPU TDE shaders compiled');
+    check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D plasma noise');
+    check(diagWebGPU?.skyMapLoaded === true, 'WebGPU loaded 4K Milky Way sky');
+    check(skyRequests === 1, '4K Milky Way sky fetched once', `skyRequests=${skyRequests}`);
+    check(
+      diagWebGPU?.adapterInfo?.isFallbackAdapter === false &&
+        /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
+      'WebGPU running on hardware NVIDIA GPU',
+      diagWebGPU?.gpuRenderer
+    );
+    check(liveFpsWebGPU >= 20, 'WebGPU runs >= 20 FPS', `fps=${liveFpsWebGPU}`);
     check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
+    check(backendControlRemoved === true, 'Backend switcher control (#ctrl-backend) removed from Controls drawer');
     check(
       hudLayoutCheck?.hasTrigger &&
         hudLayoutCheck?.hasPopover &&
@@ -377,47 +358,34 @@ async function main() {
       `Switcher trigger + ${SIMULATORS.length}-sim popover fit cleanly`,
       JSON.stringify(hudLayoutCheck)
     );
-    check(diagWebGPU?.backend === 'webgpu' && diagWebGPU?.allShadersCompiled === true, 'Live switch WebGL2 -> WebGPU succeeded');
-    check(
-      skyFetchesAfterSwitch === skyFetchesBeforeSwitch && skyFetchesBeforeSwitch === 1,
-      'Backend switch reused cached 4K sky blob (zero extra fetches)',
-      `${skyFetchesBeforeSwitch} -> ${skyFetchesAfterSwitch}`
-    );
-    check(
-      diagWebGPU?.adapterInfo?.isFallbackAdapter === false &&
-        /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
-      'WebGPU running on hardware NVIDIA GPU',
-      diagWebGPU?.gpuRenderer
-    );
-    check(liveFpsWebGPU >= 20, 'WebGPU runs >= 20 FPS', `fps=${liveFpsWebGPU}`);
 
     for (const id of presetIds) {
-      const glS = webglShots[id].stats;
       const gpuS = webgpuShots[id].stats;
-      check(
-        glS.meanLuma > 3.0 && glS.maxLuma > 85 && glS.stdLuma > 3.0,
-        `WebGL2 preset '${id}' renders bright non-blank TDE scene`,
-        `mean=${glS.meanLuma}, max=${glS.maxLuma}`
-      );
       check(
         gpuS.meanLuma > 3.0 && gpuS.maxLuma > 85 && gpuS.stdLuma > 3.0,
         `WebGPU preset '${id}' renders bright non-blank TDE scene`,
         `mean=${gpuS.meanLuma}, max=${gpuS.maxLuma}`
       );
-      check(parityDiffs[id] < 16.0, `WebGL2 <-> WebGPU parity holds for '${id}'`, `diff=${parityDiffs[id]}`);
     }
 
     check(afterSweepPhase > 0.06 && afterSweepPhase < 0.45, 'KeyT triggers Disruption Evolution Sweep cleanly', `phase=${afterSweepPhase}`);
     check(pausedAfterSpace && (diagProg?.samples ?? 0) >= 2 && resumedAfterSpace, 'Space pauses & accumulates cleanly', `samples=${diagProg?.samples ?? 0}`);
-    check(webglCaptureBytes > 30000 && webgpuCaptureBytes > 30000, 'capturePNG() produces valid PNG blobs', `${webglCaptureBytes} / ${webgpuCaptureBytes}`);
-    check(diagWebGLAfterSwitch?.backend === 'webgl2' && diagWebGLAfterSwitch?.allShadersCompiled === true, 'Live switch BACK WebGPU -> WebGL2 succeeded');
-    check(diagDirectWebGPU?.backend === 'webgpu' && diagRootRedirect?.backend === 'webgpu', '?backend=webgpu & root ?sim=tde redirect work cleanly');
+    check(webgpuCaptureBytes > 30000, 'capturePNG() produces a valid WebGPU PNG blob', `bytes=${webgpuCaptureBytes}`);
     check(
       switcherCheck?.hasNav &&
         switcherCheck?.count === SIMULATORS.length &&
         switcherCheck?.currentId === 'sim-switch-tde' &&
-        switcherCheck?.allPropagateWebgpu,
-      `${SIMULATORS.length}-simulator navbar marks tde current & propagates ?backend=webgpu`
+        switcherCheck?.noBackendParams &&
+        switcherCheck?.targetHrefsClean,
+      `${SIMULATORS.length}-simulator navbar marks tde current with clean hrefs (no ?backend=)`
+    );
+    check(
+      diagBlackholeSwitch?.allShadersCompiled === true && diagBlackholeSwitch?.skyMapLoaded === true,
+      'Cross-sim switcher navigation to Black Hole boots cleanly in WebGPU'
+    );
+    check(
+      diagRootRedirect?.allShadersCompiled === true && diagRootRedirect?.skyMapLoaded === true,
+      'Root /?sim=tde redirect boots cleanly in WebGPU'
     );
 
     console.log(`\nQA REPORT WRITTEN: ${path.join(SHOT_DIR, 'qa_report.json')}`);

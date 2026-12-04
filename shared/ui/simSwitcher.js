@@ -1,18 +1,12 @@
 /**
  * Renders and synchronizes the top-right compact simulation selector pill,
  * categorized glass dropdown popover, and Observatory Homepage return button
- * from `shared/simRegistry.js`, preserving the active backend query parameter.
+ * from `shared/simRegistry.js`.
  */
 
 import { SIM_CATEGORIES, SIMULATORS } from '../simRegistry.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-
-function normalizeBackend(raw) {
-  if (!raw) return 'webgl2';
-  const v = String(raw).trim().toLowerCase();
-  return v === 'webgpu' ? 'webgpu' : 'webgl2';
-}
 
 function createSvgEl(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -109,12 +103,11 @@ function groupSimulatorsByCategory() {
  * Populates `nav[aria-label="Simulation switcher"]` with a compact trigger pill
  * and categorized glass dropdown containing canonical `#sim-switch-<id>` links,
  * plus the `#sim-switch-home` Observatory Homepage link alongside it.
- * @param {{ container?: Element | null, currentSimId?: string, initialBackend?: string }} [options]
+ * @param {{ container?: Element | null, currentSimId?: string }} [options]
  */
 export function mountSimSwitcher({
   container = null,
   currentSimId = '',
-  initialBackend = 'webgl2',
 } = {}) {
   const nav =
     container || document.querySelector('nav[aria-label="Simulation switcher"]');
@@ -124,7 +117,6 @@ export function mountSimSwitcher({
       homeLink: null,
       trigger: null,
       popover: null,
-      syncBackend: () => {},
       open: () => {},
       close: () => {},
       isOpen: () => false,
@@ -142,7 +134,6 @@ export function mountSimSwitcher({
     .toLowerCase();
   const activeSim =
     SIMULATORS.find((sim) => sim.id === activeId) || SIMULATORS[0] || null;
-  const backend = normalizeBackend(initialBackend);
   const links = [];
   const itemRecords = [];
   const groupRecords = [];
@@ -161,7 +152,7 @@ export function mountSimSwitcher({
     'Return to Interstellar Observatory homepage'
   );
   homeLink.title = 'Observatory Home';
-  homeLink.href = `../../?backend=${backend}`;
+  homeLink.href = '../../';
   homeLink.appendChild(createHomeIcon());
 
   if (nav.parentElement) {
@@ -263,7 +254,7 @@ export function mountSimSwitcher({
       a.className = isCurrent ? 'sim-switch-item is-current' : 'sim-switch-item';
       a.setAttribute('data-sim-id', sim.id);
       a.setAttribute('data-sim-href', baseHref);
-      a.href = `${baseHref}?backend=${backend}`;
+      a.href = baseHref;
       a.tabIndex = -1;
 
       if (isCurrent) {
@@ -513,26 +504,11 @@ export function mountSimSwitcher({
     });
   }
 
-  function syncBackend(nextBackend) {
-    const normalized = normalizeBackend(nextBackend);
-    const homeBaseHref = homeLink.getAttribute('data-home-href');
-    if (homeBaseHref) {
-      homeLink.setAttribute('href', `${homeBaseHref}?backend=${normalized}`);
-    }
-    for (const link of links) {
-      const baseHref = link.getAttribute('data-sim-href');
-      if (baseHref) {
-        link.setAttribute('href', `${baseHref}?backend=${normalized}`);
-      }
-    }
-  }
-
   return {
     links,
     homeLink,
     trigger,
     popover,
-    syncBackend,
     open: () => setOpen(true),
     close: () => setOpen(false),
     isOpen: () => openState,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Gargantua (Unified WebGL2 + WebGPU) — Automated Headed Firefox NVIDIA Wayland QA Suite
+ * Gargantua (WebGPU) — Automated Headed Firefox NVIDIA Wayland QA Suite
  */
 
 import path from 'node:path';

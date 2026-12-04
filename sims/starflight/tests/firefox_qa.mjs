@@ -16,8 +16,8 @@ await runSimFirefoxQA({
   switchCamera: { lookYawDeg: 42.0, lookPitchDeg: -14.0, rollDeg: 5.0, fovDeg: 52.0 },
   roundTripPreset: 'cmb_glow',
   roundTripPngName: 'firefox_cmb_glow_webgpu.png',
-  roundTripLabel: 'Firefox live round-trip switch WebGL2 -> WebGPU (CMB Glow preset) succeeded cleanly',
-  waitSamples: { initial: 6, afterGL: 6, roundTrip: 10, extra: 12 },
+  roundTripLabel: 'Firefox WebGPU preset render & PNG readback (CMB Glow preset) succeeded cleanly',
+  waitSamples: { initial: 6, roundTrip: 10, extra: 12 },
   extraPresetStep: {
     stepKey: 'aftRedshiftWebGPU',
     presetId: 'aft_redshift',

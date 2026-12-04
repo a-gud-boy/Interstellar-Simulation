@@ -5,7 +5,6 @@
 
 export const DEFAULT_STATE = Object.freeze({
   presetId: 'headlight_90',
-  backend: 'webgl2',
   paused: false,
   autoOrbit: false,
 

@@ -1,8 +1,9 @@
 /**
- * WebGPURenderer.js — WebGPU rg11b10ufloat/rgba16float multi-pass HDR rendering pipeline
- * for Volumetric Multi-Scattering Supernova Remnant Simulator:
+ * Renderer.js — WebGPU rgba16float/rg11b10ufloat multi-pass HDR rendering pipeline
+ * for Binary Black Hole Inspiral & Gravitational Wave Lensing Simulator:
  *  - Startup 3D Compute Shader 128x128x128 volume noise baker (NOISE_BAKE_COMPUTE_WGSL)
- *  - Pass 1: Volumetric multi-scattering nebula ray-tracer (SUPERNOVA_WGSL) with Halton(2,3) jitter
+ *  - Per-frame 256x256 rgba16float Compute Shader co-rotating tidal hydrodynamics (TIDAL_FIELD_COMPUTE_WGSL)
+ *  - Pass 1: Brill-Lindquist + 1PN GM + Cartesian TT GW geodesic ray-tracer (BINARY_BH_WGSL)
  *  - Pass 2: HDR YCoCg variance-clipped TAA + 128-sample unbiased progressive accumulation
  *  - Pass 3: Karis prefilter + 6-level Jimenez 13-tap downsample / 9-tap tent upsample HDR bloom
  *  - Pass 4: 2-pass separable 70mm Panavision horizontal anamorphic optical flare
@@ -10,45 +11,29 @@
  */
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
-import { SUPERNOVA_WGSL } from '../shaders/supernova.wgsl.js';
+import { TIDAL_FIELD_COMPUTE_WGSL } from '../shaders/tidal.wgsl.js';
+import { BINARY_BH_WGSL } from '../shaders/binary.wgsl.js';
 import {
-  SharedWebGPUPostPipeline,
+  SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
+  MAX_FRAMES_IN_FLIGHT,
   halton,
   formatAdapterName,
   formatWgslMessages,
-} from '../../../../shared/engine/SharedWebGPUPostPipeline.js';
-import { createWebGPUPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
-import { evalSedovTaylor, evalSupernovaCentralTempK } from './Physics.js';
+} from '../../../../shared/engine/SharedPostPipeline.js';
+import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
 import {
-  createProceduralSkyTextureWebGPU,
-  createPlaceholderSkyTextureWebGPU,
+  createProceduralSkyTexture,
+  createPlaceholderSkyTexture,
 } from '../../../../shared/assets/skyLoader.js';
-import { createBlackbodyLUTWebGPU, createBlueNoiseLUTWebGPU } from '../../../../shared/assets/physicalLuts.js';
+import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
+import { computeBinaryState } from './Physics.js';
 
 const VOLUME_SIZE = 128;
+const TIDAL_SIZE = 256;
 const MAX_DPR = 1.5;
-const MAX_FRAMES_IN_FLIGHT = 3;
 
-function extractCamVectors(camMatrices) {
-  const pos = camMatrices?.pos || [0, 0, 10.6];
-  let right = camMatrices?.right;
-  let up = camMatrices?.up;
-  let forward = camMatrices?.forward;
-  if ((!right || !up || !forward) && camMatrices?.basis) {
-    const b = camMatrices.basis;
-    right = right || [b[0], b[1], b[2]];
-    up = up || [b[3], b[4], b[5]];
-    forward = forward || [b[6], b[7], b[8]];
-  }
-  right = right || [1, 0, 0];
-  up = up || [0, 1, 0];
-  forward = forward || [0, 0, -1];
-  const fovY = Number.isFinite(camMatrices?.fovY) ? camMatrices.fovY : (48 * Math.PI) / 180;
-  return { pos, right, up, forward, fovY };
-}
-
-export class WebGPURenderer {
+export class Renderer {
   constructor({ canvas, adapter, adapterInfo, device, context, canvasFormat, hdrFormat, onDeviceLost }) {
     this.canvas = canvas;
     this.adapter = adapter;
@@ -61,6 +46,7 @@ export class WebGPURenderer {
     this.errors = [];
     this.shaderStatus = {};
     this.volumeBaked = false;
+    this.tidalComputed = false;
     this.skyMapLoaded = false;
     this.skyDimensions = [2048, 1024];
     this.hdrFormat = hdrFormat || 'rgba16float';
@@ -74,6 +60,14 @@ export class WebGPURenderer {
 
     this.frameIndex = 0;
     this.sampleCount = 0;
+    this.tidalReadIdx = 0;
+    this.tidalWriteIdx = 1;
+    this._tidalReset = true;
+    this._lastTidalSig = null;
+    this._tidalSigStore = new Float64Array(5);
+    this._fallbackBinOpts = {
+      out: { c1: [0, 0, 0], c2: [0, 0, 0], v1: [0, 0, 0], v2: [0, 0, 0] },
+    };
 
     this._hardReset = true;
     this._postDirty = true;
@@ -81,24 +75,30 @@ export class WebGPURenderer {
     this._disposed = false;
     this._inFlight = 0;
     this._useQueueBackpressure = true;
-    this._prevCamSig = null;
 
-    this.supernovaBindGroup = null;
+    this.tidalBindGroups = [null, null];
+    this.binBindGroups = [null, null];
     this.post = null;
 
-    // Locked 176 bytes = 11 vec4<f32> slots for SupernovaUniforms
-    this._supernovaBufData = new ArrayBuffer(176);
-    this._supernovaF32 = new Float32Array(this._supernovaBufData);
+    // 288 bytes = 18 vec4 slots for BinaryUniforms; 64 bytes = 4 vec4 slots for TidalUniforms
+    this._binBufData = new ArrayBuffer(288);
+    this._binF32 = new Float32Array(this._binBufData);
+    this._binI32 = new Int32Array(this._binBufData);
+    this._tidalF32 = new Float32Array(16);
   }
 
   static async create(canvas, options = {}) {
     if (typeof navigator === 'undefined' || !navigator.gpu) {
-      throw new Error('WebGPU (navigator.gpu) is unavailable in this browser.');
+      const err = new Error('WebGPU (navigator.gpu) is unavailable in this browser. Launch via ./launch.sh or ./launch.sh --firefox.');
+      err.code = 'NO_NAVIGATOR_GPU';
+      throw err;
     }
 
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) {
-      throw new Error('No WebGPU GPU adapter found.');
+      const err = new Error('No WebGPU GPU adapter found. On Linux Wayland + NVIDIA laptops, run ./launch.sh.');
+      err.code = 'NO_ADAPTER';
+      throw err;
     }
 
     const rawInfo = adapter.info || {};
@@ -136,7 +136,7 @@ export class WebGPURenderer {
       alphaMode: 'opaque',
     });
 
-    const renderer = new WebGPURenderer({
+    const renderer = new Renderer({
       canvas,
       adapter,
       adapterInfo,
@@ -148,7 +148,7 @@ export class WebGPURenderer {
     });
 
     device.addEventListener?.('uncapturederror', (event) => {
-      const msg = `[WebGPURenderer] Uncaptured GPU error: ${event?.error?.message || String(event?.error)}`;
+      const msg = `[Renderer] Uncaptured GPU error: ${event?.error?.message || String(event?.error)}`;
       console.error(msg);
       if (!renderer.errors.includes(msg)) {
         renderer.errors.push(msg);
@@ -158,7 +158,7 @@ export class WebGPURenderer {
     device.lost.then((info) => {
       if (renderer._disposed) return;
       const msg = `WebGPU device lost (${info?.reason || 'unknown'}): ${info?.message || 'GPU reset'}`;
-      console.error('[WebGPURenderer]', msg);
+      console.error('[Renderer]', msg);
       if (!renderer.errors.includes(msg)) {
         renderer.errors.push(msg);
       }
@@ -221,11 +221,13 @@ export class WebGPURenderer {
     const [
       modNoise,
       modMipmap,
-      modSupernova,
+      modTidal,
+      modBinary,
     ] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
-      this._compileModule('supernova', SUPERNOVA_WGSL, true),
+      this._compileModule('tidal', TIDAL_FIELD_COMPUTE_WGSL, true),
+      this._compileModule('binary', BINARY_BH_WGSL, true),
     ]);
 
     if (modNoise) {
@@ -243,6 +245,27 @@ export class WebGPURenderer {
         label: 'noise-bake-pipe',
         layout: device.createPipelineLayout({ bindGroupLayouts: [this.noiseBgl] }),
         compute: { module: modNoise, entryPoint: 'main' },
+      });
+    }
+
+    if (modTidal) {
+      this.tidalBgl = device.createBindGroupLayout({
+        label: 'tidal-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+          },
+        ],
+      });
+      this.tidalPipeline = device.createComputePipeline({
+        label: 'tidal-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.tidalBgl] }),
+        compute: { module: modTidal, entryPoint: 'main' },
       });
     }
 
@@ -267,9 +290,9 @@ export class WebGPURenderer {
       });
     }
 
-    if (modSupernova) {
-      this.supernovaBgl = device.createBindGroupLayout({
-        label: 'supernova-bgl',
+    if (modBinary) {
+      this.binBgl = device.createBindGroupLayout({
+        label: 'binary-bgl',
         entries: [
           { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
           { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
@@ -280,14 +303,15 @@ export class WebGPURenderer {
           { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
           { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
           { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         ],
       });
-      this.supernovaPipeline = device.createRenderPipeline({
-        label: 'supernova-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.supernovaBgl] }),
-        vertex: { module: modSupernova, entryPoint: 'vs_main' },
+      this.binPipeline = device.createRenderPipeline({
+        label: 'binary-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.binBgl] }),
+        vertex: { module: modBinary, entryPoint: 'vs_main' },
         fragment: {
-          module: modSupernova,
+          module: modBinary,
           entryPoint: 'fs_main',
           targets: [{ format: this.hdrFormat }],
         },
@@ -295,8 +319,8 @@ export class WebGPURenderer {
       });
     }
 
-    this.profiler = createWebGPUPassProfiler(device);
-    this.post = new SharedWebGPUPostPipeline({
+    this.profiler = createPassProfiler(device);
+    this.post = new SharedPostPipeline({
       profiler: this.profiler,
       device,
       context: this.context,
@@ -309,7 +333,7 @@ export class WebGPURenderer {
 
     const validationErr = await device.popErrorScope();
     if (validationErr) {
-      const msg = `[WebGPURenderer] Pipeline creation validation error: ${validationErr.message}`;
+      const msg = `[Renderer] Pipeline creation validation error: ${validationErr.message}`;
       console.error(msg);
       this.errors.push(msg);
     }
@@ -321,16 +345,17 @@ export class WebGPURenderer {
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
 
-    this.supernovaUniformBuf = makeUbo('supernova-ubo', 176);
+    this.binUniformBuf = makeUbo('binary-ubo', 288);
+    this.tidalUniformBuf = makeUbo('tidal-ubo', 64);
 
-    const blackbodyRes = createBlackbodyLUTWebGPU(device, 512);
+    const blackbodyRes = createBlackbodyLUT(device, 512);
     this.blackbodyTex = blackbodyRes.texture;
     this.blackbodyView = blackbodyRes.view;
 
-    this.blueNoiseTex = createBlueNoiseLUTWebGPU(device, 128);
+    this.blueNoiseTex = createBlueNoiseLUT(device, 128);
     this.blueNoiseView = this.blueNoiseTex.createView();
 
-    this.procSkyTex = createPlaceholderSkyTextureWebGPU(device);
+    this.procSkyTex = createPlaceholderSkyTexture(device);
     this._procSkyBaked = false;
     this.procSkyView = this.procSkyTex.createView();
     this.skyTex = this.procSkyTex;
@@ -339,6 +364,8 @@ export class WebGPURenderer {
     this.volumeNoiseTex = this._bakeVolumeNoise();
     this.volumeNoiseView = this.volumeNoiseTex.createView();
 
+    this._createTidalTextures();
+
     await device.queue.onSubmittedWorkDone();
     const syncStart = performance.now();
     const probeEnc = device.createCommandEncoder({ label: 'sync-probe' });
@@ -346,8 +373,74 @@ export class WebGPURenderer {
     await device.queue.onSubmittedWorkDone();
     this._useQueueBackpressure = performance.now() - syncStart < 20.0;
 
-    this._rebuildSupernovaBindGroup();
+    this._rebuildBinaryBindGroups();
     this.resize(1.0);
+  }
+
+  _createTidalTextures() {
+    const device = this.device;
+    const makeTidalTex = (label) =>
+      device.createTexture({
+        label,
+        size: [TIDAL_SIZE, TIDAL_SIZE, 1],
+        format: 'rgba16float',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+
+    this.tidalTexA = makeTidalTex('tidal-field-a');
+    this.tidalTexB = makeTidalTex('tidal-field-b');
+    this.tidalViews = [this.tidalTexA.createView(), this.tidalTexB.createView()];
+
+    if (this.tidalBgl) {
+      this.tidalBindGroups = [
+        device.createBindGroup({
+          label: 'tidal-bg-0',
+          layout: this.tidalBgl,
+          entries: [
+            { binding: 0, resource: { buffer: this.tidalUniformBuf } },
+            { binding: 1, resource: this.tidalViews[0] },
+            { binding: 2, resource: this.sLinearClamp },
+            { binding: 3, resource: this.tidalViews[1] },
+          ],
+        }),
+        device.createBindGroup({
+          label: 'tidal-bg-1',
+          layout: this.tidalBgl,
+          entries: [
+            { binding: 0, resource: { buffer: this.tidalUniformBuf } },
+            { binding: 1, resource: this.tidalViews[1] },
+            { binding: 2, resource: this.sLinearClamp },
+            { binding: 3, resource: this.tidalViews[0] },
+          ],
+        }),
+      ];
+    }
+
+    // Seed initial tidal state immediately on startup
+    if (this.tidalPipeline && this.tidalBindGroups[0]) {
+      const defBin = computeBinaryState({ massRatio: 1.0, separation: 7.4 }, 0.0);
+      const halfSz = Math.max(28.0 * 1.15, defBin.d * 3.8);
+      this._writeTidalUniforms(
+        { diskDensity: 1.15, bridgeIntensity: 1.25, diskOuterRadius: 28.0 },
+        defBin,
+        halfSz,
+        0.0,
+        0.0,
+        true
+      );
+      const enc = device.createCommandEncoder({ label: 'init-tidal' });
+      const pass = enc.beginComputePass();
+      pass.setPipeline(this.tidalPipeline);
+      pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+      const wg = Math.ceil(TIDAL_SIZE / 8);
+      pass.dispatchWorkgroups(wg, wg, 1);
+      pass.end();
+      device.queue.submit([enc.finish()]);
+      const tmp = this.tidalReadIdx;
+      this.tidalReadIdx = this.tidalWriteIdx;
+      this.tidalWriteIdx = tmp;
+      this.tidalComputed = true;
+    }
   }
 
   generateMipmaps(texture, width, height, mipLevelCount) {
@@ -415,25 +508,28 @@ export class WebGPURenderer {
     return tex;
   }
 
-  _rebuildSupernovaBindGroup() {
-    if (!this.supernovaBgl || !this.volumeNoiseView || !this.skyView || !this.procSkyView) {
+  _rebuildBinaryBindGroups() {
+    if (!this.binBgl || !this.volumeNoiseView || !this.skyView || !this.procSkyView || !this.tidalViews?.[0]) {
       return;
     }
-    this.supernovaBindGroup = this.device.createBindGroup({
-      label: 'supernova-bg',
-      layout: this.supernovaBgl,
-      entries: [
-        { binding: 0, resource: { buffer: this.supernovaUniformBuf } },
-        { binding: 1, resource: this.volumeNoiseView },
-        { binding: 2, resource: this.sVolumeRepeat },
-        { binding: 3, resource: this.skyView },
-        { binding: 4, resource: this.procSkyView },
-        { binding: 5, resource: this.sSkyAniso },
-        { binding: 6, resource: this.blackbodyView },
-        { binding: 7, resource: this.sLinearClamp },
-        { binding: 8, resource: this.blueNoiseView },
-      ],
-    });
+    for (let idx = 0; idx < 2; idx++) {
+      this.binBindGroups[idx] = this.device.createBindGroup({
+        label: `binary-bg-${idx}`,
+        layout: this.binBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.binUniformBuf } },
+          { binding: 1, resource: this.volumeNoiseView },
+          { binding: 2, resource: this.sVolumeRepeat },
+          { binding: 3, resource: this.skyView },
+          { binding: 4, resource: this.procSkyView },
+          { binding: 5, resource: this.sSkyAniso },
+          { binding: 6, resource: this.blackbodyView },
+          { binding: 7, resource: this.sLinearClamp },
+          { binding: 8, resource: this.blueNoiseView },
+          { binding: 9, resource: this.tidalViews[idx] },
+        ],
+      });
+    }
   }
 
   resize(resolutionScale = this.resolutionScale, maxDpr = this.maxDpr) {
@@ -484,7 +580,7 @@ export class WebGPURenderer {
       this.skyView = texture.createView();
       this.skyMapLoaded = true;
       this.skyDimensions = [width || 4096, height || 2048];
-      this._rebuildSupernovaBindGroup();
+      this._rebuildBinaryBindGroups();
       this.resetAccumulation(true);
     } else {
       if (texture && !this._procSkyBaked) {
@@ -496,7 +592,7 @@ export class WebGPURenderer {
           this.skyView = this.procSkyView;
         }
         this._procSkyBaked = true;
-        this._rebuildSupernovaBindGroup();
+        this._rebuildBinaryBindGroups();
         if (oldPlaceholder && oldPlaceholder !== texture && oldPlaceholder !== this.skyTex) {
           oldPlaceholder.destroy();
         }
@@ -511,7 +607,7 @@ export class WebGPURenderer {
   _ensureProceduralSky() {
     if (this._procSkyBaked || this._disposed) return;
     const oldPlaceholder = this.procSkyTex;
-    const baked = createProceduralSkyTextureWebGPU(
+    const baked = createProceduralSkyTexture(
       this.device,
       (t, w, h, m) => this.generateMipmaps(t, w, h, m),
       2048,
@@ -524,10 +620,14 @@ export class WebGPURenderer {
       this.skyView = this.procSkyView;
     }
     this._procSkyBaked = true;
-    this._rebuildSupernovaBindGroup();
+    this._rebuildBinaryBindGroups();
     if (oldPlaceholder && oldPlaceholder !== baked && oldPlaceholder !== this.skyTex) {
       oldPlaceholder.destroy();
     }
+  }
+
+  resetTidalField() {
+    this._tidalReset = true;
   }
 
   resetAccumulation(hard = false) {
@@ -555,45 +655,36 @@ export class WebGPURenderer {
     return entries.length > 0 && entries.every((s) => s.ok);
   }
 
-  _didCameraMove(camMatrices, cam) {
-    let prev = this._prevCamSig;
-    let sigChanged = false;
-    if (!prev) {
-      prev = new Float64Array(13);
-      this._prevCamSig = prev;
-      sigChanged = true;
-    } else if (
-      Math.abs(cam.pos[0] - prev[0]) > 1e-6 ||
-      Math.abs(cam.pos[1] - prev[1]) > 1e-6 ||
-      Math.abs(cam.pos[2] - prev[2]) > 1e-6 ||
-      Math.abs(cam.right[0] - prev[3]) > 1e-6 ||
-      Math.abs(cam.right[1] - prev[4]) > 1e-6 ||
-      Math.abs(cam.right[2] - prev[5]) > 1e-6 ||
-      Math.abs(cam.up[0] - prev[6]) > 1e-6 ||
-      Math.abs(cam.up[1] - prev[7]) > 1e-6 ||
-      Math.abs(cam.up[2] - prev[8]) > 1e-6 ||
-      Math.abs(cam.forward[0] - prev[9]) > 1e-6 ||
-      Math.abs(cam.forward[1] - prev[10]) > 1e-6 ||
-      Math.abs(cam.forward[2] - prev[11]) > 1e-6 ||
-      Math.abs(cam.fovY - prev[12]) > 1e-6
-    ) {
-      sigChanged = true;
-    }
-    if (sigChanged) {
-      prev[0] = cam.pos[0]; prev[1] = cam.pos[1]; prev[2] = cam.pos[2];
-      prev[3] = cam.right[0]; prev[4] = cam.right[1]; prev[5] = cam.right[2];
-      prev[6] = cam.up[0]; prev[7] = cam.up[1]; prev[8] = cam.up[2];
-      prev[9] = cam.forward[0]; prev[10] = cam.forward[1]; prev[11] = cam.forward[2];
-      prev[12] = cam.fovY;
-    }
-    return typeof camMatrices?.moved === 'boolean' ? (camMatrices.moved || sigChanged) : sigChanged;
+  _writeTidalUniforms(state, binState, fieldHalfSize, simTime, dtSec, forceReset) {
+    const f = this._tidalF32;
+    f[0] = binState.d;
+    f[1] = binState.q;
+    f[2] = binState.omega;
+    f[3] = state.diskDensity;
+
+    f[4] = state.bridgeIntensity;
+    f[5] = state.diskOuterRadius;
+    f[6] = fieldHalfSize;
+    f[7] = simTime;
+
+    f[8] = dtSec;
+    f[9] = forceReset ? 1.0 : 0.0;
+    f[10] = binState.rocheL1;
+    f[11] = binState.rocheL2;
+
+    f[12] = binState.rCavity;
+    f[13] = binState.ringdownFactor || 0.0;
+    f[14] = 0.0;
+    f[15] = 0.0;
+
+    this.device.queue.writeBuffer(this.tidalUniformBuf, 0, f);
   }
 
-  _writeSupernovaUniforms(state, cam, simTime, jitterX, jitterY, isProgressive) {
-    const f = this._supernovaF32;
-    const st = evalSedovTaylor(state.shockAge);
-    const centralTempK = evalSupernovaCentralTempK(st.ageYears, state.starLuminosity);
-    const skyRot = state.skyRotation || [0.42, 0.16];
+  _writeBinaryUniforms(state, camData, simTime, binState, fieldHalfSize, jitterX, jitterY) {
+    const f = this._binF32;
+    const i = this._binI32;
+    const basis = camData.basis;
+    const skyRot = state.skyRotation || [0.42, 0.22];
 
     f[0] = this.width;
     f[1] = this.height;
@@ -602,65 +693,172 @@ export class WebGPURenderer {
 
     f[4] = jitterX;
     f[5] = jitterY;
-    f[6] = cam.fovY;
-    f[7] = (state.paletteMode | 0);
+    f[6] = camData.fovY;
+    f[7] = binState.phaseRad;
 
-    f[8] = cam.pos[0];
-    f[9] = cam.pos[1];
-    f[10] = cam.pos[2];
-    f[11] = st.worldShockRadius;
+    f[8] = camData.pos[0];
+    f[9] = camData.pos[1];
+    f[10] = camData.pos[2];
+    f[11] = state.relativisticMode;
 
-    f[12] = cam.right[0];
-    f[13] = cam.right[1];
-    f[14] = cam.right[2];
-    f[15] = st.shockAgeNorm;
+    f[12] = basis[0];
+    f[13] = basis[1];
+    f[14] = basis[2];
+    f[15] = state.lensingStrength;
 
-    f[16] = cam.up[0];
-    f[17] = cam.up[1];
-    f[18] = cam.up[2];
-    f[19] = Number.isFinite(state.rtTurbulence) ? state.rtTurbulence : 1.25;
+    f[16] = basis[3];
+    f[17] = basis[4];
+    f[18] = basis[5];
+    f[19] = state.diskTemp;
 
-    f[20] = cam.forward[0];
-    f[21] = cam.forward[1];
-    f[22] = cam.forward[2];
-    f[23] = Number.isFinite(state.dustOpacity) ? state.dustOpacity : 0.72;
+    f[20] = basis[6];
+    f[21] = basis[7];
+    f[22] = basis[8];
+    f[23] = state.diskDensity;
 
-    f[24] = Number.isFinite(state.hgAnisotropy) ? state.hgAnisotropy : 0.58;
-    f[25] = Number.isFinite(state.starLuminosity) ? state.starLuminosity : 1.40;
-    f[26] = Number.isFinite(state.filamentContrast) ? state.filamentContrast : 1.15;
-    f[27] = Number.isFinite(state.cavityGlow) ? state.cavityGlow : 1.25;
+    f[24] = state.diskThickness;
+    f[25] = state.diskOuterRadius;
+    f[26] = state.turbulence;
+    f[27] = state.bridgeIntensity;
 
-    f[28] = Number.isFinite(state.skyIntensity) ? state.skyIntensity : 0.95;
-    f[29] = (state.skyMode | 0);
+    f[28] = state.gwAmplitude;
+    f[29] = state.skyIntensity;
     f[30] = skyRot[0] || 0;
     f[31] = skyRot[1] || 0;
 
-    f[32] = (state.quality | 0);
-    f[33] = Number.isFinite(state.expansionSpeed) ? state.expansionSpeed : 1.00;
-    f[34] = centralTempK;
-    f[35] = isProgressive ? 1.0 : 0.0;
+    i[32] = this.frameIndex | 0;
+    i[33] = state.skyMode | 0;
+    i[34] = state.quality | 0;
+    i[35] = 0;
 
-    f[36] = Number.isFinite(state.bokDensity) ? state.bokDensity : 0.35;
-    f[37] = Number.isFinite(state.shellThickness) ? state.shellThickness : 0.95;
-    f[38] = Number.isFinite(state.emissionGain) ? state.emissionGain : 1.20;
-    f[39] = 0.0;
+    f[36] = binState.m1;
+    f[37] = binState.m2;
+    f[38] = binState.d;
+    f[39] = binState.eta;
 
-    f[40] = Number.isFinite(state.bipolarPower) ? state.bipolarPower : 0.95;
-    f[41] = Number.isFinite(state.jetPower) ? state.jetPower : 1.60;
-    f[42] = Number.isFinite(state.ringStrength) ? state.ringStrength : 1.35;
-    f[43] = Number.isFinite(state.curtainWeight) ? state.curtainWeight : 0.0;
+    f[40] = binState.c1[0];
+    f[41] = binState.c1[1];
+    f[42] = binState.c1[2];
+    f[43] = binState.omega;
 
-    this.device.queue.writeBuffer(this.supernovaUniformBuf, 0, this._supernovaBufData);
+    f[44] = binState.c2[0];
+    f[45] = binState.c2[1];
+    f[46] = binState.c2[2];
+    f[47] = binState.gwWaveOmega;
+
+    f[48] = binState.v1[0];
+    f[49] = binState.v1[1];
+    f[50] = binState.v1[2];
+    f[51] = binState.rH1;
+
+    f[52] = binState.v2[0];
+    f[53] = binState.v2[1];
+    f[54] = binState.v2[2];
+    f[55] = binState.rH2;
+
+    const rOuter = Math.max(state.diskOuterRadius, binState.rCavity + 4.0);
+    const camR = Math.hypot(camData.pos[0], camData.pos[1], camData.pos[2]);
+    const escapeR = Math.max(Math.max(rOuter * 1.85, camR * 1.65), 62.0);
+    const clampVal = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+    const tanHalfFov = Math.tan(clampVal(camData.fovY, 0.1, 2.8) * 0.5);
+    const maxDiskSlabY = (0.054 + 0.033 * rOuter * 1.30) * Math.max(state.diskThickness, 0.15) * 2.75;
+
+    f[56] = fieldHalfSize;
+    f[57] = escapeR;
+    f[58] = tanHalfFov;
+    f[59] = binState.rCavity;
+
+    const flowCycle = 15.0;
+    const tNorm0 = simTime / flowCycle;
+    const phase0 = tNorm0 - Math.floor(tNorm0);
+    const tNorm1 = tNorm0 + 0.5;
+    const phase1 = tNorm1 - Math.floor(tNorm1);
+    f[60] = 0.5 - 0.5 * Math.cos(Math.PI * 2.0 * phase0);
+    f[61] = (phase0 - 0.5) * flowCycle;
+    f[62] = (phase1 - 0.5) * flowCycle;
+    f[63] = simTime * 0.038;
+
+    f[64] = Math.cos(binState.phaseRad);
+    f[65] = Math.sin(binState.phaseRad);
+    f[66] = Math.cos(skyRot[0] || 0);
+    f[67] = Math.sin(skyRot[0] || 0);
+
+    f[68] = Math.cos(skyRot[1] || 0);
+    f[69] = Math.sin(skyRot[1] || 0);
+    f[70] = binState.ringdownFactor || 0.0;
+    f[71] = maxDiskSlabY;
+
+    this.device.queue.writeBuffer(this.binUniformBuf, 0, this._binBufData);
   }
 
-  _encodeSupernovaAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+  _encodeTidalIfNeeded(encoder, state, binState, fieldHalfSize, simTime, dtSec, isProgressive) {
+    if (state.diskDensity <= 0.001 && state.bridgeIntensity <= 0.001) {
+      this._tidalReset = true;
+      this._lastTidalSig = null;
+      return;
+    }
+
+    const q = binState.q;
+    const dens = state.diskDensity;
+    const bridge = state.bridgeIntensity;
+    const outer = state.diskOuterRadius;
+    const d = binState.d;
+
+    let needReset = this._tidalReset || !this._lastTidalSig;
+    if (!needReset) {
+      const prev = this._lastTidalSig;
+      if (
+        Math.abs(q - prev[0]) > 1e-4 ||
+        Math.abs(dens - prev[1]) > 1e-3 ||
+        Math.abs(bridge - prev[2]) > 1e-3 ||
+        Math.abs(outer - prev[3]) > 0.1 ||
+        Math.abs(d - prev[4]) > 0.35
+      ) {
+        needReset = true;
+      }
+    }
+
+    if (needReset || (!isProgressive && dtSec > 0.0)) {
+      if (this.tidalPipeline && this.tidalBindGroups[this.tidalReadIdx]) {
+        this._writeTidalUniforms(
+          state,
+          binState,
+          fieldHalfSize,
+          simTime,
+          isProgressive ? 0.0 : dtSec,
+          needReset
+        );
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(this.tidalPipeline);
+        pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+        const wg = Math.ceil(TIDAL_SIZE / 8);
+        pass.dispatchWorkgroups(wg, wg, 1);
+        pass.end();
+
+        const tmp = this.tidalReadIdx;
+        this.tidalReadIdx = this.tidalWriteIdx;
+        this.tidalWriteIdx = tmp;
+        this.tidalComputed = true;
+      }
+      this._tidalReset = false;
+      this._tidalSigStore[0] = q;
+      this._tidalSigStore[1] = dens;
+      this._tidalSigStore[2] = bridge;
+      this._tidalSigStore[3] = outer;
+      this._tidalSigStore[4] = d;
+      this._lastTidalSig = this._tidalSigStore;
+    }
+  }
+
+  _encodeBinaryAndTaa(encoder, state, camData, simTime, binState, fieldHalfSize, jitterX, jitterY, blendFactor, isProgressive) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
-    this._writeSupernovaUniforms(state, cam, simTime, jitterX, jitterY, isProgressive);
+    this._writeBinaryUniforms(state, camData, simTime, binState, fieldHalfSize, jitterX, jitterY);
 
+    const binBg = this.binBindGroups[this.tidalReadIdx];
     const sceneView = this.post.getSceneView();
-    if (this.supernovaPipeline && this.supernovaBindGroup && sceneView) {
+    if (this.binPipeline && binBg && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -673,8 +871,8 @@ export class WebGPURenderer {
           },
         ],
       });
-      pass.setPipeline(this.supernovaPipeline);
-      pass.setBindGroup(0, this.supernovaBindGroup);
+      pass.setPipeline(this.binPipeline);
+      pass.setBindGroup(0, binBg);
       pass.draw(3);
       pass.end();
     }
@@ -698,27 +896,28 @@ export class WebGPURenderer {
     }
   }
 
-  render(state, camMatrices, simTime = 0, options = {}) {
+  render(state, camData, simTime, binState = null, options = {}) {
     if (this._disposed || !this.getAllShadersCompiled()) return false;
 
-    const opts = options || {};
-    const targetScale = Number(opts.effectiveResolutionScale ?? state?.resolutionScale ?? this.resolutionScale) || 1.0;
+    const targetScale = Number(options?.effectiveResolutionScale ?? state?.resolutionScale ?? this.resolutionScale) || 1.0;
     if (this.width === 0 || this.height === 0 || Math.abs(targetScale - this.resolutionScale) > 1e-4) {
       this.resize(targetScale);
     }
 
     if (
       this._useQueueBackpressure &&
-      !opts.forceComposite &&
-      !opts.ignoreBackpressure &&
+      !options.forceComposite &&
+      !options.ignoreBackpressure &&
       this._inFlight >= MAX_FRAMES_IN_FLIGHT
     ) {
       return false;
     }
 
-    const cam = extractCamVectors(camMatrices);
-    const camMoved = this._didCameraMove(camMatrices, cam);
-    const isProgressive = Boolean(state.paused && !camMoved);
+    const activeBin = binState || computeBinaryState(state, simTime * 0.25, this._fallbackBinOpts);
+    const fieldHalfSize = Math.max(Math.max(state.diskOuterRadius, activeBin.rCavity + 4.0) * 1.15, activeBin.d * 3.8);
+    const dtSec = Math.max(0.0, Math.min(0.05, Number(options.dt ?? 0.016)));
+
+    const isProgressive = Boolean(state.paused && !camData.moved);
 
     if (isProgressive !== this._wasProgressive) {
       this.sampleCount = 0;
@@ -726,7 +925,7 @@ export class WebGPURenderer {
       this._postDirty = true;
     }
 
-    if (camMoved) {
+    if (camData.moved) {
       this._postDirty = true;
     }
 
@@ -743,14 +942,15 @@ export class WebGPURenderer {
         this.profiler?.beginFrame();
 
         const encoder = this.device.createCommandEncoder({ label: 'frame-progressive' });
-        this._encodeSupernovaAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, true);
+        this._encodeTidalIfNeeded(encoder, state, activeBin, fieldHalfSize, simTime, 0.0, true);
+        this._encodeBinaryAndTaa(encoder, state, camData, simTime, activeBin, fieldHalfSize, jitterX, jitterY, blendFactor, true);
         this.post.encodeBloomAndAnamorphic(encoder, state);
         this.post.encodeComposite(encoder, state, this.width, this.height, simTime, this.frameIndex);
         this.profiler?.endFrame(encoder);
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
-      } else if (this._postDirty || opts.forceComposite) {
+      } else if (this._postDirty || options.forceComposite) {
         this.profiler?.beginFrame();
         const encoder = this.device.createCommandEncoder({ label: 'frame-regrade' });
         this.post.encodeBloomAndAnamorphic(encoder, state);
@@ -769,7 +969,7 @@ export class WebGPURenderer {
       blendFactor = 1.0;
       this.sampleCount = 1;
       this._hardReset = false;
-    } else if (camMoved) {
+    } else if (camData.moved) {
       blendFactor = 0.28;
       this.sampleCount = 1;
     } else {
@@ -784,7 +984,8 @@ export class WebGPURenderer {
     this.profiler?.beginFrame();
 
     const encoder = this.device.createCommandEncoder({ label: 'frame-taa' });
-    this._encodeSupernovaAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, false);
+    this._encodeTidalIfNeeded(encoder, state, activeBin, fieldHalfSize, simTime, dtSec, false);
+    this._encodeBinaryAndTaa(encoder, state, camData, simTime, activeBin, fieldHalfSize, jitterX, jitterY, blendFactor, false);
     this.post.encodeBloomAndAnamorphic(encoder, state);
     this.post.encodeComposite(encoder, state, this.width, this.height, simTime, this.frameIndex);
     this.profiler?.endFrame(encoder);
@@ -793,13 +994,12 @@ export class WebGPURenderer {
     return true;
   }
 
-  async capturePNG(state, camMatrices, simTime = 0) {
+  async capturePNG(state, camData, simTime, binState = null) {
     if (this._disposed || !this.getAllShadersCompiled()) {
       throw new Error('WebGPU renderer is unavailable.');
     }
 
     this.resize(state.resolutionScale);
-    const cam = extractCamVectors(camMatrices);
     const w = this.width;
     const h = this.height;
     const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
@@ -816,13 +1016,17 @@ export class WebGPURenderer {
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
 
+    const activeBin = binState || computeBinaryState(state, simTime * 0.25, this._fallbackBinOpts);
+    const fieldHalfSize = Math.max(Math.max(state.diskOuterRadius, activeBin.rCavity + 4.0) * 1.15, activeBin.d * 3.8);
+
     try {
       const encoder = this.device.createCommandEncoder({ label: 'capture-png' });
       if (this.sampleCount === 0 || this._hardReset) {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeSupernovaAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state.paused));
+        this._encodeTidalIfNeeded(encoder, state, activeBin, fieldHalfSize, simTime, 0.0, true);
+        this._encodeBinaryAndTaa(encoder, state, camData, simTime, activeBin, fieldHalfSize, 0.0, 0.0, 1.0, Boolean(state.paused));
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(
@@ -893,6 +1097,8 @@ export class WebGPURenderer {
     this._disposed = true;
     this.profiler?.dispose();
     this.post?.dispose();
+    this.tidalTexA?.destroy();
+    this.tidalTexB?.destroy();
     this.volumeNoiseTex?.destroy();
     this.blackbodyTex?.destroy();
     this.blueNoiseTex?.destroy();
@@ -900,7 +1106,8 @@ export class WebGPURenderer {
       this.skyTex.destroy();
     }
     this.procSkyTex?.destroy();
-    this.supernovaUniformBuf?.destroy();
+    this.binUniformBuf?.destroy();
+    this.tidalUniformBuf?.destroy();
     try {
       this.context?.unconfigure?.();
     } catch {

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Magnetar & Millisecond Pulsar (Unified WebGL2 + WebGPU) — Automated Hardware NVIDIA Chrome QA & E2E Capture Suite
+ * Magnetar & Millisecond Pulsar (WebGPU) — Automated Hardware NVIDIA Chrome QA & E2E Capture Suite
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
@@ -18,9 +18,9 @@ const VIEWPORT_H = 810;
 async function main() {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
 
-  const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8786 });
+  const { server, port } = await startStaticServer({ preferredPort: 8786 });
   const debugPort = 9550 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: VIEWPORT_W,
     viewportH: VIEWPORT_H,
@@ -89,8 +89,7 @@ async function main() {
       );
     };
 
-    const waitForReadyBackend = async (
-      expectedBackend,
+    const waitForReady = async (
       globalVar = '__PULSAR__',
       expectedPath = '/sims/pulsar/',
       maxMs = 15000
@@ -105,8 +104,8 @@ async function main() {
         if (
           res?.path?.includes(expectedPath) &&
           res?.d &&
-          res.d.backend === expectedBackend &&
-          !res.d.switchingBackend &&
+          res.d.allShadersCompiled === true &&
+          res.d.volumeBaked === true &&
           res.d.skyMapLoaded === true
         ) {
           return res.d;
@@ -236,16 +235,11 @@ async function main() {
     };
 
     const baseUrl = `http://127.0.0.1:${port}/sims/pulsar/`;
-    console.log(`1. Navigating to default URL ${baseUrl} (expects WebGL2 default)...`);
+    console.log(`1. Navigating to ${baseUrl} (WebGPU)...`);
     await cdp.send('Page.navigate', { url: baseUrl });
 
-    const diagWebGLInit = await waitForReadyBackend('webgl2');
+    const diagWebGPU = await waitForReady();
     await waitFrames(30);
-    const liveFpsWebGL = await evalJS(`window.__PULSAR__.getTelemetry().fps`);
-    const pngBytesWebGL = await evalJS(`(async () => {
-      const b = await window.__PULSAR__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
 
     const drawerClosedInitially = await evalJS(`(() => {
       const drawer = document.getElementById('controls-drawer');
@@ -321,86 +315,21 @@ async function main() {
       return { ...closedState, ...openState, closedAfterEsc };
     })();
 
-    const s1 = await captureShot('01_webgl2_default_hud.png');
-    const statsWebGLInit = await analyzePng(s1.base64);
-    console.log('Captured 01_webgl2_default_hud.png', {
-      liveFpsWebGL,
-      meanLuma: statsWebGLInit.meanLuma,
-      cyanBluePixels: statsWebGLInit.cyanBluePixels,
-      goldWarmPixels: statsWebGLInit.goldWarmPixels,
+    const s1 = await captureShot('01_default_hud_webgpu.png');
+    const statsInit = await analyzePng(s1.base64);
+    console.log('Captured 01_default_hud_webgpu.png', {
+      meanLuma: statsInit.meanLuma,
+      cyanBluePixels: statsInit.cyanBluePixels,
+      goldWarmPixels: statsInit.goldWarmPixels,
     });
 
-    // Capture all 6 presets in WebGL2
-    const presetIds = ['crab', 'millisecond', 'magnetar', 'polar_cap', 'edge_on', 'pwn_torus'];
-    const capturePreset = async (presetId, filename, targetSamples = 16) => {
-      await evalJS(`
-        (window.__PULSAR__.selectPreset ? window.__PULSAR__.selectPreset('${presetId}', true) : window.__PULSAR__.applyPreset('${presetId}', true));
-        window.__PULSAR__.setState({ paused: true, autoOrbit: false, spinPhase: 0.4 });
-      `);
-      await waitFrames(6);
-      const d = await waitForSamples(targetSamples, 7000);
-      await waitFrames(4);
-      const tel = await evalJS(`window.__PULSAR__.getTelemetry()`);
-      const shot = await captureShot(filename);
-      const stats = await analyzePng(shot.base64);
-      console.log(
-        `Captured ${filename} (backend=${d?.backend}, samples=${d?.samples}, meanLuma=${stats.meanLuma}, std=${stats.stdLuma}, z=${tel?.surfaceRedshiftZ?.toFixed?.(3)}, f_vis=${((tel?.visibleSurfaceFraction ?? 0) * 100).toFixed(1)}%)`
-      );
-      return { file: shot.outPath, samples: d?.samples, tel, stats };
-    };
-
-    const webglShots = {};
-    for (let i = 0; i < presetIds.length; i++) {
-      const id = presetIds[i];
-      webglShots[id] = await capturePreset(id, `gl_${String(i + 1).padStart(2, '0')}_${id}.png`, 16);
-    }
-
-    // Open Controls drawer and inspect backend toggle
-    await evalJS(`(() => {
-      document.getElementById('controls-toggle')?.click();
-      document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' });
-    })()`);
+    // Open Controls drawer and confirm no backend toggle exists
+    await evalJS(`document.getElementById('controls-toggle')?.click()`);
     await sleep(350);
-    const toggleCheckWebGL = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        hasBoth: Boolean(btnGL && btnGPU),
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
-    })()`);
-    await captureShot('02_controls_drawer_webgl2.png');
+    const backendToggleAbsent = await evalJS(`document.getElementById('ctrl-backend') === null`);
+    await captureShot('02_controls_drawer_webgpu.png');
+    console.log('Captured 02_controls_drawer_webgpu.png', { backendToggleAbsent });
 
-    // Non-default camera pose before WebGL2 -> WebGPU switch
-    await evalJS(`window.__PULSAR__.setState({
-      paused: true,
-      autoOrbit: false,
-      camera: { distance: 7.5, pivot: [0.2, -0.1, 0.2], azimuthDeg: 52.0, elevationDeg: 24.0, rollDeg: -5.0, fovDeg: 46.0 }
-    })`);
-    await waitFrames(4);
-    const camBeforeSwitch = await evalJS(`window.__PULSAR__.getState().camera`);
-    const skyFetchesBeforeSwitch = getSkyRequestCount();
-
-    console.log('2. Clicking WebGPU toggle inside Controls drawer...');
-    await evalJS(`document.getElementById('ctrl-backend-webgpu')?.click()`);
-    const diagWebGPU = await waitForReadyBackend('webgpu');
-    await waitForSamples(16, 6000);
-    await waitFrames(5);
-    await evalJS(`document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' })`);
-    await sleep(120);
-    const skyFetchesAfterSwitch = getSkyRequestCount();
-    const camAfterSwitch = await evalJS(`window.__PULSAR__.getState().camera`);
-    const toggleCheckWebGPU = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
-    })()`);
-
-    await captureShot('03_controls_drawer_webgpu.png');
     await evalJS(`document.getElementById('controls-close')?.click()`);
     await sleep(300);
 
@@ -415,16 +344,28 @@ async function main() {
     })()`, true);
 
     // Capture all 6 presets in WebGPU
+    const presetIds = ['crab', 'millisecond', 'magnetar', 'polar_cap', 'edge_on', 'pwn_torus'];
+    const capturePreset = async (presetId, filename, targetSamples = 20) => {
+      await evalJS(`
+        (window.__PULSAR__.selectPreset ? window.__PULSAR__.selectPreset('${presetId}', true) : window.__PULSAR__.applyPreset('${presetId}', true));
+        window.__PULSAR__.setState({ paused: true, autoOrbit: false, spinPhase: 0.4 });
+      `);
+      await waitFrames(6);
+      const d = await waitForSamples(targetSamples, 7000);
+      await waitFrames(4);
+      const tel = await evalJS(`window.__PULSAR__.getTelemetry()`);
+      const shot = await captureShot(filename);
+      const stats = await analyzePng(shot.base64);
+      console.log(
+        `Captured ${filename} (samples=${d?.samples}, meanLuma=${stats.meanLuma}, std=${stats.stdLuma}, z=${tel?.surfaceRedshiftZ?.toFixed?.(3)}, f_vis=${((tel?.visibleSurfaceFraction ?? 0) * 100).toFixed(1)}%)`
+      );
+      return { file: shot.outPath, samples: d?.samples, tel, stats };
+    };
+
     const webgpuShots = {};
     for (let i = 0; i < presetIds.length; i++) {
       const id = presetIds[i];
-      webgpuShots[id] = await capturePreset(id, `gpu_${String(i + 1).padStart(2, '0')}_${id}.png`, 20);
-    }
-
-    // Dual-backend visual parity check per preset
-    const parityDiffs = {};
-    for (const id of presetIds) {
-      parityDiffs[id] = imageMeanAbsDiff(webglShots[id].stats, webgpuShots[id].stats);
+      webgpuShots[id] = await capturePreset(id, `0${i + 3}_${id}_webgpu.png`, 20);
     }
 
     // 3. Test Lensing Toggle: GR Curved (1) vs Flat Space (0) on Magnetar preset
@@ -455,11 +396,11 @@ async function main() {
     await sleep(250);
     const flatDiag = await waitForSamples(20, 6000);
     await waitFrames(4);
-    const sFlat = await captureShot('04_magnetar_flat_space_webgpu.png');
+    const sFlat = await captureShot('09_magnetar_flat_space_webgpu.png');
     const statsFlat = await analyzePng(sFlat.base64);
     const lensingDiff = imageMeanAbsDiff(webgpuShots.magnetar.stats, statsFlat);
     console.log(
-      `Captured 04_magnetar_flat_space_webgpu.png (samples=${flatDiag?.samples}, f_vis: ${grCheck.fVisText} -> ${flatCheck.fVisText}, diff=${lensingDiff})`
+      `Captured 09_magnetar_flat_space_webgpu.png (samples=${flatDiag?.samples}, f_vis: ${grCheck.fVisText} -> ${flatCheck.fVisText}, diff=${lensingDiff})`
     );
 
     // Restore GR Curved
@@ -482,14 +423,14 @@ async function main() {
     const pausedAfterSpace = await evalJS(`window.__PULSAR__.getState().paused`);
     const diag128 = await waitForSamples(128, 12000);
     const samplesReached = diag128?.samples ?? 0;
-    const s128 = await captureShot('05_crab_128x_webgpu.png');
+    const s128 = await captureShot('10_crab_128x_webgpu.png');
     const stats128 = await analyzePng(s128.base64);
     await pressKey(' ', 'Space', 32);
     const resumedAfterSpace = await evalJS(`!window.__PULSAR__.getState().paused`);
     console.log(`Space 128x check: paused=${pausedAfterSpace}, samplesReached=${samplesReached}, resumed=${resumedAfterSpace}`);
 
-    // 5. Live slider (#ctrl-compactness), H HUD toggle, and live switch BACK WebGPU -> WebGL2
-    console.log('5. Testing live slider, H HUD toggle, and live switch BACK WebGPU -> WebGL2...');
+    // 5. Live slider (#ctrl-compactness) and H HUD toggle
+    console.log('5. Testing live slider (#ctrl-compactness) and H HUD toggle...');
     const sliderTest = await evalJS(`(() => {
       const target = document.getElementById('ctrl-compactness');
       if (!target) return { ok: false };
@@ -510,32 +451,8 @@ async function main() {
     const hudRestoredAfterH = await evalJS(`!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
     await waitFrames(4);
 
-    await evalJS(`
-      (window.__PULSAR__.selectPreset ? window.__PULSAR__.selectPreset('crab', true) : window.__PULSAR__.applyPreset('crab', true));
-      window.__PULSAR__.setState({ paused: true, autoOrbit: false, spinPhase: 0.4 });
-      document.getElementById('controls-toggle')?.click();
-    `);
-    await sleep(300);
-    await evalJS(`document.getElementById('ctrl-backend-webgl2')?.click()`);
-    const diagWebGLAfterSwitch = await waitForReadyBackend('webgl2');
-    await waitForSamples(16, 6000);
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(300);
-
-    const pngBytesWebGLAfterSwitch = await evalJS(`(async () => {
-      const b = await window.__PULSAR__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-    const sWebGLBack = await captureShot('06_webgl2_after_switch.png');
-    const statsWebGLAfterSwitch = await analyzePng(sWebGLBack.base64);
-
-    // 6. Direct ?backend=webgpu + 6-Simulator Switcher E2E
-    const directUrl = `http://127.0.0.1:${port}/sims/pulsar/?backend=webgpu`;
-    console.log(`6. Navigating directly to ${directUrl} + testing 6-sim switcher E2E...`);
-    await cdp.send('Page.navigate', { url: directUrl });
-    const diagDirectWebGPU = await waitForReadyBackend('webgpu');
-    await waitFrames(12);
-
+    // 6. 6-Simulator Switcher E2E & Root /?sim=pulsar redirect
+    console.log('6. Testing 6-sim switcher E2E & root /?sim=pulsar redirect...');
     const switcherCheck = await evalJS(`(() => {
       const nav = document.querySelector('nav[aria-label="Simulation switcher"]');
       const cur = nav?.querySelector('[aria-current="page"]');
@@ -559,60 +476,44 @@ async function main() {
     };
 
     await clickSimLink('sims/blackhole');
-    const diagBlackholeSwitch = await waitForReadyBackend('webgpu', '__GARGANTUA__', '/sims/blackhole/');
+    const diagBlackholeSwitch = await waitForReady('__GARGANTUA__', '/sims/blackhole/');
     await waitFrames(10);
 
     await clickSimLink('sims/wormhole');
-    const diagWormholeSwitch = await waitForReadyBackend('webgpu', '__WORMHOLE__', '/sims/wormhole/');
+    const diagWormholeSwitch = await waitForReady('__WORMHOLE__', '/sims/wormhole/');
     await waitFrames(10);
 
     await clickSimLink('sims/binary');
-    const diagBinarySwitch = await waitForReadyBackend('webgpu', '__BINARY_BH__', '/sims/binary/');
+    const diagBinarySwitch = await waitForReady('__BINARY_BH__', '/sims/binary/');
     await waitFrames(10);
 
     await clickSimLink('sims/warp');
-    const diagWarpSwitch = await waitForReadyBackend('webgpu', '__WARP_DRIVE__', '/sims/warp/');
+    const diagWarpSwitch = await waitForReady('__WARP_DRIVE__', '/sims/warp/');
     await waitFrames(10);
 
     await clickSimLink('sims/supernova');
-    const diagSupernovaSwitch = await waitForReadyBackend('webgpu', '__SUPERNOVA__', '/sims/supernova/');
+    const diagSupernovaSwitch = await waitForReady('__SUPERNOVA__', '/sims/supernova/');
     await waitFrames(10);
 
     await clickSimLink('sims/pulsar');
-    const diagPulsarFromSupernova = await waitForReadyBackend('webgpu', '__PULSAR__', '/sims/pulsar/');
+    const diagPulsarFromSupernova = await waitForReady('__PULSAR__', '/sims/pulsar/');
     await waitFrames(10);
-    await captureShot('07_e2e_pulsar_after_6sim_loop.png');
+    await captureShot('11_e2e_pulsar_after_6sim_loop.png');
 
     // Also test root index.html ?sim=pulsar forwarding
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=pulsar&backend=webgpu` });
-    const diagRootRedirect = await waitForReadyBackend('webgpu', '__PULSAR__', '/sims/pulsar/');
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=pulsar` });
+    const diagRootRedirect = await waitForReady('__PULSAR__', '/sims/pulsar/');
 
     const report = {
-      diagWebGLInit,
       diagWebGPU,
-      diagWebGLAfterSwitch,
-      diagDirectWebGPU,
       diagRootRedirect,
-      liveFpsWebGL,
       liveFpsWebGPU,
       drawerClosedInitially,
+      backendToggleAbsent,
       hudLayoutCheck,
-      toggleCheckWebGL,
-      toggleCheckWebGPU,
-      camBeforeSwitch,
-      camAfterSwitch,
-      skyFetchesBeforeSwitch,
-      skyFetchesAfterSwitch,
-      pngBytes: {
-        webglInit: pngBytesWebGL,
-        webgpu: pngBytesWebGPU,
-        webglAfterSwitch: pngBytesWebGLAfterSwitch,
-      },
-      statsWebGLInit,
-      statsWebGLAfterSwitch,
-      webglShots,
+      pngBytesWebGPU,
+      statsInit,
       webgpuShots,
-      parityDiffs,
       lensingToggle: {
         grCheck,
         flatCheck,
@@ -656,17 +557,16 @@ async function main() {
     check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
     check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
 
-    check(diagWebGLInit?.backend === 'webgl2', 'Default page boot uses WebGL2', diagWebGLInit?.backend);
-    check(diagWebGLInit?.allShadersCompiled === true, 'WebGL2 shaders compiled cleanly');
-    check(diagWebGLInit?.volumeBaked === true, 'WebGL2 baked 128^3 3D noise volume');
-    check(diagWebGLInit?.skyMapLoaded === true, 'WebGL2 4K Milky Way sky loaded');
+    check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
+    check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
+    check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
     check(
-      /nvidia|rtx/i.test(String(diagWebGLInit?.webglRenderer || '')),
-      'WebGL2 running on hardware NVIDIA GL',
-      diagWebGLInit?.webglRenderer
+      diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
+      'WebGPU running on hardware NVIDIA GPU (not SwiftShader)',
+      diagWebGPU?.gpuRenderer
     );
-    check(liveFpsWebGL >= 20, 'WebGL2 runs smoothly (>= 20 FPS)', `fps=${liveFpsWebGL}`);
     check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
+    check(backendToggleAbsent === true, 'Controls drawer has no legacy #ctrl-backend toggle');
     check(
       hudLayoutCheck?.hasTrigger &&
         hudLayoutCheck?.hasPopover &&
@@ -685,60 +585,18 @@ async function main() {
       JSON.stringify(hudLayoutCheck)
     );
     check(
-      toggleCheckWebGL?.hasBoth && toggleCheckWebGL?.glChecked === 'true' && toggleCheckWebGL?.gpuChecked === 'false',
-      'Controls drawer shows WebGL2 active before toggle'
+      statsInit.meanLuma > 3.0 && statsInit.maxLuma > 80 && statsInit.stdLuma > 2.0,
+      'Initial default HUD frame renders bright non-blank WebGPU image',
+      `meanLuma=${statsInit.meanLuma}, maxLuma=${statsInit.maxLuma}, std=${statsInit.stdLuma}`
     );
-
-    check(diagWebGPU?.backend === 'webgpu', 'Live switch updated active backend to WebGPU', diagWebGPU?.backend);
-    check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
-    check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
-    check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
-    check(
-      skyFetchesAfterSwitch === skyFetchesBeforeSwitch,
-      'Switching to WebGPU reused cached 4K sky blob (zero extra network requests)',
-      `skyFetches: ${skyFetchesBeforeSwitch} -> ${skyFetchesAfterSwitch}`
-    );
-    check(
-      diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
-      'WebGPU running on hardware NVIDIA GPU (not SwiftShader)',
-      diagWebGPU?.gpuRenderer
-    );
-    check(
-      toggleCheckWebGPU?.glChecked === 'false' && toggleCheckWebGPU?.gpuChecked === 'true',
-      'Controls drawer radio state synced to WebGPU after switch'
-    );
-
-    const camPreserved =
-      camBeforeSwitch &&
-      camAfterSwitch &&
-      Math.abs(camAfterSwitch.distance - camBeforeSwitch.distance) < 0.1 &&
-      Math.abs((camAfterSwitch.pivot?.[0] ?? 0) - (camBeforeSwitch.pivot?.[0] ?? 0)) < 0.1 &&
-      Math.abs((camAfterSwitch.pivot?.[1] ?? 0) - (camBeforeSwitch.pivot?.[1] ?? 0)) < 0.1 &&
-      Math.abs((camAfterSwitch.pivot?.[2] ?? 0) - (camBeforeSwitch.pivot?.[2] ?? 0)) < 0.1 &&
-      Math.abs(camAfterSwitch.elevationDeg - camBeforeSwitch.elevationDeg) < 0.5 &&
-      Math.abs(camAfterSwitch.azimuthDeg - camBeforeSwitch.azimuthDeg) < 0.5 &&
-      Math.abs(camAfterSwitch.rollDeg - camBeforeSwitch.rollDeg) < 0.5 &&
-      Math.abs((camAfterSwitch.fovDeg ?? 48) - (camBeforeSwitch.fovDeg ?? 48)) < 0.5;
-    check(camPreserved, 'Camera pose & pivot preserved across WebGL2 -> WebGPU switch');
     check(liveFpsWebGPU >= 20, 'WebGPU runs smoothly (>= 20 FPS)', `fps=${liveFpsWebGPU}`);
 
     for (const id of presetIds) {
-      const glShot = webglShots[id];
       const gpuShot = webgpuShots[id];
-      check(
-        glShot.stats.meanLuma > 3.0 && glShot.stats.maxLuma > 80 && glShot.stats.stdLuma > 2.0,
-        `WebGL2 preset '${id}' renders bright non-blank image`,
-        `meanLuma=${glShot.stats.meanLuma}, maxLuma=${glShot.stats.maxLuma}, std=${glShot.stats.stdLuma}`
-      );
       check(
         gpuShot.stats.meanLuma > 3.0 && gpuShot.stats.maxLuma > 80 && gpuShot.stats.stdLuma > 2.0,
         `WebGPU preset '${id}' renders bright non-blank image`,
         `meanLuma=${gpuShot.stats.meanLuma}, maxLuma=${gpuShot.stats.maxLuma}, std=${gpuShot.stats.stdLuma}`
-      );
-      check(
-        parityDiffs[id] < 18.0,
-        `WebGL2 <-> WebGPU parity holds for preset '${id}'`,
-        `meanAbsDiff=${parityDiffs[id]}`
       );
     }
 
@@ -773,50 +631,50 @@ async function main() {
       `samples=${samplesReached}`
     );
 
-    check(
-      diagWebGLAfterSwitch?.backend === 'webgl2' && diagWebGLAfterSwitch?.allShadersCompiled === true,
-      'Live switch BACK WebGPU -> WebGL2 succeeded cleanly'
-    );
-    check(
-      statsWebGLAfterSwitch.meanLuma > 3.0 && statsWebGLAfterSwitch.maxLuma > 80,
-      'WebGL2 after switch renders non-blank pulsar image',
-      `meanLuma=${statsWebGLAfterSwitch.meanLuma}`
-    );
     check(sliderTest?.ok === true, 'Live #ctrl-compactness slider updates simulator state cleanly');
     check(hudHiddenAfterH === true && hudRestoredAfterH === true, 'Hotkey H cleanly toggles HUD visibility');
     check(
-      pngBytesWebGL > 50000 && pngBytesWebGPU > 50000 && pngBytesWebGLAfterSwitch > 50000,
-      'capturePNG() produces valid PNG Blobs across WebGL2 & WebGPU',
-      `bytes=[${pngBytesWebGL}, ${pngBytesWebGPU}, ${pngBytesWebGLAfterSwitch}]`
+      pngBytesWebGPU > 50000,
+      'capturePNG() produces a valid WebGPU PNG Blob',
+      `bytes=${pngBytesWebGPU}`
     );
     check(
-      diagDirectWebGPU?.backend === 'webgpu' && diagDirectWebGPU?.allShadersCompiled === true,
-      'Direct boot via ?backend=webgpu starts cleanly in WebGPU'
-    );
-    check(
-      diagRootRedirect?.backend === 'webgpu' && diagRootRedirect?.allShadersCompiled === true,
-      'Root /?sim=pulsar&backend=webgpu routes cleanly into pulsar-sim'
+      diagRootRedirect?.allShadersCompiled === true &&
+        diagRootRedirect?.volumeBaked === true &&
+        diagRootRedirect?.skyMapLoaded === true,
+      'Root /?sim=pulsar routes cleanly into pulsar-sim on WebGPU'
     );
     check(
       switcherCheck?.hasNav &&
         switcherCheck?.count >= 6 &&
         switcherCheck?.noTabRole &&
         switcherCheck?.currentId === 'sim-switch-pulsar' &&
-        switcherCheck?.bhHref?.includes('?backend=webgpu') &&
-        switcherCheck?.whHref?.includes('?backend=webgpu') &&
-        switcherCheck?.binHref?.includes('?backend=webgpu') &&
-        switcherCheck?.warpHref?.includes('?backend=webgpu') &&
-        switcherCheck?.snHref?.includes('?backend=webgpu'),
-      'Simulation navbar switcher uses aria-current="page" and propagates ?backend=webgpu'
+        switcherCheck?.bhHref?.includes('sims/blackhole') &&
+        switcherCheck?.whHref?.includes('sims/wormhole') &&
+        switcherCheck?.binHref?.includes('sims/binary') &&
+        switcherCheck?.warpHref?.includes('sims/warp') &&
+        switcherCheck?.snHref?.includes('sims/supernova') &&
+        !switcherCheck?.bhHref?.includes('?backend=') &&
+        !switcherCheck?.whHref?.includes('?backend=') &&
+        !switcherCheck?.binHref?.includes('?backend=') &&
+        !switcherCheck?.warpHref?.includes('?backend=') &&
+        !switcherCheck?.snHref?.includes('?backend='),
+      'Simulation navbar switcher uses aria-current="page" and clean WebGPU-only hrefs'
     );
     check(
-      diagBlackholeSwitch?.backend === 'webgpu' &&
-        diagWormholeSwitch?.backend === 'webgpu' &&
-        diagBinarySwitch?.backend === 'webgpu' &&
-        diagWarpSwitch?.backend === 'webgpu' &&
-        diagSupernovaSwitch?.backend === 'webgpu' &&
-        diagPulsarFromSupernova?.backend === 'webgpu',
-      'E2E 6-simulator switcher preserves ?backend=webgpu across Pulsar -> Black Hole -> Wormhole -> Binary BH -> Warp Drive -> Supernova -> Pulsar'
+      diagBlackholeSwitch?.allShadersCompiled === true &&
+        diagBlackholeSwitch?.skyMapLoaded === true &&
+        diagWormholeSwitch?.allShadersCompiled === true &&
+        diagWormholeSwitch?.skyMapLoaded === true &&
+        diagBinarySwitch?.allShadersCompiled === true &&
+        diagBinarySwitch?.skyMapLoaded === true &&
+        diagWarpSwitch?.allShadersCompiled === true &&
+        diagWarpSwitch?.skyMapLoaded === true &&
+        diagSupernovaSwitch?.allShadersCompiled === true &&
+        diagSupernovaSwitch?.skyMapLoaded === true &&
+        diagPulsarFromSupernova?.allShadersCompiled === true &&
+        diagPulsarFromSupernova?.skyMapLoaded === true,
+      'E2E 6-simulator switcher boots WebGPU cleanly across Pulsar -> Black Hole -> Wormhole -> Binary BH -> Warp Drive -> Supernova -> Pulsar'
     );
 
     console.log(`\nQA REPORT WRITTEN: ${path.join(SHOT_DIR, 'qa_report.json')}`);

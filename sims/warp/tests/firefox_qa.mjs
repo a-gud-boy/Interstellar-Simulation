@@ -16,7 +16,7 @@ await runSimFirefoxQA({
   switchCamera: { radius: 13.5, azimuthDeg: 52.0, elevationDeg: 22.0, rollDeg: -4.0, fovDeg: 50.0 },
   roundTripPreset: 'thin_wall',
   roundTripPngName: 'firefox_webgpu_after_switch.png',
-  waitSamples: { initial: 6, afterGL: 6, roundTrip: 6, extra: 12 },
+  waitSamples: { initial: 6, roundTrip: 6, extra: 12 },
   extraPresetStep: {
     stepKey: 'bridgeWebGPU',
     presetId: 'bridge',

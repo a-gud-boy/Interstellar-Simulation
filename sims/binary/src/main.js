@@ -5,8 +5,7 @@
 import { PRESETS, createInitialState, getPresetById } from './engine/Presets.js';
 import { CameraController } from './engine/CameraController.js';
 import { computeBinaryState, stepBinaryOrbit } from './engine/Physics.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import {
   createSimApp,
@@ -39,19 +38,13 @@ async function bootstrap() {
     simId: 'binary',
     logPrefix: '[BinaryBH]',
     canvasId: 'binary-bh-canvas',
-    canvasAriaLabel: 'Interactive relativistic binary black hole simulation',
-    storageKey: 'interstellar.backend',
     screenshotPrefix: 'binary-bh',
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU compute tidal hydrodynamics & binary ray-tracer…',
-      webgl2: 'Compiling 2.5PN binary spacetime & FBO tidal hydrodynamics…',
-    },
+    Renderer,
+    loadingMessage: 'Initializing WebGPU compute tidal hydrodynamics & binary ray-tracer…',
     initState: (state) => {
       orbitState = {
         phase: ((state.initialPhaseDeg || 0) * Math.PI) / 180.0,
@@ -69,10 +62,9 @@ async function bootstrap() {
           ctx.hud?.syncState({ orbitalInclination: inclDeg });
         },
       }),
-    buildTelemetry: ({ state, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, renderer, fpsSmoothed }) => {
       const bin = getActiveBinaryState(state);
       return {
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         separationM: bin.d,
@@ -161,7 +153,7 @@ async function bootstrap() {
           ctx.state.orbitalInclination = Math.round(ctx.camera.getInclinationDeg() * 10) / 10;
           ctx.hud?.syncState({ orbitalInclination: ctx.state.orbitalInclination });
         }
-        if (ctx.renderer && ctx.camera && !ctx.switchingBackend) {
+        if (ctx.renderer && ctx.camera) {
           resetRendererAccumulationCompat(ctx.renderer, true);
           ctx.renderImmediate({ dt: 0 });
           ctx.pushTelemetry();

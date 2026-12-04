@@ -5,8 +5,7 @@
 import { PRESETS, createInitialState, getPresetById } from './engine/Presets.js';
 import { CameraController } from './engine/CameraController.js';
 import { computeTdeTelemetry } from './engine/Physics.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import {
   createSimApp,
@@ -20,19 +19,13 @@ async function bootstrap() {
     simId: 'tde',
     logPrefix: '[TDE]',
     canvasId: 'tde-canvas',
-    canvasAriaLabel: 'Interactive relativistic tidal disruption event simulation',
-    storageKey: 'tde-sim.backend',
     screenshotPrefix: 'tde',
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU & baking 3D tidal plasma volume…',
-      webgl2: 'Compiling Kerr–Schild TDE geodesics & debris shock…',
-    },
+    Renderer,
+    loadingMessage: 'Initializing WebGPU & baking 3D tidal plasma volume…',
     createCamera: (canvas, initialCamera, ctx) =>
       new CameraController(canvas, initialCamera, {
         onResetRequest: () => ctx.handleAction('resetCamera'),
@@ -40,11 +33,10 @@ async function bootstrap() {
     updateCamera: (camera, dt, state) => {
       camera.update(dt, { paused: state.paused, autoOrbit: state.autoOrbit });
     },
-    buildTelemetry: ({ state, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, renderer, fpsSmoothed }) => {
       const tel = computeTdeTelemetry(state);
       return {
         ...tel,
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         rendererName: renderer ? renderer.rendererName : 'Unavailable',

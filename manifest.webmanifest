@@ -1,7 +1,7 @@
 {
   "name": "Interstellar Observatory",
   "short_name": "Interstellar",
-  "description": "Nine real-time WebGL2 & WebGPU relativistic GPU ray-tracing simulators.",
+  "description": "Nine real-time WebGPU relativistic GPU ray-tracing simulators.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

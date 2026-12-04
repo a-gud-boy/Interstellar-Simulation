@@ -1,74 +1,51 @@
 /**
- * WebGPURenderer.js — WebGPU rg11b10ufloat/rgba16float multi-pass HDR rendering pipeline
- * for Gravitational Lensing Observatory (sims/lens-cluster/):
+ * Renderer.js — WebGPU rg11b10ufloat/rgba16float multi-pass HDR pipeline for the Wormhole Simulator:
  *  - Startup 3D Compute Shader 128x128x128 volume noise baker (NOISE_BAKE_COMPUTE_WGSL)
- *  - Pass 1: Analytical gravitational lensing + 3D cluster galaxies + ICM (LENS_CLUSTER_WGSL)
- *  - Pass 2..5: SharedWebGPUPostPipeline (TAA 128x, Bloom, Anamorphic, AgX)
+ *  - Pass 1: Morris-Thorne / Ellis wormhole geodesic ray-tracer (WORMHOLE_WGSL) with Halton(2,3) jitter
+ *  - Pass 2: HDR YCoCg variance-clipped TAA + 128-sample unbiased progressive accumulation
+ *  - Pass 3: Karis prefilter + 6-level Jimenez 13-tap downsample / 9-tap tent upsample HDR bloom
+ *  - Pass 4: 2-pass separable 70mm Panavision horizontal anamorphic optical flare
+ *  - Pass 5: Troy Sobotka AgX Filmic Tone Mapping + subtle CA, vignette, film grain & sRGB composite
  */
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
-import { LENS_CLUSTER_WGSL } from '../shaders/lens-cluster.wgsl.js';
+import { WORMHOLE_WGSL } from '../shaders/wormhole.wgsl.js';
 import {
-  SharedWebGPUPostPipeline,
+  SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
   MAX_FRAMES_IN_FLIGHT,
   halton,
   formatAdapterName,
   formatWgslMessages,
-} from '../../../../shared/engine/SharedWebGPUPostPipeline.js';
-import { createWebGPUPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+} from '../../../../shared/engine/SharedPostPipeline.js';
+import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
 import {
-  createProceduralSkyTextureWebGPU,
-  createPlaceholderSkyTextureWebGPU,
+  createPlaceholderSkyTexture,
+  createProceduralSkyTextureA,
+  createExoticNebulaTextureB,
 } from '../../../../shared/assets/skyLoader.js';
-import { createBlackbodyLUTWebGPU, createBlueNoiseLUTWebGPU } from '../../../../shared/assets/physicalLuts.js';
+import { createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
 
 const VOLUME_SIZE = 128;
 const MAX_DPR = 1.5;
-const DEG2RAD = Math.PI / 180;
-const STATE_SIG_LEN = 18;
 
-function extractCamVectors(camMatrices) {
-  const pos = camMatrices?.pos || [0, 0, 16.5];
-  let right = camMatrices?.right;
-  let up = camMatrices?.up;
-  let forward = camMatrices?.forward;
-  if ((!right || !up || !forward) && camMatrices?.basis) {
-    const b = camMatrices.basis;
-    right = right || [b[0], b[1], b[2]];
-    up = up || [b[3], b[4], b[5]];
-    forward = forward || [b[6], b[7], b[8]];
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function evalWormholeR(l, metricType, rho, a, M) {
+  if (metricType === 1) {
+    return Math.sqrt(rho * rho + l * l);
   }
-  right = right || [1, 0, 0];
-  up = up || [0, 1, 0];
-  forward = forward || [0, 0, -1];
-  const fovY = Number.isFinite(camMatrices?.fovY) ? camMatrices.fovY : (42 * Math.PI) / 180;
-  return { pos, right, up, forward, fovY };
+  const absL = Math.abs(l);
+  if (absL <= a) {
+    return rho;
+  }
+  const x = (2.0 * (absL - a)) / (Math.PI * Math.max(M, 1e-6));
+  return rho + M * (x * Math.atan(x) - 0.5 * Math.log(1.0 + x * x));
 }
 
-function fillPhysicsStateSignature(state, out) {
-  const skyRot = Array.isArray(state?.skyRotation) ? state.skyRotation : null;
-  out[0] = Number.isFinite(Number(state?.lensModel)) ? (Number(state.lensModel) | 0) : 2;
-  out[1] = Number.isFinite(Number(state?.einsteinRadius)) ? Number(state.einsteinRadius) : 2.85;
-  out[2] = Number.isFinite(Number(state?.ellipticity)) ? Number(state.ellipticity) : 0.28;
-  out[3] = Number.isFinite(Number(state?.extShear)) ? Number(state.extShear) : 0.06;
-  out[4] = Number.isFinite(Number(state?.lensAngleDeg)) ? Number(state.lensAngleDeg) : -22.0;
-  out[5] = Number.isFinite(Number(state?.shearAngleDeg)) ? Number(state.shearAngleDeg) : 34.0;
-  out[6] = Number.isFinite(Number(state?.subhaloStrength)) ? Number(state.subhaloStrength) : 1.15;
-  out[7] = Number.isFinite(Number(state?.sourceScale)) ? Number(state.sourceScale) : 0.68;
-  out[8] = Number.isFinite(Number(state?.quasarCore)) ? Number(state.quasarCore) : 0.48;
-  out[9] = Number(state?.showCaustics) ? 1 : 0;
-  out[10] = Number(state?.showFermat) ? 1 : 0;
-  out[11] = Number.isFinite(Number(state?.extraFieldGalaxies)) ? Number(state.extraFieldGalaxies) : 1.0;
-  out[12] = Number.isFinite(Number(state?.clusterLight)) ? Number(state.clusterLight) : 1.25;
-  out[13] = Number.isFinite(Number(state?.icmGlow)) ? Number(state.icmGlow) : 1.10;
-  out[14] = Number.isFinite(Number(state?.skyIntensity)) ? Number(state.skyIntensity) : 0.72;
-  out[15] = Number.isFinite(Number(state?.skyMode)) ? (Number(state.skyMode) | 0) : 0;
-  out[16] = skyRot && Number.isFinite(Number(skyRot[0])) ? Number(skyRot[0]) : 0.48;
-  out[17] = Number.isFinite(Number(state?.quality)) ? (Number(state.quality) | 0) : 1;
-}
-
-export class WebGPURenderer {
+export class Renderer {
   constructor({ canvas, adapter, adapterInfo, device, context, canvasFormat, hdrFormat, onDeviceLost }) {
     this.canvas = canvas;
     this.adapter = adapter;
@@ -94,35 +71,41 @@ export class WebGPURenderer {
 
     this.frameIndex = 0;
     this.sampleCount = 0;
-
     this._hardReset = true;
     this._postDirty = true;
     this._wasProgressive = false;
     this._disposed = false;
-    this._deviceLost = false;
     this._inFlight = 0;
     this._useQueueBackpressure = true;
-    this._prevCamSig = null;
-    this._prevStateSig = null;
-    this._prevSourceX = null;
-    this._prevSourceY = null;
 
-    this.lensBindGroup = null;
+    this.whBindGroup = null;
     this.post = null;
 
-    // Locked 176 bytes = 11 vec4<f32> slots for LensClusterUniforms
-    this._lensBufData = new ArrayBuffer(176);
-    this._lensF32 = new Float32Array(this._lensBufData);
+    // CPU-side uniform scratch views (192 bytes = 12 vec4 slots for WormholeUniforms)
+    this._whBufData = new ArrayBuffer(192);
+    this._whF32 = new Float32Array(this._whBufData);
+    this._whI32 = new Int32Array(this._whBufData);
   }
 
+  /**
+   * Asynchronously initializes WebGPU adapter/device, compiles all WGSL shaders & pipelines,
+   * bakes the 128^3 3D volumetric noise texture on GPU compute, and prepares HDR render targets.
+   * @param {HTMLCanvasElement} canvas
+   * @param {{ onDeviceLost?: (info: GPUDeviceLostInfo) => void }} [options]
+   * @returns {Promise<Renderer>}
+   */
   static async create(canvas, options = {}) {
     if (typeof navigator === 'undefined' || !navigator.gpu) {
-      throw new Error('WebGPU (navigator.gpu) is unavailable in this browser.');
+      const err = new Error('WebGPU (navigator.gpu) is unavailable in this browser. Launch via ./launch.sh or ./launch.sh --firefox.');
+      err.code = 'NO_NAVIGATOR_GPU';
+      throw err;
     }
 
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) {
-      throw new Error('No WebGPU GPU adapter found.');
+      const err = new Error('No WebGPU GPU adapter found. On Linux Wayland + NVIDIA laptops, run ./launch.sh.');
+      err.code = 'NO_ADAPTER';
+      throw err;
     }
 
     const rawInfo = adapter.info || {};
@@ -160,7 +143,7 @@ export class WebGPURenderer {
       alphaMode: 'opaque',
     });
 
-    const renderer = new WebGPURenderer({
+    const renderer = new Renderer({
       canvas,
       adapter,
       adapterInfo,
@@ -172,34 +155,22 @@ export class WebGPURenderer {
     });
 
     device.addEventListener?.('uncapturederror', (event) => {
-      const msg = `[WebGPURenderer] Uncaptured GPU error: ${event?.error?.message || String(event?.error)}`;
+      const msg = `[Renderer] Uncaptured GPU error: ${event?.error?.message || String(event?.error)}`;
       console.error(msg);
       if (!renderer.errors.includes(msg)) {
         renderer.errors.push(msg);
       }
     });
 
-    device.lost.then(
-      (info) => {
-        if (renderer._disposed) return;
-        renderer._deviceLost = true;
-        renderer._inFlight = 0;
-        const msg = `WebGPU device lost (${info?.reason || 'unknown'}): ${info?.message || 'GPU reset'}`;
-        console.error('[WebGPURenderer]', msg);
-        if (!renderer.errors.includes(msg)) {
-          renderer.errors.push(msg);
-        }
-        try {
-          renderer.onDeviceLost?.(info);
-        } catch {
-          // Ignore callback error
-        }
-      },
-      () => {
-        renderer._deviceLost = true;
-        renderer._inFlight = 0;
+    device.lost.then((info) => {
+      if (renderer._disposed) return;
+      const msg = `WebGPU device lost (${info?.reason || 'unknown'}): ${info?.message || 'GPU reset'}`;
+      console.error('[Renderer]', msg);
+      if (!renderer.errors.includes(msg)) {
+        renderer.errors.push(msg);
       }
-    );
+      renderer.onDeviceLost?.(info);
+    });
 
     await renderer._initResourcesAndPipelines();
     return renderer;
@@ -226,6 +197,7 @@ export class WebGPURenderer {
   async _initResourcesAndPipelines() {
     const device = this.device;
 
+    // 1. Samplers
     this.sLinearClamp = device.createSampler({
       label: 'linear-clamp',
       magFilter: 'linear',
@@ -253,17 +225,15 @@ export class WebGPURenderer {
       maxAnisotropy: 8,
     });
 
+    // 2. Compile & validate all WGSL shader modules
     device.pushErrorScope('validation');
-    const [
-      modNoise,
-      modMipmap,
-      modLens,
-    ] = await Promise.all([
+    const [modNoise, modMipmap, modWormhole] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
-      this._compileModule('lensCluster', LENS_CLUSTER_WGSL, true),
+      this._compileModule('wormhole', WORMHOLE_WGSL, true),
     ]);
 
+    // 3. Explicit Bind Group Layouts & Pipelines
     if (modNoise) {
       this.noiseBgl = device.createBindGroupLayout({
         label: 'noise-bake-bgl',
@@ -303,27 +273,27 @@ export class WebGPURenderer {
       });
     }
 
-    if (modLens) {
-      this.lensBgl = device.createBindGroupLayout({
-        label: 'lens-cluster-bgl',
+    if (modWormhole) {
+      // Exact bindings 0..7 contract matching WORMHOLE_WGSL
+      this.whBgl = device.createBindGroupLayout({
+        label: 'wormhole-bgl',
         entries: [
           { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
           { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
           { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
           { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
           { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+          { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         ],
       });
-      this.lensPipeline = device.createRenderPipeline({
-        label: 'lens-cluster-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.lensBgl] }),
-        vertex: { module: modLens, entryPoint: 'vs_main' },
+      this.whPipeline = device.createRenderPipeline({
+        label: 'wormhole-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.whBgl] }),
+        vertex: { module: modWormhole, entryPoint: 'vs_main' },
         fragment: {
-          module: modLens,
+          module: modWormhole,
           entryPoint: 'fs_main',
           targets: [{ format: this.hdrFormat }],
         },
@@ -331,47 +301,54 @@ export class WebGPURenderer {
       });
     }
 
-    this.profiler = createWebGPUPassProfiler(device);
-    this.post = new SharedWebGPUPostPipeline({
+    this.profiler = createPassProfiler(device);
+    this.post = new SharedPostPipeline({
       profiler: this.profiler,
       device,
       context: this.context,
       canvasFormat: this.canvasFormat,
       hdrFormat: this.hdrFormat,
       sLinearClamp: this.sLinearClamp,
-      opticsProfile: 'lensCluster',
+      opticsProfile: 'default',
     });
     await this.post.init((name, code, record) => this._compileModule(name, code, record));
 
     const validationErr = await device.popErrorScope();
     if (validationErr) {
-      const msg = `[WebGPURenderer] Pipeline creation validation error: ${validationErr.message}`;
+      const msg = `[Renderer] Pipeline creation validation error: ${validationErr.message}`;
       console.error(msg);
       this.errors.push(msg);
     }
 
-    this.lensUniformBuf = device.createBuffer({
-      label: 'lens-cluster-ubo',
-      size: 176,
+    // 4. Physics Uniform Buffer
+    this.whUniformBuf = device.createBuffer({
+      label: 'wh-ubo',
+      size: 192,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    const blackbodyRes = createBlackbodyLUTWebGPU(device, 512);
-    this.blackbodyTex = blackbodyRes.texture;
-    this.blackbodyView = blackbodyRes.view;
+    // 5. Blue-Noise LUT + Universe A Procedural Sky + Universe B Exotic Nebula + 3D Volume Bake
+    const blueRes = createBlueNoiseLUT(device, 128);
+    this.blueNoiseTex = blueRes?.texture || blueRes;
+    this.blueNoiseView = blueRes?.view || this.blueNoiseTex.createView();
 
-    this.blueNoiseTex = createBlueNoiseLUTWebGPU(device, 128);
-    this.blueNoiseView = this.blueNoiseTex.createView();
+    const mipGen = (t, w, h, m) => this.generateMipmaps(t, w, h, m);
 
-    this.procSkyTex = createPlaceholderSkyTextureWebGPU(device);
-    this._procSkyBaked = false;
-    this.procSkyView = this.procSkyTex.createView();
-    this.skyTex = this.procSkyTex;
-    this.skyView = this.procSkyView;
+    this.procSkyTexA = createPlaceholderSkyTexture(device, 'proc-sky-a-placeholder');
+    this._procSkyBakedA = false;
+    this.procSkyViewA = this.procSkyTexA.createView();
+    this.skyTexA = this.procSkyTexA;
+    this.skyViewA = this.procSkyViewA;
+
+    const skyBRes = createExoticNebulaTextureB(device, mipGen, 2048, 1024);
+    this.skyTexB = skyBRes?.texture || skyBRes;
+    this.skyViewB = skyBRes?.view || this.skyTexB.createView();
 
     this.volumeNoiseTex = this._bakeVolumeNoise();
     this.volumeNoiseView = this.volumeNoiseTex.createView();
 
+    // Flush startup compute/mipmap work, then benchmark empty onSubmittedWorkDone() latency.
+    // Firefox wgpu polls queue completion on a 100ms timer (Bug 1870699); disable per-frame gating there.
     await device.queue.onSubmittedWorkDone();
     const syncStart = performance.now();
     const probeEnc = device.createCommandEncoder({ label: 'sync-probe' });
@@ -379,14 +356,15 @@ export class WebGPURenderer {
     await device.queue.onSubmittedWorkDone();
     this._useQueueBackpressure = performance.now() - syncStart < 20.0;
 
-    this._rebuildLensBindGroup();
+    this._rebuildWormholeBindGroup();
     this.resize(1.0);
   }
 
+  /**
+   * Generates all mip levels 1..(mipLevelCount-1) for a 2D rgba8unorm texture via GPU render passes.
+   */
   generateMipmaps(texture, width, height, mipLevelCount) {
-    if (this._disposed || this._deviceLost || !this.mipmapPipeline || !texture || mipLevelCount <= 1) {
-      return;
-    }
+    if (!this.mipmapPipeline || !texture || mipLevelCount <= 1) return;
     const device = this.device;
     const encoder = device.createCommandEncoder({ label: 'mipmap-gen' });
 
@@ -450,30 +428,27 @@ export class WebGPURenderer {
     return tex;
   }
 
-  _rebuildLensBindGroup() {
-    if (!this.lensBgl || !this.volumeNoiseView || !this.skyView || !this.procSkyView) {
+  _rebuildWormholeBindGroup() {
+    if (!this.whBgl || !this.volumeNoiseView || !this.skyViewA || !this.procSkyViewA || !this.skyViewB) {
       return;
     }
-    this.lensBindGroup = this.device.createBindGroup({
-      label: 'lens-cluster-bg',
-      layout: this.lensBgl,
+    this.whBindGroup = this.device.createBindGroup({
+      label: 'wormhole-bg',
+      layout: this.whBgl,
       entries: [
-        { binding: 0, resource: { buffer: this.lensUniformBuf } },
+        { binding: 0, resource: { buffer: this.whUniformBuf } },
         { binding: 1, resource: this.volumeNoiseView },
         { binding: 2, resource: this.sVolumeRepeat },
-        { binding: 3, resource: this.skyView },
-        { binding: 4, resource: this.procSkyView },
-        { binding: 5, resource: this.sSkyAniso },
-        { binding: 6, resource: this.blackbodyView },
-        { binding: 7, resource: this.sLinearClamp },
-        { binding: 8, resource: this.blueNoiseView },
+        { binding: 3, resource: this.skyViewA },
+        { binding: 4, resource: this.procSkyViewA },
+        { binding: 5, resource: this.skyViewB },
+        { binding: 6, resource: this.sSkyAniso },
+        { binding: 7, resource: this.blueNoiseView },
       ],
     });
   }
 
   resize(resolutionScale = this.resolutionScale, maxDpr = this.maxDpr) {
-    if (this._disposed || this._deviceLost) return false;
-
     const scale = Math.max(0.25, Math.min(1.0, Number(resolutionScale) || 1.0));
     const dprCap = Math.max(0.5, Math.min(3.0, Number(maxDpr) || MAX_DPR));
     const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
@@ -504,66 +479,47 @@ export class WebGPURenderer {
       this.canvas.height = nextH;
     }
 
-    this.post.resize(nextW, nextH);
+    this.post?.resize(nextW, nextH);
     this.resetAccumulation(true);
     return true;
   }
 
+  /**
+   * Swap in asynchronously loaded 4K real astronomical sky map for Universe A.
+   */
   setSkyTexture(skyResult) {
-    if (!skyResult || this._disposed || this._deviceLost) return;
+    if (!skyResult) return;
 
     const { texture, width, height, isRealMap } = skyResult;
     if (isRealMap && texture) {
-      if (this.skyTex && this.skyTex !== this.procSkyTex && this.skyTex !== texture) {
-        this.skyTex.destroy();
+      if (this.skyTexA && this.skyTexA !== this.procSkyTexA && this.skyTexA !== texture) {
+        this.skyTexA.destroy();
       }
-      this.skyTex = texture;
-      this.skyView = texture.createView();
+      this.skyTexA = texture;
+      this.skyViewA = texture.createView();
       this.skyMapLoaded = true;
       this.skyDimensions = [width || 4096, height || 2048];
-      this._rebuildLensBindGroup();
+      this._rebuildWormholeBindGroup();
       this.resetAccumulation(true);
     } else {
-      if (texture && !this._procSkyBaked) {
-        const oldPlaceholder = this.procSkyTex;
-        this.procSkyTex = texture;
-        this.procSkyView = texture.createView();
+      if (texture && !this._procSkyBakedA) {
+        const oldPlaceholder = this.procSkyTexA;
+        this.procSkyTexA = texture;
+        this.procSkyViewA = texture.createView();
         if (!this.skyMapLoaded) {
-          this.skyTex = texture;
-          this.skyView = this.procSkyView;
+          this.skyTexA = texture;
+          this.skyViewA = this.procSkyViewA;
         }
-        this._procSkyBaked = true;
-        this._rebuildLensBindGroup();
-        if (oldPlaceholder && oldPlaceholder !== texture && oldPlaceholder !== this.skyTex) {
+        this._procSkyBakedA = true;
+        this._rebuildWormholeBindGroup();
+        if (oldPlaceholder && oldPlaceholder !== texture && oldPlaceholder !== this.skyTexA) {
           oldPlaceholder.destroy();
         }
         this.resetAccumulation(true);
-      } else if (texture && texture !== this.procSkyTex && texture !== this.skyTex) {
+      } else if (texture && texture !== this.procSkyTexA && texture !== this.skyTexA) {
         texture.destroy();
       }
       this.skyMapLoaded = false;
-    }
-  }
-
-  _ensureProceduralSky() {
-    if (this._procSkyBaked || this._disposed || this._deviceLost) return;
-    const oldPlaceholder = this.procSkyTex;
-    const baked = createProceduralSkyTextureWebGPU(
-      this.device,
-      (t, w, h, m) => this.generateMipmaps(t, w, h, m),
-      2048,
-      1024
-    );
-    this.procSkyTex = baked;
-    this.procSkyView = baked.createView();
-    if (!this.skyMapLoaded && (!this.skyTex || this.skyTex === oldPlaceholder)) {
-      this.skyTex = baked;
-      this.skyView = this.procSkyView;
-    }
-    this._procSkyBaked = true;
-    this._rebuildLensBindGroup();
-    if (oldPlaceholder && oldPlaceholder !== baked && oldPlaceholder !== this.skyTex) {
-      oldPlaceholder.destroy();
     }
   }
 
@@ -573,10 +529,6 @@ export class WebGPURenderer {
     if (hard) {
       this._hardReset = true;
     }
-  }
-
-  markReset(hard = true) {
-    this.resetAccumulation(hard);
   }
 
   markPostDirty() {
@@ -596,184 +548,118 @@ export class WebGPURenderer {
     return entries.length > 0 && entries.every((s) => s.ok);
   }
 
-  getDiagnostics() {
-    return {
-      shaderStatus: { ...this.shaderStatus },
-      allShadersCompiled: this.getAllShadersCompiled(),
-      rendererName: this.rendererName,
-      adapterInfo: this.adapterInfo ? { ...this.adapterInfo } : null,
-      canvasFormat: this.canvasFormat,
-      hdrFormat: this.hdrFormat,
-      volumeBaked: this.volumeBaked,
-      skyMapLoaded: this.skyMapLoaded,
-      skyDimensions: [...this.skyDimensions],
-      resolution: [this.width, this.height],
-      dpr: this.dpr,
-      samples: this.sampleCount,
-      frameIndex: this.frameIndex,
-      errors: [...this.errors],
-    };
-  }
+  _writeWormholeUniforms(state, camData, simTime, jitterX, jitterY) {
+    const f = this._whF32;
+    const i = this._whI32;
+    const basis = camData.basis;
+    const n0 = camData.n0;
+    const camL = Number.isFinite(camData.l) ? camData.l : 0.0;
 
-  _didCameraMove(camMatrices, cam) {
-    let prev = this._prevCamSig;
-    let sigChanged = false;
-    if (!prev) {
-      prev = new Float64Array(13);
-      this._prevCamSig = prev;
-      sigChanged = true;
-    } else if (
-      Math.abs(cam.pos[0] - prev[0]) > 1e-6 ||
-      Math.abs(cam.pos[1] - prev[1]) > 1e-6 ||
-      Math.abs(cam.pos[2] - prev[2]) > 1e-6 ||
-      Math.abs(cam.right[0] - prev[3]) > 1e-6 ||
-      Math.abs(cam.right[1] - prev[4]) > 1e-6 ||
-      Math.abs(cam.right[2] - prev[5]) > 1e-6 ||
-      Math.abs(cam.up[0] - prev[6]) > 1e-6 ||
-      Math.abs(cam.up[1] - prev[7]) > 1e-6 ||
-      Math.abs(cam.up[2] - prev[8]) > 1e-6 ||
-      Math.abs(cam.forward[0] - prev[9]) > 1e-6 ||
-      Math.abs(cam.forward[1] - prev[10]) > 1e-6 ||
-      Math.abs(cam.forward[2] - prev[11]) > 1e-6 ||
-      Math.abs(cam.fovY - prev[12]) > 1e-6
-    ) {
-      sigChanged = true;
-    }
-    if (sigChanged) {
-      prev[0] = cam.pos[0]; prev[1] = cam.pos[1]; prev[2] = cam.pos[2];
-      prev[3] = cam.right[0]; prev[4] = cam.right[1]; prev[5] = cam.right[2];
-      prev[6] = cam.up[0]; prev[7] = cam.up[1]; prev[8] = cam.up[2];
-      prev[9] = cam.forward[0]; prev[10] = cam.forward[1]; prev[11] = cam.forward[2];
-      prev[12] = cam.fovY;
-    }
-    return typeof camMatrices?.moved === 'boolean' ? (camMatrices.moved || sigChanged) : sigChanged;
-  }
+    const metricType = (state.metricType | 0) === 1 ? 1 : 0;
+    const rho = Math.max(
+      0.25,
+      Number.isFinite(Number(state.throatRadius)) ? Number(state.throatRadius) : 2.0
+    );
+    const throatLen = Math.max(
+      0.0,
+      Number.isFinite(Number(state.throatLength)) ? Number(state.throatLength) : 0.25
+    );
+    const lensingW = Math.max(
+      0.05,
+      Number.isFinite(Number(state.lensingWidth)) ? Number(state.lensingWidth) : 0.32
+    );
 
-  _syncStateChangeTracking(state, opts) {
-    let scratch = this._stateSigScratch;
-    if (!scratch) {
-      scratch = new Float64Array(STATE_SIG_LEN);
-      this._stateSigScratch = scratch;
-    }
-    fillPhysicsStateSignature(state, scratch);
-    let prev = this._prevStateSig;
-    let paramsChanged = false;
-    if (!prev) {
-      prev = new Float64Array(STATE_SIG_LEN);
-      prev.set(scratch);
-      this._prevStateSig = prev;
-    } else {
-      for (let i = 0; i < STATE_SIG_LEN; i++) {
-        const a = scratch[i];
-        const b = prev[i];
-        const tol = 1e-6 * Math.max(1.0, Math.abs(a), Math.abs(b));
-        if (!Number.isFinite(a) || Math.abs(a - b) > tol) {
-          paramsChanged = true;
-          break;
-        }
-      }
-      if (paramsChanged) {
-        prev.set(scratch);
-      }
-    }
+    const rotA = state.skyRotationA || [0.4, 0.2];
+    const rotB = state.skyRotationB || [1.1, -0.15];
+    const rotAx = rotA[0] ?? 0.4;
+    const rotAy = rotA[1] ?? 0.2;
+    const rotBx = rotB[0] ?? 1.1;
+    const rotBy = rotB[1] ?? -0.15;
 
-    const sx = Number.isFinite(Number(state?.sourceX)) ? Number(state.sourceX) : 0.46;
-    const sy = Number.isFinite(Number(state?.sourceY)) ? Number(state.sourceY) : -0.30;
-    let sourceChanged = false;
-    let sourceJump = false;
-    if (this._prevSourceX === null || this._prevSourceY === null) {
-      this._prevSourceX = sx;
-      this._prevSourceY = sy;
-    } else {
-      const dist = Math.hypot(sx - this._prevSourceX, sy - this._prevSourceY);
-      if (dist > 1e-6) {
-        sourceChanged = true;
-        if (dist > 0.08) {
-          sourceJump = true;
-        }
-        this._prevSourceX = sx;
-        this._prevSourceY = sy;
-      }
-    }
+    const tanHalfFov = Math.tan(clamp(camData.fovY, 0.1, 2.8) * 0.5);
+    const camR = evalWormholeR(camL, metricType, rho, throatLen, lensingW);
+    const escapeL = Math.max(Math.abs(camL) * 3.0 + 40.0, throatLen + 4.0 * Math.max(lensingW, 0.35) + 80.0);
 
-    const paused = Boolean(state?.paused);
-    if (paramsChanged || (sourceChanged && (paused || (sourceJump && !opts?.isMotion)))) {
-      this.resetAccumulation(true);
-    }
-
-    return { paramsChanged, sourceChanged };
-  }
-
-  _writeLensUniforms(state, cam, simTime, jitterX, jitterY, isProgressive) {
-    const f = this._lensF32;
-    const skyRot = Array.isArray(state?.skyRotation) ? state.skyRotation : [0.48, 0.22];
-
+    // 1. resolution_time_frame
     f[0] = this.width;
     f[1] = this.height;
-    f[2] = Number.isFinite(simTime) ? simTime : 0.0;
+    f[2] = simTime;
     f[3] = this.frameIndex;
 
+    // 2. jitter_fov_camL
     f[4] = jitterX;
     f[5] = jitterY;
-    f[6] = cam.fovY;
-    f[7] = isProgressive ? 1.0 : 0.0;
+    f[6] = camData.fovY;
+    f[7] = camL;
 
-    f[8] = cam.pos[0];
-    f[9] = cam.pos[1];
-    f[10] = cam.pos[2];
-    f[11] = 0.0;
+    // 3. camN0_tanHalfFov
+    f[8] = n0[0];
+    f[9] = n0[1];
+    f[10] = n0[2];
+    f[11] = tanHalfFov;
 
-    f[12] = cam.right[0];
-    f[13] = cam.right[1];
-    f[14] = cam.right[2];
-    f[15] = Number.isFinite(Number(state?.lensModel)) ? (Number(state.lensModel) | 0) : 2;
+    // 4. camRight_rho
+    f[12] = basis[0];
+    f[13] = basis[1];
+    f[14] = basis[2];
+    f[15] = rho;
 
-    f[16] = cam.up[0];
-    f[17] = cam.up[1];
-    f[18] = cam.up[2];
-    f[19] = Number.isFinite(Number(state?.einsteinRadius)) ? Number(state.einsteinRadius) : 2.85;
+    // 5. camUp_throatLen
+    f[16] = basis[3];
+    f[17] = basis[4];
+    f[18] = basis[5];
+    f[19] = throatLen;
 
-    f[20] = cam.forward[0];
-    f[21] = cam.forward[1];
-    f[22] = cam.forward[2];
-    f[23] = Number.isFinite(Number(state?.ellipticity)) ? Number(state.ellipticity) : 0.28;
+    // 6. camForward_lensingW
+    f[20] = basis[6];
+    f[21] = basis[7];
+    f[22] = basis[8];
+    f[23] = lensingW;
 
-    f[24] = Number.isFinite(Number(state?.extShear)) ? Number(state.extShear) : 0.06;
-    f[25] = (Number.isFinite(Number(state?.lensAngleDeg)) ? Number(state.lensAngleDeg) : -22.0) * DEG2RAD;
-    f[26] = (Number.isFinite(Number(state?.shearAngleDeg)) ? Number(state.shearAngleDeg) : 34.0) * DEG2RAD;
-    f[27] = Number.isFinite(Number(state?.subhaloStrength)) ? Number(state.subhaloStrength) : 1.15;
+    // 7. matter_skyParams
+    f[24] = state.throatGlow ?? 0.22;
+    f[25] = state.dustDensity ?? 0.35;
+    f[26] = state.swirlSpeed ?? 0.85;
+    f[27] = state.skyIntensityA ?? 1.0;
 
-    f[28] = Number.isFinite(Number(state?.sourceX)) ? Number(state.sourceX) : 0.46;
-    f[29] = Number.isFinite(Number(state?.sourceY)) ? Number(state.sourceY) : -0.30;
-    f[30] = Number.isFinite(Number(state?.sourceScale)) ? Number(state.sourceScale) : 0.68;
-    f[31] = Number.isFinite(Number(state?.quasarCore)) ? Number(state.quasarCore) : 0.48;
+    // 8. skyB_rotA_rotBx
+    f[28] = state.skyIntensityB ?? 1.15;
+    f[29] = rotAx;
+    f[30] = rotAy;
+    f[31] = rotBx;
 
-    f[32] = Number(state?.showCaustics) ? 1.0 : 0.0;
-    f[33] = Number(state?.showFermat) ? 1.0 : 0.0;
-    f[34] = Number(state?.dragMode) ? 1.0 : 0.0;
-    f[35] = Number.isFinite(Number(state?.extraFieldGalaxies)) ? Number(state.extraFieldGalaxies) : 1.0;
+    // 9. rotBy_camR_escapeL_pad
+    f[32] = rotBy;
+    f[33] = camR;
+    f[34] = escapeL;
+    f[35] = 0.0;
 
-    f[36] = Number.isFinite(Number(state?.clusterLight)) ? Number(state.clusterLight) : 1.25;
-    f[37] = Number.isFinite(Number(state?.icmGlow)) ? Number(state.icmGlow) : 1.10;
-    f[38] = Number.isFinite(Number(state?.skyIntensity)) ? Number(state.skyIntensity) : 0.72;
-    f[39] = Number.isFinite(Number(state?.skyMode)) ? (Number(state.skyMode) | 0) : 0;
+    // 10. modes (vec4i)
+    i[36] = this.frameIndex | 0;
+    i[37] = metricType;
+    i[38] = state.quality | 0;
+    i[39] = state.planetVisible | 0;
 
-    f[40] = Number.isFinite(Number(skyRot[0])) ? Number(skyRot[0]) : 0.48;
-    f[41] = Number.isFinite(Number(skyRot[1])) ? Number(skyRot[1]) : 0.22;
-    f[42] = Number.isFinite(Number(state?.quality)) ? (Number(state.quality) | 0) : 1;
-    f[43] = 0.0;
+    // 11. skyTrigA
+    f[40] = Math.cos(rotAx);
+    f[41] = Math.sin(rotAx);
+    f[42] = Math.cos(rotAy);
+    f[43] = Math.sin(rotAy);
 
-    this.device.queue.writeBuffer(this.lensUniformBuf, 0, this._lensBufData);
+    // 12. skyTrigB
+    f[44] = Math.cos(rotBx);
+    f[45] = Math.sin(rotBx);
+    f[46] = Math.cos(rotBy);
+    f[47] = Math.sin(rotBy);
+
+    this.device.queue.writeBuffer(this.whUniformBuf, 0, this._whBufData);
   }
 
-  _encodeLensAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive) {
-    if ((state?.skyMode | 0) === 1 && !this._procSkyBaked) {
-      this._ensureProceduralSky();
-    }
-    this._writeLensUniforms(state, cam, simTime, jitterX, jitterY, isProgressive);
+  _encodeWormholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+    this._writeWormholeUniforms(state, camData, simTime, jitterX, jitterY);
 
-    const sceneView = this.post.getSceneView();
-    if (this.lensPipeline && this.lensBindGroup && sceneView) {
+    const sceneView = this.post?.getSceneView();
+    if (this.whPipeline && this.whBindGroup && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -786,8 +672,8 @@ export class WebGPURenderer {
           },
         ],
       });
-      pass.setPipeline(this.lensPipeline);
-      pass.setBindGroup(0, this.lensBindGroup);
+      pass.setPipeline(this.whPipeline);
+      pass.setBindGroup(0, this.whBindGroup);
       pass.draw(3);
       pass.end();
     }
@@ -811,31 +697,29 @@ export class WebGPURenderer {
     }
   }
 
-  render(state, camMatrices, simTime = 0, options = {}) {
-    if (this._disposed || this._deviceLost || !this.getAllShadersCompiled()) return false;
+  /**
+   * Executes one full simulation & HDR post-processing frame into the WebGPU canvas.
+   * Returns true if GPU work was submitted on this tick, false if skipped (backpressure/converged).
+   */
+  render(state, camData, simTime, options = {}) {
+    if (this._disposed || !this.getAllShadersCompiled()) return false;
 
-    const opts = options || {};
-    const targetScale = Number(opts.effectiveResolutionScale ?? state?.resolutionScale ?? this.resolutionScale) || 1.0;
+    const targetScale = Number(options?.effectiveResolutionScale ?? state?.resolutionScale ?? this.resolutionScale) || 1.0;
     if (this.width === 0 || this.height === 0 || Math.abs(targetScale - this.resolutionScale) > 1e-4) {
       this.resize(targetScale);
     }
 
+    // Prevent unthrottled rAF loops on Chrome Dawn without hitting Firefox 100ms polling cap
     if (
       this._useQueueBackpressure &&
-      !opts.forceComposite &&
-      !opts.ignoreBackpressure &&
+      !options.forceComposite &&
+      !options.ignoreBackpressure &&
       this._inFlight >= MAX_FRAMES_IN_FLIGHT
     ) {
       return false;
     }
 
-    const cam = extractCamVectors(camMatrices);
-    const camMoved = this._didCameraMove(camMatrices, cam);
-    const { sourceChanged } = this._syncStateChangeTracking(state, opts);
-
-    const motionFlag = typeof opts.isMotion === 'boolean' ? opts.isMotion : false;
-    const isMotion = camMoved || motionFlag || (!state?.paused && sourceChanged);
-    const isProgressive = Boolean(state?.paused && !camMoved && !motionFlag);
+    const isProgressive = Boolean(state.paused && !camData.moved);
 
     if (isProgressive !== this._wasProgressive) {
       this.sampleCount = 0;
@@ -843,7 +727,7 @@ export class WebGPURenderer {
       this._postDirty = true;
     }
 
-    if (camMoved) {
+    if (camData.moved) {
       this._postDirty = true;
     }
 
@@ -860,14 +744,14 @@ export class WebGPURenderer {
         this.profiler?.beginFrame();
 
         const encoder = this.device.createCommandEncoder({ label: 'frame-progressive' });
-        this._encodeLensAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, true);
+        this._encodeWormholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, true);
         this.post.encodeBloomAndAnamorphic(encoder, state);
         this.post.encodeComposite(encoder, state, this.width, this.height, simTime, this.frameIndex);
         this.profiler?.endFrame(encoder);
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
-      } else if (this._postDirty || opts.forceComposite) {
+      } else if (this._postDirty || options.forceComposite) {
         this.profiler?.beginFrame();
         const encoder = this.device.createCommandEncoder({ label: 'frame-regrade' });
         this.post.encodeBloomAndAnamorphic(encoder, state);
@@ -880,13 +764,14 @@ export class WebGPURenderer {
       return false;
     }
 
+    // Real-time TAA mode
     this.frameIndex++;
     let blendFactor;
     if (this._hardReset || this.sampleCount === 0) {
       blendFactor = 1.0;
       this.sampleCount = 1;
       this._hardReset = false;
-    } else if (isMotion) {
+    } else if (camData.moved) {
       blendFactor = 0.28;
       this.sampleCount = 1;
     } else {
@@ -901,7 +786,7 @@ export class WebGPURenderer {
     this.profiler?.beginFrame();
 
     const encoder = this.device.createCommandEncoder({ label: 'frame-taa' });
-    this._encodeLensAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, false);
+    this._encodeWormholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, false);
     this.post.encodeBloomAndAnamorphic(encoder, state);
     this.post.encodeComposite(encoder, state, this.width, this.height, simTime, this.frameIndex);
     this.profiler?.endFrame(encoder);
@@ -910,16 +795,17 @@ export class WebGPURenderer {
     return true;
   }
 
-  async capturePNG(state, camMatrices, simTime = 0) {
-    if (this._disposed || this._deviceLost || !this.getAllShadersCompiled()) {
+  /**
+   * Renders the current frame into an offscreen COPY_SRC target, reads back via GPU staging buffer,
+   * and encodes a PNG Blob (works reliably across both Chrome Dawn and Firefox wgpu).
+   * @returns {Promise<Blob>}
+   */
+  async capturePNG(state, camData, simTime) {
+    if (this._disposed || !this.getAllShadersCompiled()) {
       throw new Error('WebGPU renderer is unavailable.');
     }
 
-    this.resize(state?.resolutionScale ?? this.resolutionScale);
-    const cam = extractCamVectors(camMatrices);
-    const camMoved = this._didCameraMove(camMatrices, cam);
-    this._syncStateChangeTracking(state, { isMotion: false });
-
+    this.resize(state.resolutionScale);
     const w = this.width;
     const h = this.height;
     const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
@@ -938,22 +824,14 @@ export class WebGPURenderer {
 
     try {
       const encoder = this.device.createCommandEncoder({ label: 'capture-png' });
-      if (this.sampleCount === 0 || this._hardReset || camMoved) {
+      if (this.sampleCount === 0 || this._hardReset) {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeLensAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state?.paused));
+        this._encodeWormholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 1.0, Boolean(state.paused));
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
-      this.post.encodeComposite(
-        encoder,
-        state,
-        this.width,
-        this.height,
-        simTime,
-        this.frameIndex,
-        offscreenTex.createView()
-      );
+      this.post.encodeComposite(encoder, state, w, h, simTime, this.frameIndex, offscreenTex.createView());
       encoder.copyTextureToBuffer(
         { texture: offscreenTex },
         { buffer: stagingBuf, bytesPerRow, rowsPerImage: h },
@@ -1014,22 +892,22 @@ export class WebGPURenderer {
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
-    this.blackbodyTex?.destroy();
     this.blueNoiseTex?.destroy();
-    if (this.skyTex && this.skyTex !== this.procSkyTex) {
-      this.skyTex.destroy();
+    if (this.skyTexA && this.skyTexA !== this.procSkyTexA) {
+      this.skyTexA.destroy();
     }
-    this.procSkyTex?.destroy();
-    this.lensUniformBuf?.destroy();
+    this.procSkyTexA?.destroy();
+    this.skyTexB?.destroy();
+    this.whUniformBuf?.destroy();
     try {
       this.context?.unconfigure?.();
     } catch {
-      // Ignore
+      // Ignore context unconfigure errors on teardown
     }
     try {
       this.device?.destroy?.();
     } catch {
-      // Ignore
+      // Ignore device destroy errors on teardown
     }
   }
 }

@@ -370,7 +370,7 @@ export class CameraController {
 
   /**
    * Rebinds pointer/wheel/dblclick listeners when swapping the underlying <canvas>
-   * element across rendering backends while preserving camera pose and springs.
+   * element while preserving camera pose and springs.
    */
   setCanvas(newCanvas) {
     if (this.canvas && this.canvas !== newCanvas) {

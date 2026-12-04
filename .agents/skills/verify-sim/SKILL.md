@@ -25,7 +25,7 @@ Execute the three-tier verification sequence for one target simulation directory
 
 Identify `<sim>` from the user's request or the active edited simulation directory (`sims/blackhole`, `sims/wormhole`, `sims/binary`, `sims/warp`, `sims/supernova`, `sims/pulsar`, `sims/starflight`, `sims/lens-cluster`, `sims/tde`, or `shared/` / `desktop/`). If ambiguous, ask before running.
 
-### 2. Stage 1 — Physics & Dual-Backend Contract Suite (Fail Fast)
+### 2. Stage 1 — Physics & WGSL Contract Suite (Fail Fast)
 
 Run for one simulation (or run `node scripts/run-tests.mjs --physics` to validate `shared/tests/shared_check.mjs` + all 9 sims, and `node scripts/run-tests.mjs --desktop` for Rust `desktop/` parity & WGSL validation):
 
@@ -87,11 +87,10 @@ const ffPath = `${sim}/tests/screenshots/firefox_qa_report.json`;
 if (fs.existsSync(qaPath)) {
   const q = JSON.parse(fs.readFileSync(qaPath, "utf8"));
   console.log("CHROME_QA:", JSON.stringify({
-    webglRenderer: q.diagWebGLInit?.webglRenderer,
-    webgpuAdapter: q.diagWebGPU?.adapterInfo,
-    fpsWebGL: q.liveFpsWebGL ?? q.diagWebGLInit?.fps,
-    fpsWebGPU: q.liveFpsWebGPU ?? q.diagWebGPU?.fps,
-    skyFetches: `${q.skyFetchesBeforeSwitch} -> ${q.skyFetchesAfterSwitch}`,
+    gpuRenderer: q.diagWebGPU?.gpuRenderer ?? q.diag?.gpuRenderer,
+    webgpuAdapter: q.diagWebGPU?.adapterInfo ?? q.diag?.adapterInfo,
+    fpsWebGPU: q.liveFpsWebGPU ?? q.liveFps ?? q.diagWebGPU?.fps ?? q.diag?.fps,
+    skyFetches: q.skyFetches ?? q.skyRequestCount,
     errors: {
       consoleErrors: q.errors?.consoleErrors?.length ?? 0,
       exceptions: q.errors?.exceptions?.length ?? 0,
@@ -104,7 +103,7 @@ if (fs.existsSync(ffPath)) {
   const steps = Object.fromEntries(
     Object.entries(f.report?.steps || {}).map(([k, v]) => [
       k,
-      { backend: v?.diag?.backend, fps: v?.fps, pngBytes: v?.pngBytes, diagErrors: v?.diag?.errors?.length ?? 0 },
+      { fps: v?.fps, pngBytes: v?.pngBytes, diagErrors: v?.diag?.errors?.length ?? 0 },
     ])
   );
   console.log("FIREFOX_QA:", JSON.stringify({
@@ -123,7 +122,7 @@ Present a concise summary table for `<sim>`:
 | Suite | Status | Assertions | Key Metrics |
 | :--- | :--- | :--- | :--- |
 | `physics_check.mjs` | PASS / FAIL | `X passed, Y failed` | Runtime / failed checks |
-| `browser_qa.mjs` | PASS / FAIL / SKIPPED (`reason`) | `X passed, Y failed` | WebGL2 & WebGPU FPS, NVIDIA adapter, sky fetches `1 -> 1`, 0 console/runtime/network errors |
-| `firefox_qa.mjs` | PASS / FAIL / SKIPPED (`reason`) | `X passed, Y failed` | `sawFirefoxOnNvidia`, 0 runtime errors, WebGPU/WebGL2/round-trip FPS & PNG bytes |
+| `browser_qa.mjs` | PASS / FAIL / SKIPPED (`reason`) | `X passed, Y failed` | WebGPU FPS, NVIDIA adapter, single sky fetch, 0 console/runtime/network errors |
+| `firefox_qa.mjs` | PASS / FAIL / SKIPPED (`reason`) | `X passed, Y failed` | `sawFirefoxOnNvidia`, 0 runtime errors, WebGPU boot & preset FPS + PNG bytes |
 
 If any suite failed, list its `[FAIL]` lines directly beneath the table along with clickable links to the relevant report JSON file.

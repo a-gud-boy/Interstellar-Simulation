@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Wormhole Simulator (Unified WebGL2 + WebGPU) — Exact Morris-Thorne / James-Thorne
- * & Ellis Drainhole Relativistic Physics, GLSL + WGSL Contract & Asset Verification Suite.
+ * Wormhole Simulator (WebGPU) — Exact Morris-Thorne / James-Thorne
+ * & Ellis Drainhole Relativistic Physics, WGSL Contract & Asset Verification Suite.
  */
 
 import fs from 'node:fs';
@@ -414,9 +414,9 @@ console.log('\n=== 2. Null Hamiltonian Conservation, Critical b_c & Orientation 
 }
 
 // ============================================================================
-// 3. UNIFIED CODEBASE, GLSL + WGSL & DUAL-BACKEND CONTRACT VERIFICATION
+// 3. WEBGPU CODEBASE & WGSL CONTRACT VERIFICATION
 // ============================================================================
-console.log('\n=== 3. Wormhole Codebase, Shaders, Controls & Dual-Backend Contract Verification ===');
+console.log('\n=== 3. Wormhole Codebase, WGSL Shaders & Controls Contract Verification ===');
 
 const expectedFiles = [
   'index.html',
@@ -429,17 +429,13 @@ const expectedFiles = [
   '../../shared/assets/milkyway_4k.jpg',
   '../../shared/assets/skyLoader.js',
   '../../shared/assets/physicalLuts.js',
-  '../../shared/shaders/common.glsl.js',
-  'src/shaders/wormhole.frag.js',
-  '../../shared/shaders/post.glsl.js',
   '../../shared/shaders/common.wgsl.js',
   'src/shaders/wormhole.wgsl.js',
   '../../shared/shaders/post.wgsl.js',
   'src/engine/Presets.js',
   'src/engine/Physics.js',
   'src/engine/CameraController.js',
-  'src/engine/WebGLRenderer.js',
-  'src/engine/WebGPURenderer.js',
+  'src/engine/Renderer.js',
   'src/ui/ControlsHUD.js',
   'src/main.js',
 ];
@@ -518,92 +514,24 @@ if (missingFiles.length === 0) {
   const whBindings = [...whWgsl.WORMHOLE_WGSL.matchAll(/@group\(0\)\s*@binding\((\d+)\)/g)].map((m) => Number(m[1]));
   assert(
     whBindings.length === 8 && whBindings.every((b, idx) => b === idx),
-    'WORMHOLE_WGSL declares contiguous bindings 0..7 matching WebGPURenderer',
+    'WORMHOLE_WGSL declares contiguous bindings 0..7 matching Renderer.js',
     `bindings=[${whBindings.join(',')}]`
   );
 
-  const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGPURenderer.js'), 'utf8');
+  const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');
   assert(
     gpuRenSrc.includes('192') && gpuRenSrc.includes('NOISE_BAKE_COMPUTE_WGSL'),
-    'WebGPURenderer.js allocates 192-byte WormholeUniforms UBO and compute noise pipeline'
-  );
-
-  // GLSL ES 3.00 shader & WebGLRenderer uniform parity check
-  const commonGlsl = await import(path.resolve(ROOT, '../../shared/shaders/common.glsl.js'));
-  const whGlsl = await import(path.join(ROOT, 'src/shaders/wormhole.frag.js'));
-  const postGlsl = await import(path.resolve(ROOT, '../../shared/shaders/post.glsl.js'));
-
-  const glslStages = [
-    { name: 'FULLSCREEN_VERT', code: commonGlsl.FULLSCREEN_VERT },
-    { name: 'NOISE_BAKE_FRAG', code: commonGlsl.NOISE_BAKE_FRAG },
-    { name: 'WORMHOLE_FRAG', code: whGlsl.WORMHOLE_FRAG },
-    { name: 'TAA_FRAG', code: postGlsl.TAA_FRAG },
-    { name: 'BLOOM_PREFILTER_FRAG', code: postGlsl.BLOOM_PREFILTER_FRAG },
-    { name: 'BLOOM_DOWNSAMPLE_FRAG', code: postGlsl.BLOOM_DOWNSAMPLE_FRAG },
-    { name: 'BLOOM_UPSAMPLE_FRAG', code: postGlsl.BLOOM_UPSAMPLE_FRAG },
-    { name: 'ANAMORPHIC_FRAG', code: postGlsl.ANAMORPHIC_FRAG },
-    { name: 'COMPOSITE_FRAG', code: postGlsl.COMPOSITE_FRAG },
-  ];
-  assert(
-    glslStages.every((s) => typeof s.code === 'string' && s.code.includes('#version 300 es')),
-    'All 9 GLSL ES 3.00 shader stages declare #version 300 es'
-  );
-
-  function extractUniforms(src) {
-    const set = new Set();
-    const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?\w+\s+(\w+)\s*(?:\[[^\]]*\])?\s*;/g;
-    let m;
-    while ((m = re.exec(src)) !== null) set.add(m[1]);
-    return set;
-  }
-
-  const glRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGLRenderer.js'), 'utf8');
-  const postPipeSrc = fs.readFileSync(path.join(TRIAL_ROOT, 'shared/engine/SharedWebGLPostPipeline.js'), 'utf8');
-  const whGlUniforms = extractUniforms(whGlsl.WORMHOLE_FRAG);
-  const expectedSamplerUniforms = ['uVolumeNoise', 'uSkyMapA', 'uProcSkyMapA', 'uSkyMapB', 'uBlueNoise'];
-  const expectedValueUniforms = [
-    'uResolution', 'uTime', 'uFrameIndex', 'uJitter', 'uCamN0', 'uCamL', 'uCamBasis', 'uFovY',
-    'uMetricType', 'uThroatRadius', 'uThroatLength', 'uLensingWidth', 'uThroatGlow', 'uDustDensity',
-    'uSwirlSpeed', 'uSkyIntensityA', 'uSkyIntensityB', 'uPlanetVisible', 'uSkyRotationA',
-    'uSkyRotationB', 'uQuality',
-  ];
-  const expectedAllUniforms = [...expectedSamplerUniforms, ...expectedValueUniforms];
-  const missingGlInShader = expectedAllUniforms.filter((u) => !whGlUniforms.has(u));
-  const unboundGl = [...whGlUniforms].filter((u) => !glRenSrc.includes(u));
-  assert(
-    missingGlInShader.length === 0 && unboundGl.length === 0 && expectedValueUniforms.length === 21,
-    'wormhole.frag.js <-> WebGLRenderer.js 21 value uniforms + 5 texture units parity',
-    `declared=${whGlUniforms.size}, missing=[${missingGlInShader.join(',')}], unbound=[${unboundGl.join(',')}]`
-  );
-
-  const postGlUniforms = extractUniforms(
-    [
-      postGlsl.TAA_FRAG,
-      postGlsl.BLOOM_PREFILTER_FRAG,
-      postGlsl.BLOOM_DOWNSAMPLE_FRAG,
-      postGlsl.BLOOM_UPSAMPLE_FRAG,
-      postGlsl.ANAMORPHIC_FRAG,
-      postGlsl.COMPOSITE_FRAG,
-    ].join('\n')
-  );
-  const unboundPostGl = [...postGlUniforms].filter((u) => !(glRenSrc + '\n' + postPipeSrc).includes(u));
-  assert(
-    unboundPostGl.length === 0,
-    'post.glsl.js <-> WebGLRenderer.js + SharedWebGLPostPipeline.js uniform parity',
-    `${postGlUniforms.size} post uniforms bound`
+    'Renderer.js allocates 192-byte WormholeUniforms UBO and compute noise pipeline'
   );
 
   assert(
     whWgsl.WORMHOLE_WGSL.includes('psiFinal') &&
       whWgsl.WORMHOLE_WGSL.includes('atan2(b / max(rEnd') &&
-      !whWgsl.WORMHOLE_WGSL.includes('spike6') &&
-      whGlsl.WORMHOLE_FRAG.includes('psiFinal') &&
-      whGlsl.WORMHOLE_FRAG.includes('atan(b / max(rEnd') &&
-      !whGlsl.WORMHOLE_FRAG.includes('spike6'),
-    'WGSL & GLSL both include asymptotic escape tail correction (psiFinal) and omit sky-space spike6 arcs'
+      !whWgsl.WORMHOLE_WGSL.includes('spike6'),
+    'WGSL includes asymptotic escape tail correction (psiFinal) and omits sky-space spike6 arcs'
   );
 
-  // Presets, WormholeCamera telemetry, ControlsHUD & backend toggle placement checks
+  // Presets, WormholeCamera telemetry & ControlsHUD checks
   const { DEFAULT_STATE, PRESETS, getPresetById, createInitialState } = await import(
     path.join(ROOT, 'src/engine/Presets.js')
   );
@@ -633,12 +561,8 @@ if (missingFiles.length === 0) {
     'DEFAULT_STATE and ControlsHUD.js share all 15 physics/optics parameters'
   );
   assert(
-    hudSrc.includes("key: 'backend'") &&
-      hudSrc.includes("value: 'webgl2'") &&
-      hudSrc.includes("value: 'webgpu'") &&
-      hudSrc.includes("statusNoteId: 'backend-status-note'") &&
-      !htmlSrc.includes('ctrl-backend'),
-    'Rendering Backend toggle (WebGL2/WebGPU) lives inside collapsible ControlsHUD drawer, not main HUD chrome'
+    !hudSrc.includes("key: 'backend'") && !htmlSrc.includes('ctrl-backend') && htmlSrc.includes('id="webgpu-error"'),
+    'Legacy backend toggle removed and #webgpu-error diagnostic overlay present'
   );
   const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main.js'), 'utf8');
   const simShellSrc = fs.readFileSync(path.join(TRIAL_ROOT, 'shared/engine/SimAppShell.js'), 'utf8');
@@ -668,7 +592,7 @@ if (missingFiles.length === 0) {
     `A=${telA.rOfL.toFixed(2)}M, Throat=${telT.rOfL.toFixed(2)}M, B=${telB.rOfL.toFixed(2)}M`
   );
 
-  // Dual-backend physicalLuts.js & skyLoader.js verification (mock GPUDevice AND mock WebGL2RenderingContext)
+  // WebGPU physicalLuts.js & skyLoader.js verification (mock GPUDevice)
   const lutsMod = await import(path.resolve(ROOT, '../../shared/assets/physicalLuts.js'));
   const skyMod = await import(path.resolve(ROOT, '../../shared/assets/skyLoader.js'));
 
@@ -710,48 +634,19 @@ if (missingFiles.length === 0) {
     'createBlueNoiseLUT handles WebGPU GPUDevice (128x128 rgba8unorm)'
   );
 
-  const glCalls = [];
-  const mockGl = {
-    TEXTURE_2D: 0x0de1, RGBA8: 0x8058, RGBA: 0x1908, UNSIGNED_BYTE: 0x1401,
-    TEXTURE_MIN_FILTER: 0x2801, TEXTURE_MAG_FILTER: 0x2800,
-    TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803,
-    NEAREST: 0x2600, LINEAR: 0x2601, LINEAR_MIPMAP_LINEAR: 0x2703,
-    REPEAT: 0x2901, CLAMP_TO_EDGE: 0x812f, UNPACK_FLIP_Y_WEBGL: 0x9240,
-    createTexture: () => ({ id: 'mockGlTex' }),
-    bindTexture: () => {},
-    texParameteri: () => {},
-    texParameterf: () => {},
-    pixelStorei: () => {},
-    getExtension: () => null,
-    generateMipmap: () => {},
-    texImage2D: (_t, _l, internalFormat, width, height, _b, _f, type, data) => {
-      glCalls.push({ internalFormat, width, height, type, len: data?.length });
-    },
-  };
-
-  const glBlueTex = lutsMod.createBlueNoiseLUT(mockGl, 128);
-  const glBlueUpload = glCalls.find((c) => c.width === 128 && c.height === 128);
-  assert(
-    Boolean(glBlueTex && glBlueUpload && glBlueUpload.internalFormat === mockGl.RGBA8 && glBlueUpload.len === 128 * 128 * 4),
-    'createBlueNoiseLUT handles WebGL2RenderingContext (128x128 RGBA8)'
-  );
-
-  // Verify skyLoader Universe A + Universe B exports & dual-backend pixel/texture generation
+  // Verify skyLoader Universe A + Universe B exports & WebGPU pixel/texture generation
   const requiredSkyExports = [
     'getProceduralSkyPixelsA',
-    'createProceduralSkyTextureAWebGL',
-    'createProceduralSkyTextureAWebGPU',
-    'loadSkyTextureAWebGL',
-    'loadSkyTextureAWebGPU',
+    'createProceduralSkyTextureA',
+    'loadSkyTextureA',
     'getExoticNebulaPixelsB',
-    'createExoticNebulaTextureBWebGL',
-    'createExoticNebulaTextureBWebGPU',
+    'createExoticNebulaTextureB',
   ];
   const missingSkyExports = requiredSkyExports.filter((fn) => typeof skyMod[fn] !== 'function');
   assert(
     missingSkyExports.length === 0,
-    'skyLoader.js exports all 8 Universe A & Universe B functions',
-    missingSkyExports.length ? `missing: ${missingSkyExports.join(', ')}` : '8/8 OK'
+    'skyLoader.js exports all 5 Universe A & Universe B WebGPU functions',
+    missingSkyExports.length ? `missing: ${missingSkyExports.join(', ')}` : '5/5 OK'
   );
 
   if (missingSkyExports.length === 0) {
@@ -771,10 +666,8 @@ if (missingFiles.length === 0) {
     meanLumB /= count;
     const meanColorDiff = diffSum / (count * 3);
 
-    const texAGpu = skyMod.createProceduralSkyTextureAWebGPU(mockDevice, null, 128, 64);
-    const texBGpu = skyMod.createExoticNebulaTextureBWebGPU(mockDevice, null, 128, 64);
-    const texAGl = skyMod.createProceduralSkyTextureAWebGL(mockGl, 128, 64);
-    const texBGl = skyMod.createExoticNebulaTextureBWebGL(mockGl, 128, 64);
+    const texAGpu = skyMod.createProceduralSkyTextureA(mockDevice, null, 128, 64);
+    const texBGpu = skyMod.createExoticNebulaTextureB(mockDevice, null, 128, 64);
 
     assert(
       pxA instanceof Uint8Array &&
@@ -783,8 +676,8 @@ if (missingFiles.length === 0) {
         pxB.length === count * 4 &&
         meanLumB > 5 &&
         meanColorDiff > 8 &&
-        Boolean(texAGpu && texBGpu && texAGl && texBGl),
-      'Universe A (Milky Way) & Universe B (Golden-Teal Nebula) pixel/texture generators work on WebGL2 & WebGPU',
+        Boolean(texAGpu && texBGpu),
+      'Universe A (Milky Way) & Universe B (Golden-Teal Nebula) pixel/texture generators work on WebGPU',
       `lumA=${meanLumA.toFixed(1)}, lumB=${meanLumB.toFixed(1)}, rgbDiff=${meanColorDiff.toFixed(1)}`
     );
   }

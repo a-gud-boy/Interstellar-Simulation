@@ -9,7 +9,7 @@
  *   Always emits `{}` on stdout per Antigravity's PostToolUse contract.
  *   On failure, writes concise `[FAIL]` diagnostics to stderr, caches the
  *   failure per `conversationId` in os.tmpdir(), and exits 1. On pass, clears
- *   any cached failure for that simulator (supporting multi-file WebGL2/WebGPU
+ *   any cached failure for that simulator (supporting multi-file WGSL/Renderer
  *   edit batches) and exits 0. Non-matching edits exit 0 immediately as a no-op.
  *
  * - PostInvocation: Consumes any remaining unfixed failure for the current

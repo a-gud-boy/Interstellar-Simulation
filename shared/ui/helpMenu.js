@@ -10,7 +10,7 @@
 import { getSimById } from '../simRegistry.js';
 import { SIM_CATALOG_META } from '../../home/catalogData.js';
 
-export const HELP_VERSION_LABEL = '0.1.4.5 beta';
+export const HELP_VERSION_LABEL = '0.1.5.0 beta';
 
 const DEFAULT_CAMERA_BINDINGS = Object.freeze([
   Object.freeze({ keys: 'Drag', desc: 'Orbit azimuth & elevation' }),
@@ -111,18 +111,14 @@ const OBSERVATORY_TIPS = Object.freeze([
     body: 'Open Controls (C) → Display & Performance to switch Eco / Balanced / Ultra profiles, adjust DPR Cap (1.0×–2.0×), enable 0.75× drag scaling, or press G for the live GPU Pass Profiler.',
   }),
   Object.freeze({
-    title: 'Live WebGL2 ⇄ WebGPU Switching',
-    body: 'Switch rendering backends on the fly inside Controls → Optics, Sky & Quality without losing camera pose, and press L anytime to copy a shareable #s= URL.',
+    title: 'WebGPU Pipeline & Shareable Links',
+    body: 'All nine simulators run on a unified single-source WGSL WebGPU pipeline matching the native Rust desktop app. Press L anytime to copy a shareable #s= URL encoding exact camera pose and parameters.',
   }),
   Object.freeze({
     title: 'Navigation & Cross-Sim Switcher',
     body: 'Use the top-right simulation switcher to search and jump directly across all 9 relativistic engines, or click the Home icon to return to the zero-GPU Observatory Homepage.',
   }),
 ]);
-
-function formatBackendLabel(backend) {
-  return String(backend || '').toLowerCase() === 'webgpu' ? 'WebGPU' : 'WebGL2';
-}
 
 function createEl(tag, className, text) {
   const el = document.createElement(tag);
@@ -167,7 +163,6 @@ export function createHelpMenu({
   simId,
   presets = [],
   getActivePresetId = () => null,
-  getBackend = () => 'webgl2',
   hasAudio = false,
   audioLabel = '',
   onSelectPreset = () => {},
@@ -189,13 +184,11 @@ export function createHelpMenu({
 
   let openState = false;
   let activeTab = 'controls';
-  let activeBackend = formatBackendLabel(getBackend());
   let activePresetId = getActivePresetId();
 
   let triggerBtn = null;
   let overlayEl = null;
   let dialogEl = null;
-  let footerBackendEl = null;
   const tabButtons = new Map();
   const tabPanels = new Map();
   const presetCards = [];
@@ -547,10 +540,10 @@ export function createHelpMenu({
 
     // Footer
     const footer = createEl('footer', 'help-modal-footer');
-    footerBackendEl = createEl(
+    const footerMetaEl = createEl(
       'span',
       'help-footer-meta tabular',
-      `Interstellar Observatory · v${HELP_VERSION_LABEL} · ${activeBackend}`
+      `Interstellar Observatory · v${HELP_VERSION_LABEL} · WebGPU`
     );
 
     const footerRight = createEl('div', 'help-footer-right');
@@ -567,7 +560,7 @@ export function createHelpMenu({
     footerCloseBtn.addEventListener('click', () => close({ returnFocus: true }));
 
     footerRight.append(escHint, footerCloseBtn);
-    footer.append(footerBackendEl, footerRight);
+    footer.append(footerMetaEl, footerRight);
 
     dialogEl.append(header, tabBar, body, footer);
     overlayEl.appendChild(dialogEl);
@@ -597,12 +590,6 @@ export function createHelpMenu({
     }
   }
 
-  function syncBackendText() {
-    if (footerBackendEl) {
-      footerBackendEl.textContent = `Interstellar Observatory · v${HELP_VERSION_LABEL} · ${activeBackend}`;
-    }
-  }
-
   function setTab(tabId) {
     if (!TAB_ITEMS.some((t) => t.id === tabId)) return activeTab;
     activeTab = tabId;
@@ -622,10 +609,8 @@ export function createHelpMenu({
       ensureTriggerButton();
       ensureOverlayDom();
       activePresetId = getActivePresetId() || activePresetId;
-      activeBackend = formatBackendLabel(getBackend());
       syncTabUi();
       syncPresetHighlight();
-      syncBackendText();
     }
 
     if (overlayEl) {
@@ -674,16 +659,11 @@ export function createHelpMenu({
       activePresetId = presetId;
       if (overlayEl) syncPresetHighlight();
     },
-    syncBackend(backend) {
-      activeBackend = formatBackendLabel(backend);
-      syncBackendText();
-    },
     getState() {
       return {
         open: openState,
         tab: activeTab,
         simId: sim.id,
-        backend: activeBackend,
         presetId: activePresetId || getActivePresetId(),
         presetCardCount: presetCards.length,
         hasTriggerButton: Boolean(triggerBtn && triggerBtn.isConnected),

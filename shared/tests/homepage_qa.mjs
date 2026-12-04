@@ -6,17 +6,18 @@
  *  1. Homepage Load & Zero Errors (1440x810): 0 console/runtime/HTTP errors, 9 cards, all preview <img> loaded, 0 horizontal overflow
  *  2. Strict Low-Resource Audit: 0 <canvas> elements, 0 idle rAF ticks over 1500ms, 0 milkyway_4k.jpg requests, total transfer < 1.2 MB
  *  3. Interactive UX Flows: hero stage rail switcher, scrolled header separation, catalog category filters,
- *     global WebGL2 <-> WebGPU toggle, Quick-Inspect <dialog> dossier (open, 6 presets + equation, close button + Escape),
- *     Controls/Footer section + Shortcuts <dialog>, and Navigation E2E (launch ?backend=webgpu + return via #sim-switch-home)
- *  4. Routing Backwards Compatibility: /?sim=pulsar&backend=webgpu redirects to /sims/pulsar/?backend=webgpu; /?hub renders homepage
- *  5. Visual Screenshots at desktop (1440x810 hero + scrolled catalog + controls/footer) and mobile (390x844, zero horizontal overflow)
+ *     Quick-Inspect <dialog> dossier (open, 6 presets + equation, single launch CTA, close button + Escape),
+ *     Controls/Footer section + Shortcuts <dialog>, and Navigation E2E (launch WebGPU + return via #sim-switch-home)
+ *  4. Routing Backwards Compatibility: /?sim=pulsar redirects to /sims/pulsar/ (stripping legacy ?backend=); /?hub renders homepage
+ *  5. WebGPU-Unavailable Fallback: verifies #webgpu-compat-banner on homepage and #webgpu-error diagnostic overlay in sims
+ *  6. Visual Screenshots at desktop (1440x810 hero + scrolled catalog + controls/footer) and mobile (390x844, zero horizontal overflow)
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../testing/chromeCdp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
@@ -31,7 +32,7 @@ async function main() {
 
   const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8791 });
   const debugPort = 9650 + Math.floor(Math.random() * 250);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: DESKTOP_W,
     viewportH: DESKTOP_H,
@@ -299,18 +300,18 @@ async function main() {
       };
     })()`);
 
-    // 3d. Global Backend toggle (WebGL2 -> WebGPU)
-    await evalJS(`document.querySelector('#backend-radiogroup button[data-backend="webgpu"]')?.click()`);
-    await sleep(120);
-    const backendToggleCheck = await evalJS(`(() => {
-      const glChecked = document.querySelector('#backend-radiogroup button[data-backend="webgl2"]')?.getAttribute('aria-checked');
-      const gpuChecked = document.querySelector('#backend-radiogroup button[data-backend="webgpu"]')?.getAttribute('aria-checked');
-      const dynamicLinks = Array.from(document.querySelectorAll('a[data-sim-launch]')).filter((a) => a.id !== 'dossier-launch-webgl2');
+    // 3d. Clean WebGPU-only header & launch links (no legacy backend toggle, compat banner hidden)
+    const webgpuHomeCheck = await evalJS(`(() => {
+      const legacyToggle = document.getElementById('backend-radiogroup');
+      const compatBanner = document.getElementById('webgpu-compat-banner');
+      const dynamicLinks = Array.from(document.querySelectorAll('a[data-sim-launch]'));
       return {
-        glChecked,
-        gpuChecked,
+        hasLegacyToggle: Boolean(legacyToggle),
+        compatBannerHidden: Boolean(compatBanner && compatBanner.hidden === true),
         launchCount: dynamicLinks.length,
-        allHaveWebGPU: dynamicLinks.length >= 9 && dynamicLinks.every((l) => l.getAttribute('href')?.includes('backend=webgpu')),
+        allCleanHrefs:
+          dynamicLinks.length >= 9 &&
+          dynamicLinks.every((l) => !String(l.getAttribute('href') || '').includes('backend=')),
         sampleHrefs: dynamicLinks.slice(0, 4).map((a) => ({ id: a.id || a.dataset.simLaunch, href: a.getAttribute('href') })),
       };
     })()`);
@@ -327,8 +328,8 @@ async function main() {
       presetCount: document.querySelectorAll('#dossier-presets .preset-launch-chip').length,
       specCount: document.querySelectorAll('#dossier-specs .dossier-spec-item').length,
       cliCmd: document.getElementById('dossier-cli-cmd')?.textContent?.trim(),
-      webglHref: document.getElementById('dossier-launch-webgl2')?.getAttribute('href'),
-      webgpuHref: document.getElementById('dossier-launch-webgpu')?.getAttribute('href'),
+      launchHref: document.getElementById('dossier-launch')?.getAttribute('href'),
+      hasLegacyWebglLink: Boolean(document.getElementById('dossier-launch-webgl2')),
     })`);
 
     const shotDesktopDossier = await captureShot('05_desktop_dossier_open.png');
@@ -357,9 +358,9 @@ async function main() {
     await pressKey('Escape', 'Escape', 27);
     const controlsClosedViaEscape = await evalJS(`document.getElementById('controls-dialog')?.open === false`);
 
-    // 3g. Navigation E2E: Launch simulator with ?backend=webgpu -> return via #sim-switch-home preserving ?backend=webgpu
+    // 3g. Navigation E2E: Launch simulator -> return via #sim-switch-home with clean URLs
     currentStep = '4a_launch_blackhole';
-    console.log('4. Testing Navigation E2E (Homepage -> sims/blackhole ?backend=webgpu -> #sim-switch-home -> Homepage)...');
+    console.log('4. Testing Navigation E2E (Homepage -> sims/blackhole -> #sim-switch-home -> Homepage)...');
     await evalJS(`window.scrollTo({ top: 0, behavior: 'instant' })`);
     await sleep(100);
     await evalJS(`document.getElementById('hero-launch-btn')?.click()`);
@@ -367,12 +368,12 @@ async function main() {
       const api = window.__GARGANTUA__;
       const d = api?.getDiagnostics?.();
       const homeLink = document.getElementById('sim-switch-home');
-      if (window.location.pathname.includes('/sims/blackhole/') && d && d.backend === 'webgpu' && !d.switchingBackend && homeLink) {
+      if (window.location.pathname.includes('/sims/blackhole/') && d && d.allShadersCompiled === true && homeLink) {
         return {
           pathname: window.location.pathname,
           search: window.location.search,
-          backend: d.backend,
           allShadersCompiled: d.allShadersCompiled,
+          gpuRenderer: d.gpuRenderer,
           homeHref: homeLink.getAttribute('href'),
           homeHasSimHrefAttr: homeLink.hasAttribute('data-sim-href'),
           simSwitchCount: document.querySelectorAll('nav[aria-label="Simulation switcher"] a[data-sim-href]').length,
@@ -384,13 +385,11 @@ async function main() {
     currentStep = '4b_return_home';
     await evalJS(`document.getElementById('sim-switch-home')?.click()`);
     const returnedHomeCheck = await waitForCondition(`(() => {
-      const gpuBtn = document.querySelector('#backend-radiogroup button[data-backend="webgpu"]');
       const cards = document.querySelectorAll('#catalog-grid .sim-card');
-      if (window.location.pathname === '/' && cards.length === 9 && gpuBtn) {
+      if (window.location.pathname === '/' && cards.length === 9) {
         return {
           pathname: window.location.pathname,
           search: window.location.search,
-          gpuChecked: gpuBtn.getAttribute('aria-checked'),
           heroLaunchHref: document.getElementById('hero-launch-btn')?.getAttribute('href'),
         };
       }
@@ -401,15 +400,14 @@ async function main() {
     // TEST 4: Routing Backwards Compatibility
     // =========================================================================
     currentStep = '5a_redirect_pulsar';
-    console.log('5. Testing Routing Backwards Compatibility (/?sim=pulsar&backend=webgpu & /?hub)...');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=pulsar&backend=webgpu` });
+    console.log('5. Testing Routing Backwards Compatibility (/?sim=pulsar & /?hub)...');
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=pulsar&backend=webgl2` });
     const redirectPulsarCheck = await waitForCondition(`(() => {
       const d = window.__PULSAR__?.getDiagnostics?.();
-      if (window.location.pathname.includes('/sims/pulsar/') && d && d.backend === 'webgpu' && !d.switchingBackend) {
+      if (window.location.pathname.includes('/sims/pulsar/') && d && d.allShadersCompiled === true) {
         return {
           pathname: window.location.pathname,
           search: window.location.search,
-          backend: d.backend,
           allShadersCompiled: d.allShadersCompiled,
         };
       }
@@ -468,6 +466,54 @@ async function main() {
     console.log('Captured 08_mobile_catalog.png');
 
     // =========================================================================
+    // TEST 6: WebGPU-Unavailable Fallback (Simulated missing navigator.gpu)
+    // =========================================================================
+    currentStep = '6_webgpu_fallback';
+    console.log('7. Testing WebGPU-Unavailable Fallback UX (Homepage banner & Sim diagnostic overlay)...');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: DESKTOP_W,
+      height: DESKTOP_H,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const consoleErrorsBeforeFallback = consoleErrors.length;
+    const { identifier: mockScriptId } = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `try { Object.defineProperty(navigator, 'gpu', { get: () => undefined, configurable: true }); } catch {}`,
+    });
+
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/` });
+    const fallbackHomeCheck = await waitForCondition(`(() => {
+      const banner = document.getElementById('webgpu-compat-banner');
+      const cards = document.querySelectorAll('#catalog-grid .sim-card');
+      if (banner && cards.length === 9 && banner.hidden === false) {
+        return {
+          bannerVisible: banner.hidden === false,
+          cardCount: cards.length,
+        };
+      }
+      return null;
+    })()`, 8000, 100);
+
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/blackhole/` });
+    const fallbackSimCheck = await waitForCondition(`(() => {
+      const errEl = document.getElementById('webgpu-error');
+      if (errEl && errEl.hidden === false) {
+        return {
+          visible: true,
+          code: errEl.getAttribute('data-error-code'),
+          title: document.getElementById('webgpu-error-title')?.textContent?.trim(),
+          hintCount: document.querySelectorAll('#webgpu-error-hints li').length,
+          hasRetry: Boolean(document.getElementById('webgpu-error-retry')),
+        };
+      }
+      return null;
+    })()`, 8000, 100);
+
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: mockScriptId });
+    // Truncate expected WebGPU init console.error logged during intentional no-WebGPU simulation
+    consoleErrors.length = consoleErrorsBeforeFallback;
+
+    // =========================================================================
     // Report & Assertions
     // =========================================================================
     const report = {
@@ -487,7 +533,7 @@ async function main() {
         heroAfter,
         filterGR,
         filterAll,
-        backendToggleCheck,
+        webgpuHomeCheck,
         dossierOpenCheck,
         closedViaButton,
         closedViaEscape,
@@ -498,6 +544,10 @@ async function main() {
       routing: {
         redirectPulsarCheck,
         hubCheck,
+      },
+      fallback: {
+        fallbackHomeCheck,
+        fallbackSimCheck,
       },
       mobile: {
         mobileHeroOverflow,
@@ -597,51 +647,50 @@ async function main() {
     );
 
     check(
-      backendToggleCheck.glChecked === 'false' &&
-        backendToggleCheck.gpuChecked === 'true' &&
-        backendToggleCheck.allHaveWebGPU === true,
-      'Global backend toggle WebGL2 -> WebGPU updates launch hrefs across Hero & Catalog',
-      `${backendToggleCheck.launchCount} launch links synced`
+      webgpuHomeCheck.hasLegacyToggle === false &&
+        webgpuHomeCheck.compatBannerHidden === true &&
+        webgpuHomeCheck.allCleanHrefs === true,
+      'Homepage omits legacy backend toggle, hides compat banner on WebGPU browsers, and emits clean launch hrefs',
+      `${webgpuHomeCheck.launchCount} clean launch links`
     );
 
     check(
       dossierOpenCheck.open === true &&
         dossierOpenCheck.presetCount === 6 &&
         Boolean(dossierOpenCheck.equation) &&
+        dossierOpenCheck.launchHref === './sims/blackhole/' &&
+        dossierOpenCheck.hasLegacyWebglLink === false &&
         closedViaButton === true &&
         closedViaEscape === true &&
         controlsClosedViaEscape === true,
-      'Quick-Inspect <dialog> dossier (6 presets + equation) and Shortcuts <dialog> open and close cleanly',
+      'Quick-Inspect <dialog> dossier (6 presets + equation + single launch CTA) and Shortcuts <dialog> open and close cleanly',
       `presets=${dossierOpenCheck.presetCount}, eq="${dossierOpenCheck.equation}"`
     );
 
     check(
       simLaunchDiag?.pathname?.includes('/sims/blackhole/') &&
-        simLaunchDiag?.search?.includes('backend=webgpu') &&
-        simLaunchDiag?.backend === 'webgpu' &&
+        !String(simLaunchDiag?.search || '').includes('backend=') &&
         simLaunchDiag?.allShadersCompiled === true &&
-        simLaunchDiag?.homeHref === '../../?backend=webgpu' &&
+        simLaunchDiag?.homeHref === '../../' &&
         simLaunchDiag?.homeHasSimHrefAttr === false &&
         simLaunchDiag?.simSwitchCount === 9,
-      'Launching simulator from homepage boots in WebGPU with #sim-switch-home synced cleanly',
+      'Launching simulator from homepage boots in WebGPU with clean #sim-switch-home href',
       JSON.stringify(simLaunchDiag)
     );
 
     check(
       returnedHomeCheck?.pathname === '/' &&
-        returnedHomeCheck?.search?.includes('backend=webgpu') &&
-        returnedHomeCheck?.gpuChecked === 'true' &&
-        returnedHomeCheck?.heroLaunchHref?.includes('?backend=webgpu'),
-      'Clicking #sim-switch-home returns to / preserving ?backend=webgpu and active WebGPU toggle',
+        !String(returnedHomeCheck?.search || '').includes('backend=') &&
+        !String(returnedHomeCheck?.heroLaunchHref || '').includes('backend='),
+      'Clicking #sim-switch-home returns cleanly to / without legacy backend query params',
       JSON.stringify(returnedHomeCheck)
     );
 
     check(
       redirectPulsarCheck?.pathname?.includes('/sims/pulsar/') &&
-        redirectPulsarCheck?.search?.includes('backend=webgpu') &&
-        redirectPulsarCheck?.backend === 'webgpu' &&
+        !String(redirectPulsarCheck?.search || '').includes('backend=') &&
         redirectPulsarCheck?.allShadersCompiled === true,
-      'Backwards-compatible /?sim=pulsar&backend=webgpu redirects immediately to /sims/pulsar/?backend=webgpu',
+      'Backwards-compatible /?sim=pulsar redirects immediately to /sims/pulsar/ and strips legacy ?backend=',
       JSON.stringify(redirectPulsarCheck)
     );
 
@@ -649,6 +698,17 @@ async function main() {
       hubCheck?.pathname === '/' && hubCheck?.cardCount === 9 && hubCheck?.canvasCount === 0,
       'Backwards-compatible /?hub renders the Observatory Homepage cleanly',
       JSON.stringify(hubCheck)
+    );
+
+    check(
+      fallbackHomeCheck?.bannerVisible === true &&
+        fallbackHomeCheck?.cardCount === 9 &&
+        fallbackSimCheck?.visible === true &&
+        fallbackSimCheck?.code === 'NO_NAVIGATOR_GPU' &&
+        fallbackSimCheck?.hintCount >= 2 &&
+        fallbackSimCheck?.hasRetry === true,
+      'WebGPU-unavailable fallback reveals non-blocking homepage banner and rich #webgpu-error diagnostic overlay',
+      JSON.stringify({ fallbackHomeCheck, fallbackSimCheck })
     );
 
     check(

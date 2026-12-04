@@ -1,5 +1,5 @@
 /**
- * Shared Chrome X11 NVIDIA + WebGL2 + WebGPU CDP launcher and utility helpers
+ * Shared Chrome X11 NVIDIA WebGPU CDP launcher and utility helpers
  * for automated browser QA suites.
  */
 
@@ -17,7 +17,7 @@ export function angleDiffDeg(a, b) {
 }
 
 /**
- * Launches headed X11 Google Chrome with NVIDIA ANGLE WebGL2 + Vulkan WebGPU
+ * Launches headed X11 Google Chrome with NVIDIA Vulkan WebGPU
  * and attaches a zero-dependency WebSocket CDP session.
  * @param {object} options
  * @param {number} options.debugPort
@@ -25,7 +25,7 @@ export function angleDiffDeg(a, b) {
  * @param {number} [options.viewportH=810]
  * @param {string} [options.profilePrefix='interstellar-qa-']
  */
-export async function launchChromeDualCDP({
+export async function launchChromeCDP({
   debugPort,
   viewportW = 1440,
   viewportH = 810,

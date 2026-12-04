@@ -5,8 +5,7 @@
 import { PRESETS, createInitialState, getPresetById } from './engine/Presets.js';
 import { PulsarCamera } from './engine/CameraController.js';
 import { computePulsarTelemetry } from './engine/Physics.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import {
   createSimApp,
@@ -21,20 +20,14 @@ async function bootstrap() {
     simId: 'pulsar',
     logPrefix: '[Pulsar]',
     canvasId: 'pulsar-canvas',
-    canvasAriaLabel: 'Interactive relativistic magnetar and millisecond pulsar simulation',
-    storageKey: 'pulsar-sim.backend',
     screenshotPrefix: 'pulsar',
     presetFlightSec: 1.1,
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU & baking 3D synchrotron plasma volume…',
-      webgl2: 'Compiling Kerr-Schild neutron star light bending & magnetosphere…',
-    },
+    Renderer,
+    loadingMessage: 'Initializing WebGPU & baking 3D synchrotron plasma volume…',
     initState: (state) => {
       if (!Number.isFinite(state.spinPhase)) {
         state.spinPhase = 0.0;
@@ -47,11 +40,10 @@ async function bootstrap() {
     updateCamera: (camera, dt, state) => {
       camera.update(dt, state.paused ? false : state.autoOrbit);
     },
-    buildTelemetry: ({ state, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, renderer, fpsSmoothed }) => {
       const physicsTel = computePulsarTelemetry(state);
       return {
         ...physicsTel,
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         rendererName: renderer ? renderer.rendererName : 'Unavailable',
@@ -89,7 +81,7 @@ async function bootstrap() {
         const active = getPresetById(ctx.state.presetId) || PRESETS[0];
         if (ctx.camera) applyCameraPoseCompat(ctx.camera, active.camera, instant ? 0 : 1.0);
         resetRendererAccumulationCompat(ctx.renderer, true);
-        if (instant && ctx.renderer && ctx.camera && !ctx.switchingBackend) {
+        if (instant && ctx.renderer && ctx.camera) {
           ctx.renderImmediate({ dt: 0, isMotion: false });
         }
         ctx.pushTelemetry();

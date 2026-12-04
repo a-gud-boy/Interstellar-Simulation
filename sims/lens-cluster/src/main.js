@@ -5,8 +5,7 @@
 import { PRESETS, DEFAULT_STATE, createInitialState, getPresetById } from './engine/Presets.js';
 import { LensClusterCamera } from './engine/CameraController.js';
 import { computeLensTelemetry } from './engine/Physics.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import {
   createSimApp,
@@ -26,20 +25,14 @@ async function bootstrap() {
     simId: 'lens-cluster',
     logPrefix: '[LensCluster]',
     canvasId: 'lens-cluster-canvas',
-    canvasAriaLabel: 'Interactive gravitational lensing, Einstein rings, caustics, and galaxy cluster simulation',
-    storageKey: 'lens-cluster-sim.backend',
     screenshotPrefix: 'lens-cluster',
     presetFlightSec: 1.05,
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU & baking 3D volumetric X-ray ICM cluster gas…',
-      webgl2: 'Compiling analytical gravitational lens optics & caustic curves…',
-    },
-    WebGLRenderer,
-    WebGPURenderer,
+    loadingMessage: 'Initializing WebGPU & baking 3D volumetric X-ray ICM cluster gas…',
+    Renderer,
     createCamera: (canvas, camPreset, ctx) =>
       new LensClusterCamera(canvas, camPreset, {
         onResetRequest: () => ctx.handleAction('resetCamera'),
@@ -57,11 +50,10 @@ async function bootstrap() {
     updateCamera: (camera, dt, state) => {
       camera.update(dt, state.paused ? false : state.autoOrbit);
     },
-    buildTelemetry: ({ state, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, renderer, fpsSmoothed }) => {
       const physicsTel = computeLensTelemetry(state);
       return {
         ...physicsTel,
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         rendererName: renderer ? renderer.rendererName : 'Unavailable',
@@ -178,7 +170,7 @@ async function bootstrap() {
         ctx.state.sourceOrbitSpeed = active.params.sourceOrbitSpeed;
         ctx.hud?.syncState({ sourceX: ctx.state.sourceX, sourceY: ctx.state.sourceY });
         resetRendererAccumulationCompat(ctx.renderer, true);
-        if (instant && ctx.renderer && ctx.camera && !ctx.switchingBackend) {
+        if (instant && ctx.renderer && ctx.camera) {
           ctx.renderImmediate({ dt: 0, isMotion: false });
         }
         ctx.pushTelemetry();

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * parity-diff.mjs — Zero-dependency Cross-Backend Visual Parity Diffing Suite
- * (WebGL2 vs WebGPU, and optionally Native Rust Desktop wgpu `--export-parity`).
+ * parity-diff.mjs — Zero-dependency Cross-Platform Visual Parity Diffing Suite
+ * (WebGPU Browser vs Native Rust Desktop `wgpu` `--export-parity`).
  *
  * Exports:
  *  - decodePngRgba(buffer)         Pure-Node PNG parser (zlib inflateSync + filters 0..4)
@@ -15,7 +15,7 @@ import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startStaticServer } from '../shared/testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../shared/testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../shared/testing/chromeCdp.mjs';
 import { SIMULATORS, resolveSimByAlias } from '../shared/simRegistry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -281,7 +281,6 @@ function parseCliArgs(argv) {
     sims: ['blackhole', 'lens-cluster', 'tde'],
     width: 960,
     height: 540,
-    includeDesktop: false,
     outDir: null,
     psnrMin: 22.0,
     ssimMin: 0.85,
@@ -294,7 +293,6 @@ function parseCliArgs(argv) {
       else out.sims = raw.split(',').map((s) => resolveSimByAlias(s.trim())?.id || s.trim());
     } else if (a === '--width' && argv[i + 1]) out.width = Number(argv[++i]) || 960;
     else if (a === '--height' && argv[i + 1]) out.height = Number(argv[++i]) || 540;
-    else if (a === '--include-desktop') out.includeDesktop = true;
     else if (a === '--out' && argv[i + 1]) out.outDir = path.resolve(argv[++i]);
     else if (a === '--psnr-min' && argv[i + 1]) out.psnrMin = Number(argv[++i]) || 22.0;
     else if (a === '--ssim-min' && argv[i + 1]) out.ssimMin = Number(argv[++i]) || 0.85;
@@ -302,8 +300,8 @@ function parseCliArgs(argv) {
   return out;
 }
 
-async function captureWebBackendPng(cdp, port, simMeta, backend, outPath) {
-  const url = `http://127.0.0.1:${port}/sims/${simMeta.id}/?backend=${backend}`;
+async function captureWebGPUPng(cdp, port, simMeta, outPath) {
+  const url = `http://127.0.0.1:${port}/sims/${simMeta.id}/`;
   await cdp.send('Page.navigate', { url });
 
   const deadline = Date.now() + 45000;
@@ -315,8 +313,6 @@ async function captureWebBackendPng(cdp, port, simMeta, backend, outPath) {
     const d = res.result?.value;
     if (
       d &&
-      d.backend === backend &&
-      !d.switchingBackend &&
       d.allShadersCompiled === true &&
       d.skyMapLoaded === true &&
       d.volumeBaked === true &&
@@ -341,7 +337,7 @@ async function captureWebBackendPng(cdp, port, simMeta, backend, outPath) {
   });
   const dataUrl = snapRes.result?.value;
   if (!dataUrl || typeof dataUrl !== 'string') {
-    throw new Error(`Failed capturing raw PNG for ${simMeta.id} on ${backend}`);
+    throw new Error(`Failed capturing raw PNG for ${simMeta.id} on WebGPU`);
   }
   const pngBuf = Buffer.from(dataUrl.split(',')[1], 'base64');
   fs.writeFileSync(outPath, pngBuf);
@@ -361,31 +357,25 @@ async function main() {
     throw new Error('No matching simulators for --sim');
   }
 
-  let desktopAvailable = false;
-  if (opts.includeDesktop) {
-    const deskDir = path.join(outDir, 'desktop');
-    const simList = simMetas.map((s) => s.id).join(',');
-    const binRelease = path.join(REPO_ROOT, 'desktop/target/release/interstellar-desktop');
-    const binDebug = path.join(REPO_ROOT, 'desktop/target/debug/interstellar-desktop');
-    const args = ['--export-parity', deskDir, '--sim', simList, '--width', String(opts.width), '--height', String(opts.height)];
-    if (fs.existsSync(binRelease)) {
-      execFileSync(binRelease, args, { stdio: 'inherit' });
-      desktopAvailable = true;
-    } else if (fs.existsSync(binDebug)) {
-      execFileSync(binDebug, args, { stdio: 'inherit' });
-      desktopAvailable = true;
-    } else {
-      execFileSync(
-        'cargo',
-        ['run', '--manifest-path', 'desktop/Cargo.toml', '--', ...args],
-        { cwd: REPO_ROOT, stdio: 'inherit' }
-      );
-      desktopAvailable = true;
-    }
+  const deskDir = path.join(outDir, 'desktop');
+  const simList = simMetas.map((s) => s.id).join(',');
+  const binRelease = path.join(REPO_ROOT, 'desktop/target/release/interstellar-desktop');
+  const binDebug = path.join(REPO_ROOT, 'desktop/target/debug/interstellar-desktop');
+  const args = ['--export-parity', deskDir, '--sim', simList, '--width', String(opts.width), '--height', String(opts.height)];
+  if (fs.existsSync(binRelease)) {
+    execFileSync(binRelease, args, { stdio: 'inherit' });
+  } else if (fs.existsSync(binDebug)) {
+    execFileSync(binDebug, args, { stdio: 'inherit' });
+  } else {
+    execFileSync(
+      'cargo',
+      ['run', '--manifest-path', 'desktop/Cargo.toml', '--', ...args],
+      { cwd: REPO_ROOT, stdio: 'inherit' }
+    );
   }
 
   const { server, port } = await startStaticServer({ preferredPort: 8796 });
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort: 9560 + Math.floor(Math.random() * 200),
     viewportW: opts.width,
     viewportH: opts.height,
@@ -406,54 +396,40 @@ async function main() {
     });
 
     for (const meta of simMetas) {
-      const glFile = path.join(outDir, `${meta.id}_webgl2.png`);
       const gpuFile = path.join(outDir, `${meta.id}_webgpu.png`);
-      const glImg = await captureWebBackendPng(cdp, port, meta, 'webgl2', glFile);
-      const gpuImg = await captureWebBackendPng(cdp, port, meta, 'webgpu', gpuFile);
+      const gpuImg = await captureWebGPUPng(cdp, port, meta, gpuFile);
 
-      const glResamp = resampleBilinear(glImg.data, glImg.width, glImg.height, gpuImg.width, gpuImg.height);
-      const glVsGpu = computeParityMetrics(glResamp, gpuImg.data, gpuImg.width, gpuImg.height);
-      const glPass =
-        (glVsGpu.psnr === Infinity || glVsGpu.psnr >= opts.psnrMin) && glVsGpu.ssim >= opts.ssimMin;
-      if (!glPass) failed++;
-
-      let deskVsGpu = null;
-      if (desktopAvailable) {
-        const deskFile = path.join(outDir, 'desktop', `${meta.id}.png`);
-        if (fs.existsSync(deskFile)) {
-          const deskImg = decodePngRgba(fs.readFileSync(deskFile));
-          const deskResamp = resampleBilinear(
-            deskImg.data,
-            deskImg.width,
-            deskImg.height,
-            gpuImg.width,
-            gpuImg.height
-          );
-          deskVsGpu = computeParityMetrics(deskResamp, gpuImg.data, gpuImg.width, gpuImg.height);
-          const deskPass =
-            (deskVsGpu.psnr === Infinity || deskVsGpu.psnr >= opts.psnrMin) &&
-            deskVsGpu.ssim >= opts.ssimMin;
-          if (!deskPass) failed++;
-        }
+      const deskFile = path.join(outDir, 'desktop', `${meta.id}.png`);
+      if (!fs.existsSync(deskFile)) {
+        throw new Error(`Missing desktop parity PNG: ${deskFile}`);
       }
+      const deskImg = decodePngRgba(fs.readFileSync(deskFile));
+      const deskResamp = resampleBilinear(
+        deskImg.data,
+        deskImg.width,
+        deskImg.height,
+        gpuImg.width,
+        gpuImg.height
+      );
+      const desktopVsWebgpu = computeParityMetrics(deskResamp, gpuImg.data, gpuImg.width, gpuImg.height);
+      const pass =
+        (desktopVsWebgpu.psnr === Infinity || desktopVsWebgpu.psnr >= opts.psnrMin) &&
+        desktopVsWebgpu.ssim >= opts.ssimMin;
+      if (!pass) failed++;
 
       rows.push({
         simId: meta.id,
         resolution: `${gpuImg.width}x${gpuImg.height}`,
-        webgl2VsWebgpu: glVsGpu,
-        ...(deskVsGpu ? { desktopVsWebgpu: deskVsGpu } : {}),
-        pass: glPass && (!deskVsGpu || (deskVsGpu.psnr >= opts.psnrMin && deskVsGpu.ssim >= opts.ssimMin)),
+        desktopVsWebgpu,
+        pass,
       });
     }
 
-    console.log('\n=== CROSS-BACKEND VISUAL PARITY REPORT ===');
+    console.log('\n=== WEBGPU VS NATIVE DESKTOP VISUAL PARITY REPORT ===');
     for (const r of rows) {
-      const w = r.webgl2VsWebgpu;
-      const d = r.desktopVsWebgpu
-        ? ` | Desktop vs WebGPU: PSNR=${r.desktopVsWebgpu.psnr}dB SSIM=${r.desktopVsWebgpu.ssim} MAE=${r.desktopVsWebgpu.mae}`
-        : '';
+      const d = r.desktopVsWebgpu;
       console.log(
-        `  [${r.pass ? 'PASS' : 'FAIL'}] ${r.simId.padEnd(13)} (${r.resolution}) WebGL2 vs WebGPU: PSNR=${w.psnr}dB SSIM=${w.ssim} MAE=${w.mae}${d}`
+        `  [${r.pass ? 'PASS' : 'FAIL'}] ${r.simId.padEnd(13)} (${r.resolution}) Desktop vs WebGPU: PSNR=${d.psnr}dB SSIM=${d.ssim} MAE=${d.mae}`
       );
     }
 

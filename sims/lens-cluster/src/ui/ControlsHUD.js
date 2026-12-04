@@ -3,6 +3,8 @@
  * and collapsible Lens Potential & Deep-Field Controls drawer.
  */
 
+import { renderWebGPUErrorOverlay } from '../../../../shared/engine/SimAppShell.js';
+
 const CONTROL_SECTIONS = [
   {
     id: 'lens',
@@ -226,16 +228,6 @@ const CONTROL_SECTIONS = [
           { value: 1.0, label: '1.0×' },
         ],
       },
-      {
-        type: 'segmented',
-        key: 'backend',
-        label: 'Rendering Backend',
-        options: [
-          { value: 'webgl2', label: 'WebGL2' },
-          { value: 'webgpu', label: 'WebGPU' },
-        ],
-        statusNoteId: 'backend-status-note',
-      },
     ],
   },
 ];
@@ -264,6 +256,7 @@ function setTextIfChanged(el, cache, key, nextText) {
   cache[key] = nextText;
   el.textContent = nextText;
 }
+
 
 export function createHUD({
   state = {},
@@ -305,8 +298,7 @@ export function createHUD({
 
   const loadingIndicator = document.getElementById('loading-indicator');
   const loadingMessage = document.getElementById('loading-message');
-  const errorNotice = document.getElementById('webgl-error');
-  const errorMessage = document.getElementById('webgl-error-message');
+  const errorNotice = document.getElementById('webgpu-error');
 
   const controlBindings = new Map();
   const presetButtons = new Map();
@@ -670,7 +662,7 @@ export function createHUD({
 
     const fps = diagArg?.fps ?? tel?.fps;
     const samples = diagArg?.samples ?? tel?.samples;
-    const rendererName = diagArg?.gpuRenderer ?? diagArg?.webglRenderer ?? tel?.rendererName;
+    const rendererName = diagArg?.gpuRenderer ?? tel?.rendererName;
 
     if (Number.isFinite(muTot)) {
       const magStr = muTot >= 100 ? `${Math.round(muTot)}×` : `${muTot.toFixed(1)}×`;
@@ -749,13 +741,8 @@ export function createHUD({
     }
   }
 
-  function setError(message) {
-    if (!message) {
-      errorNotice.hidden = true;
-      return;
-    }
-    errorMessage.textContent = String(message);
-    errorNotice.hidden = false;
+  function setError(error) {
+    renderWebGPUErrorOverlay(errorNotice, error);
   }
 
   controlsToggle.addEventListener('click', () => {
@@ -798,26 +785,6 @@ export function createHUD({
   }
   btnRestoreHud.addEventListener('click', () => onAction('toggleHud'));
 
-  function setBackendState({ backend, busy = false, statusNote = '' } = {}) {
-    const binding = controlBindings.get('backend');
-    if (!binding) return;
-    if (backend) {
-      binding.set(backend);
-    }
-    if (typeof binding.setDisabled === 'function') {
-      binding.setDisabled(Boolean(busy));
-    }
-    if (binding.statusEl) {
-      const note = String(statusNote || '').trim();
-      if (note) {
-        binding.statusEl.textContent = note;
-        binding.statusEl.hidden = false;
-      } else {
-        binding.statusEl.textContent = '';
-        binding.statusEl.hidden = true;
-      }
-    }
-  }
 
   buildControls();
   buildPresets();
@@ -832,7 +799,6 @@ export function createHUD({
     updateTelemetry,
     setActivePreset,
     setSkyStatus,
-    setBackendState,
     toggleHud,
     setLoading,
     setError,

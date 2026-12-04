@@ -4,7 +4,7 @@
  *  - Verifies JS syntax (`node --check`) across all `shared/` and `scripts/` modules
  *  - Verifies `simRegistry.js` uniqueness, directories, and alias resolution
  *  - Enforces single canonical `shared/assets/milkyway_4k.jpg` (no stray duplicate copies)
- *  - Validates dual-backend `physicalLuts.js`, `skyLoader.js`, `common.*`, and `post.*` profiles
+ *  - Validates WebGPU `physicalLuts.js`, `skyLoader.js`, `common.wgsl.js`, and `post.wgsl.js` profiles
  *  - Verifies all 9 simulator `index.html` files link `../../shared/ui/base.css` and declare canonical `data-current-sim`
  */
 
@@ -149,39 +149,52 @@ assert(
 for (const sim of SIMULATORS) {
   const html = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'index.html'), 'utf8');
   const mainJs = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/main.js'), 'utf8');
-  const glJs = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/WebGLRenderer.js'), 'utf8');
-  const gpuJs = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/WebGPURenderer.js'), 'utf8');
+  const rendererJs = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/Renderer.js'), 'utf8');
   const camJs = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/CameraController.js'), 'utf8');
   const ffQaJs = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'tests/firefox_qa.mjs'), 'utf8');
   const ok =
     html.includes('../../shared/ui/base.css') &&
     html.includes('class="sim-canvas"') &&
+    html.includes('id="webgpu-error"') &&
     html.includes(`data-current-sim="${sim.id}"`) &&
     !html.includes('sim-switch-link') &&
     mainJs.includes('../../../shared/engine/SimAppShell.js') &&
-    glJs.includes('../../../../shared/engine/SharedWebGLPostPipeline.js') &&
-    gpuJs.includes('../../../../shared/engine/SharedWebGPUPostPipeline.js') &&
+    rendererJs.includes('../../../../shared/engine/SharedPostPipeline.js') &&
     camJs.includes('../../../../shared/engine/BaseCamera.js') &&
     ffQaJs.includes('../../../shared/testing/firefoxQaRunner.mjs');
   assert(
     ok,
-    `${sim.dir} cleanly wired to base.css, SimAppShell, SharedWeb{GL,GPU}PostPipeline, BaseCamera, and firefoxQaRunner`
+    `${sim.dir} cleanly wired to base.css, SimAppShell, SharedPostPipeline, BaseCamera, and firefoxQaRunner`
   );
 
   const engineDir = path.join(REPO_ROOT, sim.dir, 'src/engine');
-  const expectedEngine = ['CameraController.js', 'Physics.js', 'Presets.js', 'WebGLRenderer.js', 'WebGPURenderer.js'];
+  const expectedEngine = ['CameraController.js', 'Physics.js', 'Presets.js', 'Renderer.js'];
   const actualEngine = fs.readdirSync(engineDir).filter((f) => f.endsWith('.js')).sort();
   assert(
     JSON.stringify(actualEngine) === JSON.stringify(expectedEngine),
-    `${sim.dir}/src/engine has canonical 5-file layout (${actualEngine.join(', ')})`
+    `${sim.dir}/src/engine has canonical 4-file layout (${actualEngine.join(', ')})`
   );
 }
 
+const legacyWebglFiles = collectFiles(
+  REPO_ROOT,
+  (_f, name) =>
+    name === 'WebGLRenderer.js' ||
+    name === 'SharedWebGLPostPipeline.js' ||
+    name.endsWith('.frag.js') ||
+    name.endsWith('.glsl.js')
+);
+assert(
+  legacyWebglFiles.length === 0,
+  'Zero legacy WebGL2/GLSL renderer or shader files remain in repository',
+  legacyWebglFiles.join(', ')
+);
+
 console.log('\n=== 3b. Shared Engine & Testing Export Contracts ===');
 const baseCamMod = await import(path.join(REPO_ROOT, 'shared/engine/BaseCamera.js'));
-const glPostMod = await import(path.join(REPO_ROOT, 'shared/engine/SharedWebGLPostPipeline.js'));
-const gpuPostMod = await import(path.join(REPO_ROOT, 'shared/engine/SharedWebGPUPostPipeline.js'));
+const postPipeMod = await import(path.join(REPO_ROOT, 'shared/engine/SharedPostPipeline.js'));
 const appShellMod = await import(path.join(REPO_ROOT, 'shared/engine/SimAppShell.js'));
+const cdpMod = await import(path.join(REPO_ROOT, 'shared/testing/chromeCdp.mjs'));
 const ffRunnerMod = await import(path.join(REPO_ROOT, 'shared/testing/firefoxQaRunner.mjs'));
 
 assert(
@@ -197,12 +210,13 @@ assert(
     typeof baseCamMod.wrapAngleDelta === 'function' &&
     typeof baseCamMod.easeOutCubic === 'function' &&
     typeof baseCamMod.easeInOutCubic === 'function' &&
-    typeof glPostMod.SharedWebGLPostPipeline === 'function' &&
-    typeof glPostMod.detectWebGLHdrFormats === 'function' &&
-    typeof gpuPostMod.SharedWebGPUPostPipeline === 'function' &&
+    typeof postPipeMod.SharedPostPipeline === 'function' &&
     typeof appShellMod.createSimApp === 'function' &&
+    typeof appShellMod.buildWebGPUErrorDiagnostic === 'function' &&
+    typeof appShellMod.renderWebGPUErrorOverlay === 'function' &&
+    typeof cdpMod.launchChromeCDP === 'function' &&
     typeof ffRunnerMod.runSimFirefoxQA === 'function',
-  'shared/engine/*.js and shared/testing/firefoxQaRunner.mjs export all required APIs'
+  'shared/engine/*.js and shared/testing/*.mjs export all required WebGPU APIs'
 );
 
 // Verify zero-alloc BaseCamera helpers match allocating counterparts and cache canvas rects
@@ -252,44 +266,17 @@ assert(
   );
 }
 
-// Verify detectWebGLHdrFormats splits hdrSpec (R11F_G11F_B10F) and taaSpec (RGBA16F)
+// Verify buildWebGPUErrorDiagnostic classifies NO_NAVIGATOR_GPU, NO_ADAPTER, and DEVICE_LOST
 {
-  let probeInternalFmt = 0;
-  const mockHdrGl = {
-    RGBA16F: 0x881a,
-    R11F_G11F_B10F: 0x8c3a,
-    RGBA8: 0x8058,
-    RGBA: 0x1908,
-    RGB: 0x1907,
-    HALF_FLOAT: 0x140b,
-    UNSIGNED_BYTE: 0x1401,
-    TEXTURE_2D: 0x0de1,
-    TEXTURE_MIN_FILTER: 0x2801,
-    TEXTURE_MAG_FILTER: 0x2800,
-    TEXTURE_WRAP_S: 0x2802,
-    TEXTURE_WRAP_T: 0x2803,
-    LINEAR: 0x2601,
-    CLAMP_TO_EDGE: 0x812f,
-    FRAMEBUFFER: 0x8d40,
-    COLOR_ATTACHMENT0: 0x8ce0,
-    FRAMEBUFFER_COMPLETE: 0x8cd5,
-    createFramebuffer: () => ({}),
-    createTexture: () => ({}),
-    bindTexture: () => {},
-    texParameteri: () => {},
-    texImage2D: (_t, _l, internalFormat) => {
-      probeInternalFmt = internalFormat;
-    },
-    bindFramebuffer: () => {},
-    framebufferTexture2D: () => {},
-    checkFramebufferStatus: () => (probeInternalFmt ? 0x8cd5 : 0),
-    deleteTexture: () => {},
-    deleteFramebuffer: () => {},
-  };
-  const fmts = glPostMod.detectWebGLHdrFormats(mockHdrGl, true, true);
+  const dMissing = appShellMod.buildWebGPUErrorDiagnostic(Object.assign(new Error('missing'), { code: 'NO_NAVIGATOR_GPU' }));
+  const dAdapter = appShellMod.buildWebGPUErrorDiagnostic(Object.assign(new Error('No adapter'), { code: 'NO_ADAPTER' }));
+  const dLost = appShellMod.buildWebGPUErrorDiagnostic('lost', { isDeviceLost: true, lostReason: 'destroyed' });
   assert(
-    fmts.hdrSpec?.name === 'R11F_G11F_B10F' && fmts.taaSpec?.name === 'RGBA16F',
-    'detectWebGLHdrFormats selects hybrid R11F_G11F_B10F HDR + RGBA16F TAA targets'
+    dMissing.code === 'NO_NAVIGATOR_GPU' &&
+      dMissing.hints.length >= 2 &&
+      dAdapter.code === 'NO_ADAPTER' &&
+      dLost.code === 'DEVICE_LOST',
+    'buildWebGPUErrorDiagnostic produces structured hints for missing WebGPU, null adapter, and device lost'
   );
 }
 
@@ -308,30 +295,11 @@ assert(
   'All CameraController.js eliminate getBoundingClientRect reflows & SimAppShell uses O(1) fpsRing + perf toggles'
 );
 
-const sharedGlPostSrc = fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/SharedWebGLPostPipeline.js'), 'utf8');
-const postGlslAll = Object.values((await import(path.join(REPO_ROOT, 'shared/shaders/post.glsl.js'))).createPostShadersGLSL('default')).join('\n');
-const postGlUniforms = [];
-{
-  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?\w+\s+(\w+)\s*(?:\[[^\]]*\])?\s*;/g;
-  let m;
-  while ((m = re.exec(postGlslAll)) !== null) {
-    if (!postGlUniforms.includes(m[1])) postGlUniforms.push(m[1]);
-  }
-}
-const unboundSharedGlPost = postGlUniforms.filter((u) => !sharedGlPostSrc.includes(u));
-assert(
-  postGlUniforms.length > 0 && unboundSharedGlPost.length === 0,
-  'shared/engine/SharedWebGLPostPipeline.js binds all uniforms declared in shared/shaders/post.glsl.js',
-  `bound=${postGlUniforms.length}, missing=[${unboundSharedGlPost.join(',')}]`
-);
-
-console.log('\n=== 4. Shared Dual-Backend Assets & Post Optics Profile Parity ===');
+console.log('\n=== 4. Shared WebGPU Assets & Post Optics Profiles ===');
 const lutsMod = await import(path.join(REPO_ROOT, 'shared/assets/physicalLuts.js'));
 const skyMod = await import(path.join(REPO_ROOT, 'shared/assets/skyLoader.js'));
-const commonGlsl = await import(path.join(REPO_ROOT, 'shared/shaders/common.glsl.js'));
 const commonWgsl = await import(path.join(REPO_ROOT, 'shared/shaders/common.wgsl.js'));
 const { POST_OPTICS_PROFILES } = await import(path.join(REPO_ROOT, 'shared/shaders/postConfig.js'));
-const postGlslMod = await import(path.join(REPO_ROOT, 'shared/shaders/post.glsl.js'));
 const postWgslMod = await import(path.join(REPO_ROOT, 'shared/shaders/post.wgsl.js'));
 
 globalThis.GPUTextureUsage = globalThis.GPUTextureUsage || {
@@ -346,26 +314,6 @@ const mockDevice = {
     writeTexture: (dst, _data, _layout, size) => {
       gpuCalls.push({ desc: dst.texture.desc, size });
     },
-  },
-};
-const glCalls = [];
-const mockGl = {
-  TEXTURE_2D: 0x0de1, RGBA16F: 0x881a, RGBA8: 0x8058, RGBA: 0x1908,
-  HALF_FLOAT: 0x140b, UNSIGNED_BYTE: 0x1401, TEXTURE_MIN_FILTER: 0x2801,
-  TEXTURE_MAG_FILTER: 0x2800, TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803,
-  NEAREST: 0x2600, LINEAR: 0x2601, LINEAR_MIPMAP_LINEAR: 0x2703,
-  REPEAT: 0x2901, CLAMP_TO_EDGE: 0x812f, UNPACK_FLIP_Y_WEBGL: 0x9240,
-  NO_ERROR: 0,
-  createTexture: () => ({ id: 'mockGlTex' }),
-  bindTexture: () => {},
-  texParameteri: () => {},
-  texParameterf: () => {},
-  pixelStorei: () => {},
-  getExtension: () => null,
-  getError: () => 0,
-  generateMipmap: () => {},
-  texImage2D: (_t, _l, internalFormat, width, height, _b, _f, _type, data) => {
-    glCalls.push({ internalFormat, width, height, len: data?.length });
   },
 };
 
@@ -387,30 +335,22 @@ assert(
 );
 
 const gpuBb = lutsMod.createBlackbodyLUT(mockDevice, 512);
-const glBb = lutsMod.createBlackbodyLUT(mockGl, 512);
 const gpuBn = lutsMod.createBlueNoiseLUT(mockDevice, 128);
-const glBn = lutsMod.createBlueNoiseLUT(mockGl, 128);
-const phGpu = skyMod.createPlaceholderSkyTextureWebGPU(mockDevice);
-const phGl = skyMod.createPlaceholderSkyTextureWebGL(mockGl);
-const texAGpu = skyMod.createProceduralSkyTextureWebGPU(mockDevice, null, 64, 32);
-const texBGpu = skyMod.createExoticNebulaTextureBWebGPU(mockDevice, null, 64, 32);
-const texAGl = skyMod.createProceduralSkyTextureWebGL(mockGl, 64, 32);
-const texBGl = skyMod.createExoticNebulaTextureBWebGL(mockGl, 64, 32);
+const phGpu = skyMod.createPlaceholderSkyTexture(mockDevice);
+const texAGpu = skyMod.createProceduralSkyTexture(mockDevice, null, 64, 32);
+const texBGpu = skyMod.createExoticNebulaTextureB(mockDevice, null, 64, 32);
 
 assert(
-  Boolean(gpuBb && glBb && gpuBn && glBn && phGpu && phGl && texAGpu && texBGpu && texAGl && texBGl) &&
+  Boolean(gpuBb && gpuBn && phGpu && texAGpu && texBGpu) &&
     gpuCalls.length === 5 &&
-    glCalls.length === 5 &&
     skyMod.DEFAULT_SKY_URL.endsWith('/shared/assets/milkyway_4k.jpg'),
-  'physicalLuts.js and skyLoader.js support placeholders + single- and dual-universe WebGL2 + WebGPU uploads'
+  'physicalLuts.js and skyLoader.js support placeholders + single- and dual-universe WebGPU uploads'
 );
 
 const forbiddenGlsl = /\b(isnan|isinf|inversesqrt|dFdx|dFdy|gl_FragCoord|gl_VertexID|texelFetch|textureGrad)\s*\(/;
 for (const profileName of Object.keys(POST_OPTICS_PROFILES)) {
   const p = POST_OPTICS_PROFILES[profileName];
-  const gl = postGlslMod.createPostShadersGLSL(profileName);
   const wg = postWgslMod.createPostShadersWGSL(profileName);
-  const glOk = Object.values(gl).every((s) => s.includes('#version 300 es'));
   const wgOk = Object.values(wg).every((s) => s.includes('@fragment') && !forbiddenGlsl.test(s));
   const profileOk =
     Array.isArray(p.coreTint) &&
@@ -423,35 +363,26 @@ for (const profileName of Object.keys(POST_OPTICS_PROFILES)) {
     Number.isFinite(p.fringeMix) &&
     Number.isFinite(p.bloomGain) &&
     Number.isFinite(p.anamorphicGain);
-  const uniformParityOk =
-    gl.ANAMORPHIC_FRAG.includes('uniform vec4 uTintInnerEdge;') &&
-    gl.ANAMORPHIC_FRAG.includes('uniform vec4 uTintOuterMix;') &&
+  const uniformOk =
     wg.ANAMORPHIC_WGSL.includes('tint_inner_edge') &&
     wg.ANAMORPHIC_WGSL.includes('tint_outer_mix') &&
-    gl.COMPOSITE_FRAG.includes('uniform float uBloomGain;') &&
-    gl.COMPOSITE_FRAG.includes('uniform float uAnamorphicGain;') &&
     wg.COMPOSITE_WGSL.includes('weights_pad') &&
     wg.COMPOSITE_WGSL.includes('u.weights_pad.x') &&
     wg.COMPOSITE_WGSL.includes('u.weights_pad.y');
   assert(
-    glOk && wgOk && profileOk && uniformParityOk,
-    `Post shader profile '${profileName}' passes GLSL <-> WGSL uniform parity`
+    wgOk && profileOk && uniformOk,
+    `Post shader profile '${profileName}' passes WGSL uniform & syntax contract`
   );
 }
 
-const postGlDefault = postGlslMod.createPostShadersGLSL('default');
 const postWgDefault = postWgslMod.createPostShadersWGSL('default');
 const postContractOk =
-  !postGlslAll.includes('exp(-abs(float(i))') &&
-  !postGlDefault.ANAMORPHIC_FRAG.includes('exp(') &&
   !postWgDefault.ANAMORPHIC_WGSL.includes('exp(') &&
-  postGlDefault.COMPOSITE_FRAG.includes('r2 > 0.04') &&
   postWgDefault.COMPOSITE_WGSL.includes('r2 > 0.04') &&
-  !postGlDefault.BLOOM_DOWNSAMPLE_FRAG.includes('isBadFloat') &&
   !postWgDefault.BLOOM_DOWNSAMPLE_WGSL.includes('isBadFloat');
 assert(
   postContractOk,
-  'Phase P2 post shaders eliminate anamorphic exp(), guard composite CA (r2 > 0.04), and drop redundant downsample NaN guards'
+  'Post WGSL shaders eliminate anamorphic exp(), guard composite CA (r2 > 0.04), and drop redundant downsample NaN guards'
 );
 
 const expectedGradTable = [
@@ -469,19 +400,14 @@ const gradMaskOk = expectedGradTable.every(([ex, ey, ez], idx) => {
 });
 
 assert(
-  commonGlsl.FULLSCREEN_VERT.includes('#version 300 es') &&
-    commonGlsl.NOISE_BAKE_FRAG.includes('#version 300 es') &&
-    commonGlsl.NOISE_BAKE_FRAG.includes('0x52552222u') &&
-    commonGlsl.SKY_BAKE_FRAG.includes('#version 300 es') &&
-    commonGlsl.SKY_BAKE_FRAG.includes('uniform int uUniverse;') &&
-    commonWgsl.MIPMAP_WGSL.includes('@fragment') &&
+  commonWgsl.MIPMAP_WGSL.includes('@fragment') &&
     commonWgsl.NOISE_BAKE_COMPUTE_WGSL.includes('@compute') &&
     commonWgsl.NOISE_BAKE_COMPUTE_WGSL.includes('0x52552222u') &&
     commonWgsl.SKY_BAKE_WGSL.includes('@fragment') &&
     !forbiddenGlsl.test(commonWgsl.NOISE_BAKE_COMPUTE_WGSL) &&
     !forbiddenGlsl.test(commonWgsl.SKY_BAKE_WGSL) &&
     gradMaskOk,
-  'Shared common.glsl.js & common.wgsl.js shader contracts + branchless grad masks valid'
+  'Shared common.wgsl.js shader contracts + branchless grad masks valid'
 );
 
 console.log('\n=== 5. Observatory Homepage Contract, Catalog & Preview Assets ===');
@@ -658,7 +584,7 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
   });
   assert(
     typeof helpMod.createHelpMenu === 'function' &&
-      helpMod.HELP_VERSION_LABEL === '0.1.4.5 beta' &&
+      helpMod.HELP_VERSION_LABEL === '0.1.5.0 beta' &&
       allSimsHaveHelpProfile,
     `helpMenu.js exports createHelpMenu & covers all ${SIMULATORS.length} simulators in SIM_HELP_PROFILES`
   );
@@ -666,7 +592,6 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
 
 {
   const shareUrl = urlStateMod.buildShareableUrl('https://example.org/sims/blackhole/', {
-    backend: 'webgpu',
     presetId: 'millers',
     tourOpen: true,
     cameraState: { azimuthDeg: 42.125, elevationDeg: -6.5, moved: true, azimuthVel: 1.2 },
@@ -678,7 +603,7 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
   const malformed = urlStateMod.parseUrlState('?preset=gargantua', '#s=%%%invalid%%%');
   assert(
     restored.hasState &&
-      restored.backend === 'webgpu' &&
+      !parsedUrl.searchParams.has('backend') &&
       restored.presetId === 'millers' &&
       restored.tour === true &&
       restored.camera?.azimuthDeg === 42.125 &&
@@ -790,18 +715,12 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
 
 {
   const allRenderersSupportMaxDpr = SIMULATORS.every((sim) => {
-    const gl = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/WebGLRenderer.js'), 'utf8');
-    const gpu = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/WebGPURenderer.js'), 'utf8');
-    return (
-      gl.includes('this.maxDpr = MAX_DPR') &&
-      gl.includes('maxDpr = this.maxDpr') &&
-      gpu.includes('this.maxDpr = MAX_DPR') &&
-      gpu.includes('maxDpr = this.maxDpr')
-    );
+    const gpu = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/Renderer.js'), 'utf8');
+    return gpu.includes('this.maxDpr = MAX_DPR') && gpu.includes('maxDpr = this.maxDpr');
   });
   assert(
     allRenderersSupportMaxDpr,
-    `All ${SIMULATORS.length * 2} WebGL2 & WebGPU renderers accept and track dynamic maxDpr in resize()`
+    `All ${SIMULATORS.length} WebGPU Renderer.js modules accept and track dynamic maxDpr in resize()`
   );
 }
 
@@ -831,29 +750,23 @@ const parityMod = await import(path.join(REPO_ROOT, 'scripts/parity-diff.mjs'));
 }
 
 {
-  const glProf = gpuProfilerMod.createWebGLPassProfiler(null);
-  glProf.setEnabled(true);
-  glProf.beginFrame();
-  glProf.beginPass(null, 'raymarch');
-  glProf.endPass(null);
-  glProf.beginPass(null, 'composite');
-  glProf.endPass(null);
-  glProf.endFrame();
-  const glMetrics = glProf.getMetrics();
-  glProf.dispose();
+  const prof = gpuProfilerMod.createPassProfiler(null);
+  prof.setEnabled(true);
+  prof.beginFrame();
+  prof.endFrame(null);
+  const metrics = prof.getMetrics();
+  prof.dispose();
 
   const allExposeProfiler = SIMULATORS.every((sim) => {
-    const gl = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/WebGLRenderer.js'), 'utf8');
-    const gpu = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/WebGPURenderer.js'), 'utf8');
-    return gl.includes('getProfilerMetrics') && gpu.includes('getProfilerMetrics');
+    const gpu = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/Renderer.js'), 'utf8');
+    return gpu.includes('getProfilerMetrics');
   });
   assert(
-    glMetrics.backend === 'webgl2' &&
-      glMetrics.hardwareSupported === false &&
-      glMetrics.history.length === 1 &&
-      typeof gpuProfilerMod.createWebGPUPassProfiler === 'function' &&
+    metrics.hardwareSupported === false &&
+      metrics.history.length === 1 &&
+      typeof gpuProfilerMod.createPassProfiler === 'function' &&
       allExposeProfiler,
-    `gpuProfiler.js CPU fallback + rolling history work and all ${SIMULATORS.length * 2} renderers expose getProfilerMetrics()`
+    `gpuProfiler.js CPU fallback + rolling history work and all ${SIMULATORS.length} Renderer.js expose getProfilerMetrics()`
   );
 }
 

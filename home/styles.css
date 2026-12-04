@@ -340,69 +340,66 @@ html[data-lg-refract="svg"] .obs-header.is-scrolled .header-inner {
   transform: translateY(-1px);
 }
 
-.backend-seg {
-  display: inline-flex;
+/* ── Subtle WebGPU Compatibility Banner ─────────────────────────────────── */
+.webgpu-compat-banner {
+  position: fixed;
+  inset-block-start: 74px;
+  inset-inline: 16px;
+  z-index: 35;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.webgpu-compat-banner[hidden] {
+  display: none;
+}
+
+.webgpu-compat-inner {
+  pointer-events: auto;
+  display: flex;
   align-items: center;
-  padding: 3px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--lg-border);
-  background: var(--lg-fill-pill);
-  backdrop-filter: blur(18px) saturate(180%) brightness(1.08);
-  -webkit-backdrop-filter: blur(18px) saturate(180%) brightness(1.08);
-  box-shadow:
-    0 6px 18px rgba(0, 0, 0, 0.34),
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.3),
-    inset 0 -1px 0.5px rgba(255, 255, 255, 0.08);
-  gap: 2px;
-}
-
-.backend-btn {
-  height: 28px;
-  padding: 0 13px;
-  border-radius: var(--radius-pill);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--obs-text-secondary);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    color 160ms var(--ease-out),
-    background 160ms var(--ease-out),
-    border-color 160ms var(--ease-out),
-    box-shadow 160ms var(--ease-out);
-}
-
-.backend-btn:hover {
+  justify-content: space-between;
+  gap: 14px;
+  max-width: 780px;
+  padding: 10px 14px 10px 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  background: rgba(16, 19, 28, 0.86);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   color: var(--obs-text);
+  font-size: var(--text-sm);
+  line-height: 1.45;
 }
 
-.backend-btn.is-active[data-backend="webgl2"] {
-  background: linear-gradient(
-    180deg,
-    rgba(var(--active-accent-rgb), 0.32) 0%,
-    rgba(var(--active-accent-rgb), 0.14) 100%
-  );
-  border-color: rgba(var(--active-accent-rgb), 0.58);
-  color: var(--active-accent-bright);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.42),
-    0 2px 10px rgba(var(--active-accent-rgb), 0.22);
+.webgpu-compat-copy strong {
+  color: #fde68a;
+  margin-inline-end: 6px;
 }
 
-.backend-btn.is-active[data-backend="webgpu"] {
-  background: linear-gradient(
-    180deg,
-    rgba(56, 189, 248, 0.32) 0%,
-    rgba(56, 189, 248, 0.14) 100%
-  );
-  border-color: rgba(125, 211, 252, 0.62);
-  color: #bae6fd;
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.46),
-    0 2px 10px rgba(56, 189, 248, 0.26);
+.webgpu-compat-copy a {
+  color: #93c5fd;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.webgpu-compat-dismiss {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--obs-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.webgpu-compat-dismiss:hover {
+  color: var(--obs-text);
+  background: rgba(255, 255, 255, 0.14);
 }
 
 /* ── Opening Full-Bleed Cosmic Stage ────────────────────────────────────── */
@@ -1582,10 +1579,6 @@ dialog.obs-dialog::backdrop {
     padding: 0 11px;
   }
 
-  .backend-btn {
-    padding: 0 10px;
-  }
-
   .hero-inner {
     padding-top: 84px;
     padding-bottom: 20px;
@@ -1682,11 +1675,6 @@ dialog.obs-dialog::backdrop {
     display: none;
   }
 
-  .backend-btn {
-    padding: 0 8px;
-    font-size: 0.8125rem;
-  }
-
   .controls-table th,
   .controls-table td {
     padding: 9px 8px 9px 0;
@@ -1703,7 +1691,7 @@ dialog.obs-dialog::backdrop {
 @media (prefers-reduced-transparency: reduce) {
   .obs-header.is-scrolled .header-inner,
   .header-btn,
-  .backend-seg,
+  .webgpu-compat-inner,
   .stage-rail,
   .filter-bar,
   .sim-card,
@@ -1724,7 +1712,6 @@ dialog.obs-dialog::backdrop {
   .obs-header,
   .header-inner,
   .header-btn,
-  .backend-btn,
   .stage-bg-img,
   .hero-accent-wash,
   .cta-launch,

@@ -16,8 +16,8 @@ await runSimFirefoxQA({
   switchCamera: { distance: 7.5, pivot: [0.2, -0.1, 0.2], azimuthDeg: 52.0, elevationDeg: 24.0, rollDeg: -5.0, fovDeg: 46.0 },
   roundTripPreset: 'magnetar',
   roundTripPngName: 'firefox_magnetar_webgpu.png',
-  roundTripLabel: 'Firefox live round-trip switch WebGL2 -> WebGPU (Magnetar preset) succeeded cleanly',
-  waitSamples: { initial: 6, afterGL: 6, roundTrip: 10, extra: 12 },
+  roundTripLabel: 'Firefox WebGPU preset render & PNG readback (Magnetar preset) succeeded cleanly',
+  waitSamples: { initial: 6, roundTrip: 10, extra: 12 },
   extraPresetStep: {
     stepKey: 'torusWebGPU',
     presetId: 'pwn_torus',

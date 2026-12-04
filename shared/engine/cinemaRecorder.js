@@ -173,7 +173,6 @@ export function createCinemaRecorder({
   getState,
   getCamera,
   getRenderer,
-  getBackend,
   getSimTime,
   setSimTime,
   stepSimulation,
@@ -334,7 +333,7 @@ export function createCinemaRecorder({
       if (entries.length > 0) {
         const manifest = {
           simId,
-          backend: getBackend?.() || 'webgl2',
+          renderer: 'webgpu',
           presetId: getState()?.presetId || 'custom',
           mode,
           fps,
@@ -350,7 +349,7 @@ export function createCinemaRecorder({
 
         const zipBytes = buildStoreZip(entries);
         const zipBlob = new Blob([zipBytes], { type: 'application/zip' });
-        const filename = `${screenshotPrefix}-${mode}-${getBackend?.() || 'webgl2'}-${getState()?.presetId || 'custom'}-${makeTimestamp()}.zip`;
+        const filename = `${screenshotPrefix}-${mode}-${getState()?.presetId || 'custom'}-${makeTimestamp()}.zip`;
         downloadBlob(zipBlob, filename);
         onToast(`Saved ${entries.length - 1} PNG frames → ${filename}`);
       }
@@ -403,7 +402,7 @@ export function createCinemaRecorder({
 
         if (chunks.length > 0) {
           const blob = new Blob(chunks, { type: mimeType });
-          const filename = `${screenshotPrefix}-${mode}-${getBackend?.() || 'webgl2'}-${getState()?.presetId || 'custom'}-${makeTimestamp()}.webm`;
+          const filename = `${screenshotPrefix}-${mode}-${getState()?.presetId || 'custom'}-${makeTimestamp()}.webm`;
           downloadBlob(blob, filename);
           onToast(`Saved WebM cinema clip → ${filename}`);
         }

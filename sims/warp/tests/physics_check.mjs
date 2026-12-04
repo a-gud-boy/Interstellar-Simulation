@@ -472,6 +472,7 @@ console.log('\n=== 5. Telemetry, Presets, Dual-Mode WarpCamera & Assets ===');
     'src/engine/Physics.js',
     'src/engine/Presets.js',
     'src/engine/CameraController.js',
+    'src/engine/Renderer.js',
   ];
   for (const rel of ownedJs) {
     try {
@@ -496,7 +497,7 @@ console.log('\n=== 5. Telemetry, Presets, Dual-Mode WarpCamera & Assets ===');
   const gpuLut = lutsMod.createBlackbodyLUT(mockDevice, 512);
   assert(
     Boolean(gpuLut?.texture && gpuUploaded?.size[0] === 512 && gpuUploaded?.desc.format === 'rgba16float'),
-    'physicalLuts.js dual-backend Planck LUT works for WebGPU'
+    'physicalLuts.js Planck LUT works for WebGPU'
   );
 }
 

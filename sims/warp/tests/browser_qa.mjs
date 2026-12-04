@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Alcubierre Warp Drive (Unified WebGL2 + WebGPU) — Automated Hardware NVIDIA Chrome QA & E2E Capture Suite
+ * Alcubierre Warp Drive (WebGPU) — Automated Hardware NVIDIA Chrome QA & E2E Capture Suite
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
@@ -18,9 +18,9 @@ const VIEWPORT_H = 810;
 async function main() {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
 
-  const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8784 });
+  const { server, port } = await startStaticServer({ preferredPort: 8784 });
   const debugPort = 9550 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: VIEWPORT_W,
     viewportH: VIEWPORT_H,
@@ -89,8 +89,7 @@ async function main() {
       );
     };
 
-    const waitForReadyBackend = async (
-      expectedBackend,
+    const waitForReady = async (
       globalVar = '__WARP_DRIVE__',
       expectedPath = '/sims/warp/',
       maxMs = 15000
@@ -105,8 +104,8 @@ async function main() {
         if (
           res?.path?.includes(expectedPath) &&
           res?.d &&
-          res.d.backend === expectedBackend &&
-          !res.d.switchingBackend &&
+          res.d.allShadersCompiled === true &&
+          res.d.volumeBaked === true &&
           res.d.skyMapLoaded === true
         ) {
           return res.d;
@@ -233,74 +232,30 @@ async function main() {
     };
 
     const baseUrl = `http://127.0.0.1:${port}/sims/warp/`;
-    console.log(`1. Navigating to default URL ${baseUrl} (expects WebGL2 default)...`);
+    console.log(`1. Navigating to ${baseUrl} (WebGPU)...`);
     await cdp.send('Page.navigate', { url: baseUrl });
 
-    const diagWebGLInit = await waitForReadyBackend('webgl2');
+    const diagWebGPU = await waitForReady();
     await waitFrames(30);
-    const liveFpsWebGL = await evalJS(`window.__WARP_DRIVE__.getTelemetry().fps`);
-    const pngBytesWebGL = await evalJS(`(async () => {
-      const b = await window.__WARP_DRIVE__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
 
     const drawerClosedInitially = await evalJS(`(() => {
       const drawer = document.getElementById('controls-drawer');
       return !!drawer && drawer.getAttribute('aria-hidden') === 'true' && drawer.inert === true && !drawer.classList.contains('is-open');
     })()`);
 
-    const s1 = await captureShot('01_webgl2_default_hud.png');
-    const statsWebGLInit = await analyzePng(s1.base64);
-    console.log('Captured 01_webgl2_default_hud.png', { liveFpsWebGL, meanLuma: statsWebGLInit.meanLuma, cyanPixels: statsWebGLInit.cyanPixels });
+    const s1 = await captureShot('01_default_hud_webgpu.png');
+    const statsInit = await analyzePng(s1.base64);
+    console.log('Captured 01_default_hud_webgpu.png', {
+      meanLuma: statsInit.meanLuma,
+      cyanPixels: statsInit.cyanPixels,
+    });
 
-    // Open Controls drawer and inspect backend toggle
-    await evalJS(`(() => {
-      document.getElementById('controls-toggle')?.click();
-      document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' });
-    })()`);
+    // Open Controls drawer and confirm no backend toggle exists
+    await evalJS(`document.getElementById('controls-toggle')?.click()`);
     await sleep(350);
-    const toggleCheckWebGL = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        hasBoth: Boolean(btnGL && btnGPU),
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
-    })()`);
-    await captureShot('02_controls_drawer_webgl2.png');
-    console.log('Captured 02_controls_drawer_webgl2.png');
-
-    // Non-default camera pose before WebGL2 -> WebGPU switch
-    await evalJS(`window.__WARP_DRIVE__.setState({
-      paused: true,
-      autoOrbit: false,
-      camera: { radius: 13.5, azimuthDeg: 52.0, elevationDeg: 22.0, rollDeg: -4.0, fovDeg: 50.0 }
-    })`);
-    await waitFrames(4);
-    const camBeforeSwitch = await evalJS(`window.__WARP_DRIVE__.getState().camera`);
-    const skyFetchesBeforeSwitch = getSkyRequestCount();
-
-    console.log('2. Clicking WebGPU toggle inside Controls drawer...');
-    await evalJS(`document.getElementById('ctrl-backend-webgpu')?.click()`);
-    const diagWebGPU = await waitForReadyBackend('webgpu');
-    await waitForSamples(16, 6000);
-    await waitFrames(5);
-    await evalJS(`document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' })`);
-    await sleep(120);
-    const skyFetchesAfterSwitch = getSkyRequestCount();
-    const camAfterSwitch = await evalJS(`window.__WARP_DRIVE__.getState().camera`);
-    const toggleCheckWebGPU = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
-    })()`);
-
-    await captureShot('03_controls_drawer_webgpu.png');
-    console.log('Captured 03_controls_drawer_webgpu.png');
+    const backendToggleAbsent = await evalJS(`document.getElementById('ctrl-backend') === null`);
+    await captureShot('02_controls_drawer_webgpu.png');
+    console.log('Captured 02_controls_drawer_webgpu.png', { backendToggleAbsent });
 
     await evalJS(`document.getElementById('controls-close')?.click()`);
     await sleep(300);
@@ -333,15 +288,15 @@ async function main() {
     };
 
     const shots = {};
-    shots.subluminal = await capturePreset('subluminal', '04_subluminal_webgpu.png', 20);
-    shots.light_barrier = await capturePreset('light_barrier', '05_light_barrier_webgpu.png', 20);
-    shots.superluminal = await capturePreset('superluminal', '06_superluminal_webgpu.png', 20);
-    shots.bridge = await capturePreset('bridge', '07_bridge_webgpu.png', 20);
-    shots.thin_wall = await capturePreset('thin_wall', '08_thin_wall_webgpu.png', 20);
-    shots.natario = await capturePreset('natario', '09_natario_webgpu.png', 20);
+    shots.subluminal = await capturePreset('subluminal', '03_subluminal_webgpu.png', 20);
+    shots.light_barrier = await capturePreset('light_barrier', '04_light_barrier_webgpu.png', 20);
+    shots.superluminal = await capturePreset('superluminal', '05_superluminal_webgpu.png', 20);
+    shots.bridge = await capturePreset('bridge', '06_bridge_webgpu.png', 20);
+    shots.thin_wall = await capturePreset('thin_wall', '07_thin_wall_webgpu.png', 20);
+    shots.natario = await capturePreset('natario', '08_natario_webgpu.png', 20);
 
-    // 2b. Lentz Soliton metric capture via Controls drawer (#ctrl-metricType-2 -> 15_lentz_webgpu.png)
-    console.log('2b. Selecting Lentz Soliton metric (#ctrl-metricType-2) on WebGPU...');
+    // 2. Lentz Soliton metric capture via Controls drawer (#ctrl-metricType-2 -> 09_lentz_webgpu.png)
+    console.log('2. Selecting Lentz Soliton metric (#ctrl-metricType-2) on WebGPU...');
     await evalJS(`
       window.__WARP_DRIVE__.selectPreset('superluminal', true);
       window.__WARP_DRIVE__.setState({ paused: true, autoOrbit: false });
@@ -359,10 +314,10 @@ async function main() {
     await sleep(250);
     const lentzDiag = await waitForSamples(20, 6000);
     await waitFrames(4);
-    const s15 = await captureShot('15_lentz_webgpu.png');
-    const statsLentz = await analyzePng(s15.base64);
+    const s9 = await captureShot('09_lentz_webgpu.png');
+    const statsLentz = await analyzePng(s9.base64);
     console.log(
-      `Captured 15_lentz_webgpu.png (samples=${lentzDiag?.samples}, meanLuma=${statsLentz.meanLuma}, centerLuma=${statsLentz.centerMeanLuma}, cyan=${statsLentz.cyanPixels}, warm=${statsLentz.warmPixels})`
+      `Captured 09_lentz_webgpu.png (samples=${lentzDiag?.samples}, meanLuma=${statsLentz.meanLuma}, centerLuma=${statsLentz.centerMeanLuma}, cyan=${statsLentz.cyanPixels}, warm=${statsLentz.warmPixels})`
     );
 
     // 3. Bridge View aft causal horizon test (v_s=2.2c, cameraMode=1, lookYawDeg=180)
@@ -427,8 +382,8 @@ async function main() {
       telText: document.getElementById('tel-cam-mode')?.textContent?.trim(),
     })`);
 
-    // 5. Test live slider (#ctrl-warpVelocity), H HUD toggle, and live switch BACK WebGPU -> WebGL2
-    console.log('5. Testing live slider, H HUD toggle, and live switch BACK WebGPU -> WebGL2...');
+    // 5. Test live slider (#ctrl-warpVelocity) and H HUD toggle
+    console.log('5. Testing live slider (#ctrl-warpVelocity) and H HUD toggle...');
     const sliderTest = await evalJS(`(() => {
       const target = document.getElementById('ctrl-warpVelocity');
       if (!target) return { ok: false };
@@ -449,32 +404,8 @@ async function main() {
     const hudRestoredAfterH = await evalJS(`!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
     await waitFrames(4);
 
-    await evalJS(`
-      window.__WARP_DRIVE__.selectPreset('superluminal', true);
-      window.__WARP_DRIVE__.setState({ paused: true, autoOrbit: false });
-      document.getElementById('controls-toggle')?.click();
-    `);
-    await sleep(300);
-    await evalJS(`document.getElementById('ctrl-backend-webgl2')?.click()`);
-    const diagWebGLAfterSwitch = await waitForReadyBackend('webgl2');
-    await waitForSamples(16, 6000);
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(300);
-
-    const pngBytesWebGLAfterSwitch = await evalJS(`(async () => {
-      const b = await window.__WARP_DRIVE__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-    const s11 = await captureShot('11_webgl2_after_switch.png');
-    const statsWebGLAfterSwitch = await analyzePng(s11.base64);
-
-    // 6. Direct ?backend=webgpu + 4-Simulator Switcher E2E
-    const directUrl = `http://127.0.0.1:${port}/sims/warp/?backend=webgpu`;
-    console.log(`6. Navigating directly to ${directUrl} + testing 4-sim switcher E2E...`);
-    await cdp.send('Page.navigate', { url: directUrl });
-    const diagDirectWebGPU = await waitForReadyBackend('webgpu');
-    await waitFrames(12);
-
+    // 6. 4-Simulator Switcher E2E
+    console.log('6. Testing 4-sim switcher E2E...');
     const switcherCheck = await evalJS(`(() => {
       const nav = document.querySelector('nav[aria-label="Simulation switcher"]');
       const cur = nav?.querySelector('[aria-current="page"]');
@@ -492,52 +423,38 @@ async function main() {
     })()`);
 
     await evalJS(`document.getElementById('sim-switch-blackhole')?.click()`);
-    const diagBlackholeSwitch = await waitForReadyBackend('webgpu', '__GARGANTUA__', '/sims/blackhole/');
+    const diagBlackholeSwitch = await waitForReady('__GARGANTUA__', '/sims/blackhole/');
     await waitFrames(12);
-    await captureShot('12_e2e_blackhole_via_switcher.png');
+    await captureShot('11_e2e_blackhole_via_switcher.png');
 
     await evalJS(`document.getElementById('sim-switch-warp')?.click()`);
-    const diagWarpFromBH = await waitForReadyBackend('webgpu', '__WARP_DRIVE__', '/sims/warp/');
+    const diagWarpFromBH = await waitForReady('__WARP_DRIVE__', '/sims/warp/');
     await waitFrames(10);
 
     await evalJS(`document.getElementById('sim-switch-wormhole')?.click()`);
-    const diagWormholeSwitch = await waitForReadyBackend('webgpu', '__WORMHOLE__', '/sims/wormhole/');
+    const diagWormholeSwitch = await waitForReady('__WORMHOLE__', '/sims/wormhole/');
     await waitFrames(12);
-    await captureShot('13_e2e_wormhole_via_switcher.png');
+    await captureShot('12_e2e_wormhole_via_switcher.png');
 
     await evalJS(`document.getElementById('sim-switch-binary')?.click()`);
-    const diagBinarySwitch = await waitForReadyBackend('webgpu', '__BINARY_BH__', '/sims/binary/');
+    const diagBinarySwitch = await waitForReady('__BINARY_BH__', '/sims/binary/');
     await waitFrames(12);
-    await captureShot('14_e2e_binary_via_switcher.png');
+    await captureShot('13_e2e_binary_via_switcher.png');
 
     await evalJS(`document.getElementById('sim-switch-warp')?.click()`);
-    const diagWarpFromBinary = await waitForReadyBackend('webgpu', '__WARP_DRIVE__', '/sims/warp/');
+    const diagWarpFromBinary = await waitForReady('__WARP_DRIVE__', '/sims/warp/');
     await waitFrames(10);
 
     const natarioVsAlcubierreDiff = imageMeanAbsDiff(shots.superluminal.stats, shots.natario.stats);
     const lentzVsAlcubierreDiff = imageMeanAbsDiff(shots.superluminal.stats, statsLentz);
 
     const report = {
-      diagWebGLInit,
       diagWebGPU,
-      diagWebGLAfterSwitch,
-      diagDirectWebGPU,
-      liveFpsWebGL,
       liveFpsWebGPU,
       drawerClosedInitially,
-      toggleCheckWebGL,
-      toggleCheckWebGPU,
-      camBeforeSwitch,
-      camAfterSwitch,
-      skyFetchesBeforeSwitch,
-      skyFetchesAfterSwitch,
-      pngBytes: {
-        webglInit: pngBytesWebGL,
-        webgpu: pngBytesWebGPU,
-        webglAfterSwitch: pngBytesWebGLAfterSwitch,
-      },
-      statsWebGLInit,
-      statsWebGLAfterSwitch,
+      backendToggleAbsent,
+      pngBytesWebGPU,
+      statsInit,
       shots,
       lentz: { ui: lentzUiCheck, samples: lentzDiag?.samples, stats: statsLentz },
       statsBridgeAft,
@@ -574,48 +491,21 @@ async function main() {
     check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
     check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
 
-    check(diagWebGLInit?.backend === 'webgl2', 'Default page boot uses WebGL2', diagWebGLInit?.backend);
-    check(diagWebGLInit?.allShadersCompiled === true, 'WebGL2 shaders compiled cleanly');
-    check(diagWebGLInit?.skyMapLoaded === true, 'WebGL2 4K Milky Way sky loaded');
-    check(
-      /nvidia|rtx/i.test(String(diagWebGLInit?.webglRenderer || '')),
-      'WebGL2 running on hardware NVIDIA GL',
-      diagWebGLInit?.webglRenderer
-    );
-    check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
-    check(
-      toggleCheckWebGL?.hasBoth && toggleCheckWebGL?.glChecked === 'true' && toggleCheckWebGL?.gpuChecked === 'false',
-      'Controls drawer shows WebGL2 active before toggle'
-    );
-
-    check(diagWebGPU?.backend === 'webgpu', 'Live switch updated active backend to WebGPU', diagWebGPU?.backend);
     check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
     check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
     check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
     check(
-      skyFetchesAfterSwitch === skyFetchesBeforeSwitch,
-      'Switching to WebGPU reused cached 4K sky blob (zero extra network requests)',
-      `skyFetches: ${skyFetchesBeforeSwitch} -> ${skyFetchesAfterSwitch}`
-    );
-    check(
-      diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell/i.test(String(diagWebGPU?.gpuRenderer || '')),
-      'WebGPU running on hardware NVIDIA Blackwell (not SwiftShader)',
+      diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
+      'WebGPU running on hardware NVIDIA GPU (not SwiftShader)',
       diagWebGPU?.gpuRenderer
     );
+    check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
+    check(backendToggleAbsent === true, 'Controls drawer has no legacy #ctrl-backend toggle');
     check(
-      toggleCheckWebGPU?.glChecked === 'false' && toggleCheckWebGPU?.gpuChecked === 'true',
-      'Controls drawer radio state synced to WebGPU after switch'
+      statsInit.meanLuma > 3.0 && statsInit.maxLuma > 80,
+      'Initial default HUD frame renders bright non-blank WebGPU image',
+      `meanLuma=${statsInit.meanLuma}, maxLuma=${statsInit.maxLuma}`
     );
-
-    const camPreserved =
-      camBeforeSwitch &&
-      camAfterSwitch &&
-      Math.abs(camAfterSwitch.radius - camBeforeSwitch.radius) < 0.1 &&
-      Math.abs(camAfterSwitch.elevationDeg - camBeforeSwitch.elevationDeg) < 0.5 &&
-      Math.abs(camAfterSwitch.azimuthDeg - camBeforeSwitch.azimuthDeg) < 0.5 &&
-      Math.abs(camAfterSwitch.rollDeg - camBeforeSwitch.rollDeg) < 0.5 &&
-      Math.abs((camAfterSwitch.fovDeg ?? 48) - (camBeforeSwitch.fovDeg ?? 48)) < 0.5;
-    check(camPreserved, 'Camera pose preserved across WebGL2 -> WebGPU switch');
     check(liveFpsWebGPU >= 20, 'WebGPU runs smoothly (>= 20 FPS)', `fps=${liveFpsWebGPU}`);
 
     for (const [key, shot] of Object.entries(shots)) {
@@ -677,42 +567,37 @@ async function main() {
       `tel: '${beforeT.telText}' -> '${afterT1.telText}' -> '${afterT2.telText}', diff=${visualDiffChaseVsBridge}`
     );
 
-    check(
-      diagWebGLAfterSwitch?.backend === 'webgl2' && diagWebGLAfterSwitch?.allShadersCompiled === true,
-      'Live switch BACK WebGPU -> WebGL2 succeeded cleanly'
-    );
-    check(
-      statsWebGLAfterSwitch.meanLuma > 3.0 && statsWebGLAfterSwitch.maxLuma > 80,
-      'WebGL2 after switch renders non-blank warp drive image',
-      `meanLuma=${statsWebGLAfterSwitch.meanLuma}`
-    );
     check(sliderTest?.ok === true, 'Live #ctrl-warpVelocity slider updates simulator state cleanly');
     check(hudHiddenAfterH === true && hudRestoredAfterH === true, 'Hotkey H cleanly toggles HUD visibility');
     check(
-      pngBytesWebGL > 50000 && pngBytesWebGPU > 50000 && pngBytesWebGLAfterSwitch > 50000,
-      'capturePNG() produces valid PNG Blobs across WebGL2 & WebGPU',
-      `bytes=[${pngBytesWebGL}, ${pngBytesWebGPU}, ${pngBytesWebGLAfterSwitch}]`
-    );
-    check(
-      diagDirectWebGPU?.backend === 'webgpu' && diagDirectWebGPU?.allShadersCompiled === true,
-      'Direct boot via ?backend=webgpu starts cleanly in WebGPU'
+      pngBytesWebGPU > 50000,
+      'capturePNG() produces a valid WebGPU PNG Blob',
+      `bytes=${pngBytesWebGPU}`
     );
     check(
       switcherCheck?.hasNav &&
         switcherCheck?.noTabRole &&
         switcherCheck?.currentId === 'sim-switch-warp' &&
-        switcherCheck?.bhHref?.includes('?backend=webgpu') &&
-        switcherCheck?.whHref?.includes('?backend=webgpu') &&
-        switcherCheck?.binHref?.includes('?backend=webgpu'),
-      '4-simulator navbar switcher uses aria-current="page" and propagates ?backend=webgpu'
+        switcherCheck?.bhHref?.includes('sims/blackhole') &&
+        switcherCheck?.whHref?.includes('sims/wormhole') &&
+        switcherCheck?.binHref?.includes('sims/binary') &&
+        !switcherCheck?.bhHref?.includes('?backend=') &&
+        !switcherCheck?.whHref?.includes('?backend=') &&
+        !switcherCheck?.binHref?.includes('?backend='),
+      '4-simulator navbar switcher uses aria-current="page" and clean WebGPU-only hrefs'
     );
     check(
-      diagBlackholeSwitch?.backend === 'webgpu' &&
-        diagWarpFromBH?.backend === 'webgpu' &&
-        diagWormholeSwitch?.backend === 'webgpu' &&
-        diagBinarySwitch?.backend === 'webgpu' &&
-        diagWarpFromBinary?.backend === 'webgpu',
-      'E2E 4-simulator switcher preserves ?backend=webgpu across Warp <-> Black Hole <-> Wormhole <-> Binary BH'
+      diagBlackholeSwitch?.allShadersCompiled === true &&
+        diagBlackholeSwitch?.skyMapLoaded === true &&
+        diagWarpFromBH?.allShadersCompiled === true &&
+        diagWarpFromBH?.skyMapLoaded === true &&
+        diagWormholeSwitch?.allShadersCompiled === true &&
+        diagWormholeSwitch?.skyMapLoaded === true &&
+        diagBinarySwitch?.allShadersCompiled === true &&
+        diagBinarySwitch?.skyMapLoaded === true &&
+        diagWarpFromBinary?.allShadersCompiled === true &&
+        diagWarpFromBinary?.skyMapLoaded === true,
+      'E2E 4-simulator switcher boots WebGPU cleanly across Warp <-> Black Hole <-> Wormhole <-> Binary BH'
     );
 
     console.log(`\nQA REPORT WRITTEN: ${path.join(SHOT_DIR, 'qa_report.json')}`);

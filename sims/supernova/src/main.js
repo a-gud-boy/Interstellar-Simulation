@@ -13,8 +13,7 @@ import {
   evalLifecycleMorphology,
   computeSupernovaTelemetry,
 } from './engine/Physics.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import { createSimApp } from '../../../shared/engine/SimAppShell.js';
 
@@ -62,20 +61,14 @@ async function bootstrap() {
     simId: 'supernova',
     logPrefix: '[Supernova]',
     canvasId: 'supernova-canvas',
-    canvasAriaLabel: 'Interactive full-lifecycle supernova explosion and volumetric remnant simulation',
-    storageKey: 'supernova-sim.backend',
     screenshotPrefix: 'supernova',
     presetFlightSec: 1.1,
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU & baking 3D multi-scattering supernova volume…',
-      webgl2: 'Compiling shock-breakout radiative transfer & 3D turbulence…',
-    },
+    Renderer,
+    loadingMessage: 'Initializing WebGPU & baking 3D multi-scattering supernova volume…',
     createCamera: (canvas, camPreset, ctx) =>
       new SupernovaCamera(canvas, camPreset, {
         onResetRequest: () => ctx.handleAction('resetCamera'),
@@ -83,11 +76,10 @@ async function bootstrap() {
     updateCamera: (camera, dt, state) => {
       camera.update(dt, state.paused ? false : state.autoOrbit);
     },
-    buildTelemetry: ({ state, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, renderer, fpsSmoothed }) => {
       const physicsTel = computeSupernovaTelemetry(state);
       return {
         ...physicsTel,
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         rendererName: renderer ? renderer.rendererName : 'Unavailable',

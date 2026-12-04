@@ -1435,7 +1435,7 @@ input[type="range"].hud-slider:focus-visible {
   inset-block-start: 50%;
   inset-inline-start: 50%;
   transform: translate(-50%, -50%);
-  max-inline-size: min(440px, calc(100dvw - 32px));
+  max-inline-size: min(500px, calc(100dvw - 32px));
   padding: 22px 26px;
   border-radius: var(--radius-lg);
   border-color: rgba(248, 113, 113, 0.55);
@@ -1449,7 +1449,7 @@ input[type="range"].hud-slider:focus-visible {
 .error-title {
   margin: 0 0 8px;
   font-family: var(--font-display);
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 700;
   color: #fca5a5;
 }
@@ -1457,7 +1457,93 @@ input[type="range"].hud-slider:focus-visible {
 .error-body {
   margin: 0;
   font-size: 13px;
+  line-height: 1.5;
   color: var(--text-secondary);
+}
+
+.error-hints {
+  margin: 12px 0 0;
+  padding-inline-start: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.error-hints[hidden] {
+  display: none;
+}
+
+.error-details {
+  margin-top: 12px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.error-details[hidden] {
+  display: none;
+}
+
+.error-details summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-secondary);
+}
+
+.error-details pre {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(5, 8, 14, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-block-size: 120px;
+  overflow: auto;
+}
+
+.error-actions {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.error-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.error-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.error-btn-primary {
+  background: rgba(248, 113, 113, 0.18);
+  border-color: rgba(248, 113, 113, 0.48);
+  color: #fee2e2;
+}
+
+.error-btn-primary:hover {
+  background: rgba(248, 113, 113, 0.28);
+  border-color: rgba(248, 113, 113, 0.72);
 }
 
 @media (pointer: coarse) {

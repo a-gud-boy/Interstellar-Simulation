@@ -1,14 +1,13 @@
 /**
- * SimAppShell.js — Unified WebGL2 + WebGPU application shell shared by all 9
+ * SimAppShell.js — Unified WebGPU application shell shared by all 9
  * Interstellar Simulation `src/main.js` entrypoints:
- *  - Backend resolution (?backend= / localStorage / default webgl2) & live switcher
- *  - Serialized switch queue with WebGPU <-> WebGL2 fallback and canvas replacement
+ *  - WebGPU renderer initialization & rich diagnostic fallback UI
  *  - 750ms sliding-window FPS smoother, 85ms telemetry timer, ResizeObserver
- *  - Standard keyboard shortcuts (1-6, Space, H, O, P, R) + custom key/action hooks
+ *  - Standard keyboard shortcuts (1-6, Space, H, O, P, R, I, V, L, G, ?) + custom hooks
  *  - PNG capture + programmatic inspection API
  */
 
-import { loadSkyTextureWebGL, loadSkyTextureWebGPU } from '../assets/skyLoader.js';
+import { loadSkyTexture } from '../assets/skyLoader.js';
 import { mountSimSwitcher } from '../ui/simSwitcher.js';
 import { initLiquidGlass } from '../ui/liquidGlass.js';
 import { createPhysicsTour } from '../ui/physicsTour.js';
@@ -35,38 +34,135 @@ import {
 
 const DEFAULT_POST_ONLY_KEYS = new Set(['exposure', 'bloomIntensity', 'anamorphicIntensity']);
 const TELEMETRY_INTERVAL_MS = 85;
-const VALID_BACKENDS = new Set(['webgl2', 'webgpu']);
 const FPS_RING_SIZE = 128;
 
-export function normalizeBackend(value) {
-  if (typeof value !== 'string') return null;
-  const v = value.trim().toLowerCase();
-  if (v === 'webgl') return 'webgl2';
-  return VALID_BACKENDS.has(v) ? v : null;
-}
+export function buildWebGPUErrorDiagnostic(err, { isDeviceLost = false, lostReason = '' } = {}) {
+  const rawDetail = String(err?.message || err || '').trim();
+  const explicitCode = err?.code || '';
 
-export function resolveInitialBackend(storageKey) {
-  try {
-    const queryBackend = normalizeBackend(new URLSearchParams(window.location.search).get('backend'));
-    if (queryBackend) return queryBackend;
-  } catch {
-    // Ignore URL parsing issues
+  if (isDeviceLost) {
+    return {
+      code: 'DEVICE_LOST',
+      title: 'WebGPU Device Lost',
+      summary: `The GPU device was interrupted (${lostReason || 'unknown reason'}). Reload to re-initialize the simulation.`,
+      hints: [
+        'Reload the page to acquire a fresh WebGPU device.',
+        'On Linux Wayland + NVIDIA laptops, launch via ./launch.sh (uses X11 Chrome Vulkan or Firefox WebGPU readback).',
+        'If GPU resets persist, try the Native Rust Desktop app (./launch.sh --desktop) for direct Vulkan/Metal/DX12 rendering.',
+      ],
+      detail: rawDetail || `device.lost (${lostReason || 'unknown'})`,
+    };
   }
 
-  if (storageKey) {
-    try {
-      const stored = normalizeBackend(window.localStorage?.getItem(storageKey));
-      if (stored) return stored;
-    } catch {
-      // Ignore restricted localStorage
+  if (explicitCode === 'NO_ADAPTER' || (!explicitCode && /adapter/i.test(rawDetail))) {
+    return {
+      code: 'NO_ADAPTER',
+      title: 'No Compatible WebGPU Adapter',
+      summary:
+        'Your browser exposes WebGPU, but no compatible hardware GPU adapter could be acquired.',
+      hints: [
+        'Ensure hardware acceleration is enabled in browser settings and GPU/Vulkan drivers are installed.',
+        'On Linux NVIDIA/AMD systems, launch via ./launch.sh to configure Vulkan ICD & PRIME offload.',
+        'Alternatively, run the Native Rust Desktop app (./launch.sh --desktop) for direct hardware access.',
+      ],
+      detail: rawDetail || 'navigator.gpu.requestAdapter() returned null.',
+    };
+  }
+
+  if (
+    explicitCode === 'NO_NAVIGATOR_GPU' ||
+    (!explicitCode && (typeof navigator === 'undefined' || !navigator.gpu))
+  ) {
+    return {
+      code: 'NO_NAVIGATOR_GPU',
+      title: 'WebGPU Required',
+      summary:
+        'This relativistic ray-tracer requires WebGPU, which is not enabled or supported in this browser.',
+      hints: [
+        'Open in a WebGPU-capable browser: Chrome 113+, Edge 113+, Safari 26+, or Firefox with WebGPU enabled.',
+        'On Linux Chrome, launch via ./launch.sh or enable chrome://flags/#enable-unsafe-webgpu with Vulkan drivers.',
+        'Or run the Native Rust Desktop app (./launch.sh --desktop) for direct Vulkan/Metal/DX12 rendering without browser limits.',
+      ],
+      detail: rawDetail || 'navigator.gpu is unavailable in this browser context.',
+    };
+  }
+
+  return {
+    code: explicitCode || 'INIT_FAILED',
+    title: 'WebGPU Initialization Failed',
+    summary:
+      'WebGPU failed while creating the GPU device or compiling WGSL ray-tracing shaders.',
+    hints: [
+      'Reload the page or verify your GPU drivers are up to date.',
+      'On Linux laptops, launch via ./launch.sh to ensure proper NVIDIA/Vulkan driver flags.',
+      'You can also run the Native Rust Desktop app (./launch.sh --desktop) with identical WGSL shaders.',
+    ],
+    detail: rawDetail || 'Unknown WebGPU initialization error.',
+  };
+}
+
+export function renderWebGPUErrorOverlay(errorNoticeEl, err) {
+  if (!errorNoticeEl) return;
+  if (!err) {
+    errorNoticeEl.hidden = true;
+    errorNoticeEl.removeAttribute('data-error-code');
+    return;
+  }
+
+  const diag =
+    typeof err === 'object' && err !== null && 'title' in err && 'summary' in err
+      ? err
+      : {
+          code: 'INIT_FAILED',
+          title: 'WebGPU Unavailable',
+          summary: String(err),
+          hints: [],
+          detail: '',
+        };
+
+  errorNoticeEl.setAttribute('data-error-code', String(diag.code || 'INIT_FAILED'));
+
+  const titleEl = errorNoticeEl.querySelector('#webgpu-error-title, .error-title');
+  const msgEl = errorNoticeEl.querySelector('#webgpu-error-message, .error-body');
+  const hintsEl = errorNoticeEl.querySelector('#webgpu-error-hints');
+  const detailsWrap = errorNoticeEl.querySelector('#webgpu-error-details');
+  const detailText = errorNoticeEl.querySelector('#webgpu-error-detail-text');
+  const retryBtn = errorNoticeEl.querySelector('#webgpu-error-retry');
+
+  if (titleEl) titleEl.textContent = diag.title || 'WebGPU Required';
+  if (msgEl) msgEl.textContent = diag.summary || '';
+
+  if (hintsEl) {
+    hintsEl.textContent = '';
+    const hints = Array.isArray(diag.hints) ? diag.hints : [];
+    if (hints.length > 0) {
+      for (const h of hints) {
+        const li = document.createElement('li');
+        li.textContent = h;
+        hintsEl.appendChild(li);
+      }
+      hintsEl.hidden = false;
+    } else {
+      hintsEl.hidden = true;
     }
   }
 
-  return 'webgl2';
-}
+  if (detailsWrap && detailText) {
+    if (diag.detail) {
+      detailText.textContent = diag.detail;
+      detailsWrap.hidden = false;
+    } else {
+      detailText.textContent = '';
+      detailsWrap.hidden = true;
+    }
+  }
 
-export function backendLabel(backend) {
-  return backend === 'webgpu' ? 'WebGPU' : 'WebGL2';
+  if (retryBtn && !retryBtn.dataset.boundReload) {
+    retryBtn.dataset.boundReload = '1';
+    retryBtn.addEventListener('click', () => window.location.reload());
+  }
+
+  errorNoticeEl.hidden = false;
 }
 
 export function isEditableTarget(target) {
@@ -132,43 +228,33 @@ export function resetRendererAccumulationCompat(targetRenderer, hard = true) {
   }
 }
 
-function defaultDisposeOrphanedSky(targetBackend, targetRenderer, result) {
+function defaultDisposeOrphanedSky(result) {
   if (!result?.texture) return;
   try {
-    if (targetBackend === 'webgpu') {
-      result.texture.destroy?.();
-    } else {
-      targetRenderer.gl?.deleteTexture(result.texture);
-    }
+    result.texture.destroy?.();
   } catch {
-    // Ignore cleanup errors on disposed context
+    // Ignore cleanup errors on disposed device
   }
 }
 
 /**
- * Bootstraps a simulator with unified dual-backend rendering, switcher, loop, and API.
+ * Bootstraps a simulator with unified WebGPU rendering, switcher, loop, and API.
  */
 export async function createSimApp(config) {
   const {
     simId,
     logPrefix = `[${simId}]`,
     canvasId,
-    canvasAriaLabel = 'Interactive relativistic simulation',
-    storageKey,
     screenshotPrefix = simId,
     presets,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
+    Renderer,
     createCamera,
     buildTelemetry,
     postOnlyKeys = DEFAULT_POST_ONLY_KEYS,
-    loadingMessages = {
-      webgpu: 'Initializing WebGPU & baking 3D volume…',
-      webgl2: 'Compiling relativistic ray-tracer…',
-    },
+    loadingMessage = 'Initializing WebGPU & baking 3D volume…',
     presetFlightSec = 1.2,
     initState = null,
     attachSky = null,
@@ -180,7 +266,6 @@ export async function createSimApp(config) {
     updateCamera = null,
     onExtraAction = null,
     onKeyDown = null,
-    onAfterSwitch = null,
     setStateCustom = null,
     getStateExtra = null,
     getDiagnosticsExtra = null,
@@ -189,13 +274,12 @@ export async function createSimApp(config) {
     sonification = null,
   } = config;
 
-  let canvas = document.getElementById(canvasId);
+  const canvas = document.getElementById(canvasId);
   if (!canvas) {
     console.error(`${logPrefix} Missing <canvas id="${canvasId}"> element.`);
     return null;
   }
 
-  const canvasFallbackText = canvas.textContent;
   const baseDefaults = createInitialState();
   const state = createInitialState();
   if (typeof initState === 'function') initState(state);
@@ -203,17 +287,13 @@ export async function createSimApp(config) {
   const urlState =
     typeof window !== 'undefined'
       ? parseUrlState(window.location?.search, window.location?.hash)
-      : { hasState: false, backend: null, presetId: null, tour: null, camera: null, params: null };
+      : { hasState: false, presetId: null, tour: null, camera: null, params: null };
   const graphicsPrefs = loadGraphicsPrefs();
-
-  let activeBackend = urlState.backend || resolveInitialBackend(storageKey);
-  state.backend = activeBackend;
 
   initLiquidGlass();
 
   const simSwitcher = mountSimSwitcher({
     currentSimId: simId,
-    initialBackend: activeBackend,
   });
   registerObservatorySw();
 
@@ -247,10 +327,7 @@ export async function createSimApp(config) {
   let lastTelemetryPush = 0;
   let skyLoadPromise = Promise.resolve(null);
   let contextLost = false;
-  let switchingBackend = false;
-  let switchTail = Promise.resolve();
   let rendererGeneration = 0;
-  let canvasTouched = false;
   let dprCap = clampDprCap(graphicsPrefs.dprCap, 1.5);
   let interactiveDragScale = Boolean(graphicsPrefs.interactiveDragScale);
   let reducedGlass = Boolean(graphicsPrefs.reducedGlass);
@@ -328,7 +405,7 @@ export async function createSimApp(config) {
     interactiveDragScale = Boolean(enabled);
     if (persist) persistGraphics();
     if (syncUi && perfDragCheckbox) perfDragCheckbox.checked = interactiveDragScale;
-    if (!interactiveDragScale && renderer && !switchingBackend) {
+    if (!interactiveDragScale && renderer) {
       renderer.resize(state.resolutionScale, dprCap);
     }
     return interactiveDragScale;
@@ -346,7 +423,7 @@ export async function createSimApp(config) {
 
   function setDprCap(nextCap, { persist = true } = {}) {
     dprCap = clampDprCap(nextCap, 1.5);
-    if (renderer && !switchingBackend) {
+    if (renderer) {
       renderer.resize(state.resolutionScale, dprCap);
       if (state.paused && camera) {
         ctx.renderImmediate({ dt: 0, isMotion: false });
@@ -372,7 +449,7 @@ export async function createSimApp(config) {
       state.resolutionScale = profile.resolutionScale;
       hud?.syncState({ resolutionScale: state.resolutionScale });
     }
-    if (renderer && !switchingBackend) {
+    if (renderer) {
       renderer.resize(state.resolutionScale, dprCap);
       resetRendererAccumulationCompat(renderer, true);
       if (state.paused && camera) {
@@ -423,20 +500,18 @@ export async function createSimApp(config) {
     get renderer() { return renderer; },
     get hud() { return hud; },
     get canvas() { return canvas; },
-    get activeBackend() { return activeBackend; },
-    get switchingBackend() { return switchingBackend; },
     get simTime() { return simTime; },
     set simTime(v) { simTime = v; },
     get fpsSmoothed() { return fpsSmoothed; },
     get rendererGeneration() { return rendererGeneration; },
     get runtimeErrors() { return runtimeErrors; },
     buildTelemetry: () =>
-      buildTelemetry({ state, camera, renderer, activeBackend, fpsSmoothed, simTime }),
+      buildTelemetry({ state, camera, renderer, fpsSmoothed, simTime }),
     pushTelemetry: () => {
       hud?.updateTelemetry(ctx.buildTelemetry(), state);
     },
     renderImmediate: (options = {}) => {
-      if (!renderer || !camera || switchingBackend) return;
+      if (!renderer || !camera) return;
       const camData = getCameraMatricesCompat(camera);
       const effScale = Number(options.effectiveResolutionScale ?? state.resolutionScale) || 1.0;
       const merged = { forceComposite: true, effectiveResolutionScale: effScale, ...options };
@@ -449,28 +524,6 @@ export async function createSimApp(config) {
     handleAction: (actionName, payload) => handleAction(actionName, payload),
   };
 
-  function replaceCanvas() {
-    isPointerDragging = false;
-    if (resizeObserver && canvas) {
-      resizeObserver.unobserve(canvas);
-    }
-    const nextCanvas = document.createElement('canvas');
-    nextCanvas.id = canvasId;
-    nextCanvas.className = canvas?.className || 'sim-canvas';
-    nextCanvas.setAttribute(
-      'aria-label',
-      canvas?.getAttribute('aria-label') || canvasAriaLabel
-    );
-    nextCanvas.textContent = canvasFallbackText;
-    canvas.replaceWith(nextCanvas);
-    canvas = nextCanvas;
-    if (resizeObserver) {
-      resizeObserver.observe(canvas);
-    }
-    setCameraCanvasCompat(camera, canvas);
-    return canvas;
-  }
-
   function resetFpsTracker() {
     fpsHead = 0;
     fpsCount = 0;
@@ -479,20 +532,17 @@ export async function createSimApp(config) {
     lastSubmitTime = 0;
   }
 
-  function defaultAttachSky(targetBackend, targetRenderer, generation) {
+  function defaultAttachSky(targetRenderer, generation) {
     hud.setSkyStatus('Procedural Sky');
-    const loader =
-      targetBackend === 'webgpu'
-        ? loadSkyTextureWebGPU(
-            targetRenderer.device,
-            (tex, w, h, m) => targetRenderer.generateMipmaps(tex, w, h, m)
-          )
-        : loadSkyTextureWebGL(targetRenderer.gl);
+    const loader = loadSkyTexture(
+      targetRenderer.device,
+      (tex, w, h, m) => targetRenderer.generateMipmaps(tex, w, h, m)
+    );
 
     return loader
       .then((result) => {
         if (generation !== rendererGeneration || targetRenderer._disposed) {
-          defaultDisposeOrphanedSky(targetBackend, targetRenderer, result);
+          defaultDisposeOrphanedSky(result);
           return null;
         }
         targetRenderer.setSkyTexture(result);
@@ -511,235 +561,75 @@ export async function createSimApp(config) {
       });
   }
 
-  async function createRendererForBackend(targetBackend, targetCanvas, generation) {
-    canvasTouched = true;
+  async function initRenderer() {
+    const gen = ++rendererGeneration;
+    hud.setError?.(null);
+    hud.setLoading?.(true, loadingMessage);
 
-    if (targetBackend === 'webgpu') {
-      const gpuRenderer = await WebGPURenderer.create(targetCanvas, {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.gpu) {
+        const missingErr = new Error('WebGPU is not supported or enabled in this browser.');
+        missingErr.code = 'NO_NAVIGATOR_GPU';
+        throw missingErr;
+      }
+
+      const gpuRenderer = await Renderer.create(canvas, {
         onDeviceLost: (info) => {
-          if (generation !== rendererGeneration || gpuRenderer._disposed) return;
+          if (gen !== rendererGeneration || gpuRenderer._disposed) return;
           contextLost = true;
-          targetCanvas.style.visibility = 'hidden';
+          canvas.style.visibility = 'hidden';
           hud.setError?.(
-            `WebGPU device was lost (${info?.reason || 'unknown'}). Switch to WebGL2 in Controls or reload if this persists.`
+            buildWebGPUErrorDiagnostic(info?.message || 'WebGPU device lost', {
+              isDeviceLost: true,
+              lostReason: info?.reason || 'unknown',
+            })
           );
         },
       });
+
       if (!gpuRenderer.getAllShadersCompiled()) {
         const errSummary =
           gpuRenderer.errors.join('\n') || 'One or more WebGPU WGSL shaders failed to compile.';
         gpuRenderer.dispose();
-        throw new Error(errSummary);
+        const compileErr = new Error(errSummary);
+        compileErr.code = 'INIT_FAILED';
+        throw compileErr;
       }
-      gpuRenderer.resize(state.resolutionScale, dprCap);
-      return gpuRenderer;
-    }
 
-    const glRenderer = new WebGLRenderer(targetCanvas);
-    targetCanvas.addEventListener('webglcontextlost', (e) => {
-      e.preventDefault();
-      if (generation !== rendererGeneration || glRenderer._disposed) return;
-      contextLost = true;
-      targetCanvas.style.visibility = 'hidden';
-      hud.setError?.(
-        'WebGL2 GPU context was lost. Waiting for GPU recovery — reload the page or relaunch via ./launch.sh if this persists.'
-      );
-    });
-    targetCanvas.addEventListener('webglcontextrestored', () => {
-      if (generation !== rendererGeneration || glRenderer._disposed) return;
-      window.location.reload();
-    });
+      renderer = gpuRenderer;
+      contextLost = false;
+      resetFpsTracker();
 
-    if (!glRenderer.getAllShadersCompiled()) {
-      const errSummary =
-        glRenderer.errors.join('\n') || 'One or more WebGL2 shaders failed to compile.';
-      glRenderer.dispose();
-      throw new Error(errSummary);
-    }
-    glRenderer.resize(state.resolutionScale, dprCap);
-    return glRenderer;
-  }
-
-  function persistBackendChoice(backend) {
-    if (storageKey) {
-      try {
-        window.localStorage?.setItem(storageKey, backend);
-      } catch {
-        // Ignore restricted storage
+      if (!camera) {
+        camera = createCamera(canvas, initialPreset.camera, ctx);
+      } else {
+        setCameraCanvasCompat(camera, canvas);
       }
-    }
-    try {
-      const url = new URL(window.location.href);
-      if (url.searchParams.has('backend')) {
-        url.searchParams.set('backend', backend);
-        window.history?.replaceState?.(null, '', url.toString());
-      }
-    } catch {
-      // Ignore history API errors
-    }
-  }
 
-  function activateRenderer(nextRenderer, targetBackend, generation, { persist = true, statusNote = '' } = {}) {
-    renderer = nextRenderer;
-    activeBackend = targetBackend;
-    state.backend = targetBackend;
-    simSwitcher.syncBackend(activeBackend);
-    helpMenu?.syncBackend(activeBackend);
-    contextLost = false;
-    resetFpsTracker();
+      renderer.resize(state.resolutionScale, dprCap);
+      renderer.setProfilerEnabled?.(profilerOpen);
+      ctx.renderImmediate({ dt: 0, isMotion: false });
+      skyLoadPromise =
+        typeof attachSky === 'function'
+          ? attachSky(renderer, gen, ctx)
+          : defaultAttachSky(renderer, gen);
 
-    if (!camera) {
-      camera = createCamera(canvas, initialPreset.camera, ctx);
-    } else {
-      setCameraCanvasCompat(camera, canvas);
-    }
-
-    renderer.resize(state.resolutionScale, dprCap);
-    renderer.setProfilerEnabled?.(profilerOpen);
-    ctx.renderImmediate({ dt: 0, isMotion: false });
-    skyLoadPromise =
-      typeof attachSky === 'function'
-        ? attachSky(targetBackend, renderer, generation, ctx)
-        : defaultAttachSky(targetBackend, renderer, generation);
-
-    if (persist) {
-      persistBackendChoice(targetBackend);
-    }
-
-    hud.setError?.(null);
-    hud.setLoading?.(false);
-    hud.setBackendState({ backend: activeBackend, busy: false, statusNote });
-    ctx.pushTelemetry();
-    onAfterSwitch?.(targetBackend, ctx);
-  }
-
-  async function performBackendSwitch(nextBackend, { isInitial = false, persist = true } = {}) {
-    const target = normalizeBackend(nextBackend);
-    if (!target) {
-      return {
-        ok: false,
-        backend: activeBackend,
-        previousBackend: activeBackend,
-        error: `Unsupported backend: ${nextBackend}`,
-      };
-    }
-
-    if (!isInitial && target === activeBackend && renderer) {
-      hud.setBackendState({ backend: activeBackend, busy: false, statusNote: '' });
-      return { ok: true, backend: activeBackend, previousBackend: activeBackend };
-    }
-
-    if (!isInitial && target === 'webgpu' && (typeof navigator === 'undefined' || !navigator.gpu)) {
-      const note = 'WebGPU unavailable in this browser — staying on WebGL2';
-      hud.setBackendState({ backend: activeBackend, busy: false, statusNote: note });
-      return { ok: false, backend: activeBackend, previousBackend: activeBackend, error: note };
-    }
-
-    if (!isInitial && target === 'webgl2' && (typeof window === 'undefined' || !window.WebGL2RenderingContext)) {
-      const note = 'WebGL2 unavailable in this browser — staying on WebGPU';
-      hud.setBackendState({ backend: activeBackend, busy: false, statusNote: note });
-      return { ok: false, backend: activeBackend, previousBackend: activeBackend, error: note };
-    }
-
-    const previousBackend = renderer ? activeBackend : null;
-    switchingBackend = true;
-
-    try {
       hud.setError?.(null);
-      hud.setBackendState({
-        backend: target,
-        busy: true,
-        statusNote: isInitial ? '' : `Switching to ${backendLabel(target)}…`,
-      });
-      hud.setLoading?.(
-        true,
-        target === 'webgpu' ? loadingMessages.webgpu : loadingMessages.webgl2
-      );
-
-      const gen = ++rendererGeneration;
-      if (renderer) {
-        try {
-          renderer.dispose();
-        } catch {
-          // Best-effort disposal
-        }
-        renderer = null;
-      }
-
-      if (!isInitial || canvasTouched) {
-        replaceCanvas();
-      }
-
-      const nextRenderer = await createRendererForBackend(target, canvas, gen);
-      if (gen !== rendererGeneration) {
-        nextRenderer.dispose();
-        return { ok: false, backend: activeBackend, previousBackend, error: 'Superseded by newer switch.' };
-      }
-
-      activateRenderer(nextRenderer, target, gen, { persist, statusNote: '' });
-      return { ok: true, backend: activeBackend, previousBackend };
+      hud.setLoading?.(false);
+      ctx.pushTelemetry();
+      return { ok: true };
     } catch (err) {
-      const primaryErrMsg = err?.message || `${backendLabel(target)} initialization failed.`;
-      console.warn(`${logPrefix} ${backendLabel(target)} initialization failed, attempting fallback:`, err);
-
-      const fallback = target === 'webgpu' ? 'webgl2' : 'webgpu';
-      const fbGen = ++rendererGeneration;
-
-      if (renderer) {
-        try {
-          renderer.dispose();
-        } catch {
-          // Ignore disposal errors
-        }
-        renderer = null;
-      }
-      if (canvasTouched) {
-        replaceCanvas();
-      }
-
-      try {
-        hud.setLoading?.(true, `Falling back to ${backendLabel(fallback)}…`);
-        const fbRenderer = await createRendererForBackend(fallback, canvas, fbGen);
-        const note = `${backendLabel(target)} unavailable — using ${backendLabel(fallback)}`;
-        activateRenderer(fbRenderer, fallback, fbGen, { persist: false, statusNote: note });
-        return {
-          ok: false,
-          backend: fallback,
-          previousBackend,
-          error: primaryErrMsg,
-          fellBackTo: fallback,
-        };
-      } catch (fbErr) {
-        const fbMsg = fbErr?.message || `${backendLabel(fallback)} fallback failed.`;
-        const combined = `${primaryErrMsg}\n\nFallback (${backendLabel(fallback)}) failed: ${fbMsg}`;
-        runtimeErrors.push(primaryErrMsg, fbMsg);
-        canvas.style.visibility = 'hidden';
-        hud.setLoading?.(false);
-        hud.setBackendState({
-          backend: target,
-          busy: false,
-          statusNote: 'Both WebGL2 and WebGPU failed to initialize',
-        });
-        hud.setError?.(combined);
-        console.error(`${logPrefix} Both backends failed:`, combined);
-        return { ok: false, backend: null, previousBackend, error: combined };
-      }
-    } finally {
-      switchingBackend = false;
+      const diag = buildWebGPUErrorDiagnostic(err);
+      runtimeErrors.push(diag.detail || diag.summary);
+      canvas.style.visibility = 'hidden';
+      hud.setLoading?.(false);
+      hud.setError?.(diag);
+      console.error(`${logPrefix} WebGPU initialization failed:`, err);
+      return { ok: false, error: diag };
     }
-  }
-
-  function switchBackend(nextBackend, options = {}) {
-    const run = switchTail.then(() => performBackendSwitch(nextBackend, options));
-    switchTail = run.catch(() => {});
-    return run;
   }
 
   function applyParamChange(key, value, { syncUi = false } = {}) {
-    if (key === 'backend') {
-      void switchBackend(value, { isInitial: false, persist: true });
-      return;
-    }
     if (key === 'interactiveDragScale') {
       setInteractiveDragScale(value, { persist: true, syncUi });
       return;
@@ -852,7 +742,7 @@ export async function createSimApp(config) {
       hud.setActivePreset(preset.id);
     }
 
-    if (instant && renderer && camera && !switchingBackend) {
+    if (instant && renderer && camera) {
       ctx.renderImmediate({ dt: 0, isMotion: false });
       ctx.pushTelemetry();
     }
@@ -861,11 +751,11 @@ export async function createSimApp(config) {
   }
 
   async function handleScreenshot() {
-    if (!renderer || !camera || switchingBackend) return;
+    if (!renderer || !camera) return;
     try {
       const blob = await renderer.capturePNG(state, getCameraMatricesCompat(camera), simTime);
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      downloadBlob(blob, `${screenshotPrefix}-${activeBackend}-${state.presetId}-${stamp}.png`);
+      downloadBlob(blob, `${screenshotPrefix}-${state.presetId}-${stamp}.png`);
     } catch (err) {
       console.error(`${logPrefix} Screenshot failed:`, err);
       runtimeErrors.push(String(err?.message || err));
@@ -958,7 +848,6 @@ export async function createSimApp(config) {
     const activePreset = getPresetById(state.presetId);
     const baseParams = activePreset ? { ...baseDefaults, ...activePreset.params } : baseDefaults;
     return buildShareableUrl(window.location.href, {
-      backend: activeBackend,
       presetId: state.presetId || null,
       cameraState: camera ? camera.getState() : null,
       state,
@@ -991,7 +880,6 @@ export async function createSimApp(config) {
     getState: () => state,
     getCamera: () => camera,
     getRenderer: () => renderer,
-    getBackend: () => activeBackend,
     getSimTime: () => simTime,
     setSimTime: (v) => {
       simTime = v;
@@ -1130,7 +1018,7 @@ export async function createSimApp(config) {
       const t = ctx.buildTelemetry?.();
       if (!t) return '';
       const fpsStr = Number.isFinite(t.fps) ? `${Math.round(t.fps)} FPS` : '';
-      return [backendLabel(activeBackend), fpsStr].filter(Boolean).join(' · ');
+      return ['WebGPU', fpsStr].filter(Boolean).join(' · ');
     },
     onOpenChange: (isOpen) => syncTourUi(isOpen),
   });
@@ -1139,7 +1027,6 @@ export async function createSimApp(config) {
     simId,
     presets,
     getActivePresetId: () => state.presetId || initialPreset.id,
-    getBackend: () => activeBackend,
     hasAudio: Boolean(audioEngine),
     audioLabel: sonification?.label || '',
     onSelectPreset: (presetId) => selectPreset(presetId, { instant: false }),
@@ -1546,9 +1433,7 @@ export async function createSimApp(config) {
   hud.setSkyStatus('Procedural Sky');
 
   const onResize = () => {
-    if (!switchingBackend) {
-      renderer?.resize(state.resolutionScale, dprCap);
-    }
+    renderer?.resize(state.resolutionScale, dprCap);
   };
   window.addEventListener('resize', onResize);
   if (typeof ResizeObserver === 'function') {
@@ -1556,8 +1441,8 @@ export async function createSimApp(config) {
     resizeObserver.observe(canvas);
   }
 
-  const initResult = await switchBackend(activeBackend, { isInitial: true, persist: false });
-  if (!initResult.backend) {
+  const initResult = await initRenderer();
+  if (!initResult.ok) {
     return null;
   }
 
@@ -1655,23 +1540,11 @@ export async function createSimApp(config) {
   });
 
   const api = {
-    get backend() {
-      return activeBackend;
-    },
     presets,
-
-    getBackend() {
-      return activeBackend;
-    },
-
-    async setBackend(nextBackend) {
-      return switchBackend(nextBackend, { isInitial: false, persist: true });
-    },
 
     getState() {
       const out = {
         ...state,
-        backend: activeBackend,
         dprCap,
         qualityProfile,
         interactiveDragScale,
@@ -1805,7 +1678,7 @@ export async function createSimApp(config) {
           }
         }
       }
-      if (renderer && camera && !switchingBackend) {
+      if (renderer && camera) {
         if (cameraUpdated) {
           resetRendererAccumulationCompat(renderer, true);
         }
@@ -1821,7 +1694,7 @@ export async function createSimApp(config) {
 
     setCamera(camPatch = {}) {
       applyCameraPoseCompat(camera, camPatch, 0);
-      if (renderer && camera && !switchingBackend) {
+      if (renderer && camera) {
         resetRendererAccumulationCompat(renderer, true);
         ctx.renderImmediate({ dt: 0, isMotion: false });
         ctx.pushTelemetry();
@@ -1850,13 +1723,13 @@ export async function createSimApp(config) {
     },
 
     renderNow() {
-      if (!renderer || !camera || switchingBackend) return;
+      if (!renderer || !camera) return;
       ctx.renderImmediate({ dt: 0, isMotion: false });
       ctx.pushTelemetry();
     },
 
     capturePNG() {
-      if (!renderer || !camera || switchingBackend) {
+      if (!renderer || !camera) {
         return Promise.reject(new Error('Renderer is currently unavailable.'));
       }
       return renderer.capturePNG(state, getCameraMatricesCompat(camera), simTime);
@@ -1872,15 +1745,9 @@ export async function createSimApp(config) {
 
     getDiagnostics() {
       const base = {
-        backend: activeBackend,
-        availableBackends: {
-          webgl2: typeof window !== 'undefined' && Boolean(window.WebGL2RenderingContext),
-          webgpu: typeof navigator !== 'undefined' && Boolean(navigator.gpu),
-        },
-        switchingBackend,
+        webgpuSupported: typeof navigator !== 'undefined' && Boolean(navigator.gpu),
         shaderStatus: renderer ? { ...renderer.shaderStatus } : {},
         allShadersCompiled: renderer ? renderer.getAllShadersCompiled() : false,
-        webglRenderer: renderer ? renderer.rendererName : 'Unavailable',
         gpuRenderer: renderer ? renderer.rendererName : 'Unavailable',
         adapterInfo: renderer?.adapterInfo ? { ...renderer.adapterInfo } : null,
         canvasFormat: renderer?.canvasFormat || 'default',
@@ -1945,7 +1812,7 @@ export async function createSimApp(config) {
     const rawDt = (now - lastFrameTime) * 0.001;
     lastFrameTime = now;
 
-    if (switchingBackend || !renderer || !camera || contextLost) {
+    if (!renderer || !camera || contextLost) {
       requestAnimationFrame(frame);
       return;
     }

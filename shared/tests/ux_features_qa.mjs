@@ -2,7 +2,7 @@
 /**
  * Part 2 UX & Observatory Features Hardware Chrome QA Suite:
  *  1. Shareable URL state & deep-linking (/?sim=blackhole&preset=m87&...#s=... redirect & restore)
- *  2. Persistent Graphics & Quality Profiles (Eco / Balanced / Ultra + DPR cap across reload & WebGL2/WebGPU)
+ *  2. Persistent Graphics & Quality Profiles (Eco / Balanced / Ultra + DPR cap across reload on WebGPU)
  *  3. Interactive Physics Tour (I toggle, reticle pins, ] step, preset update, H hide-HUD integration)
  *  4. Cinema Recorder (deterministic PNG frame sequence + WebM MediaRecorder evolution capture)
  */
@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../testing/chromeCdp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
@@ -20,7 +20,7 @@ async function main() {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
   const { server, port } = await startStaticServer({ preferredPort: 8792 });
   const debugPort = 9650 + Math.floor(Math.random() * 250);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: 1280,
     viewportH: 720,
@@ -63,12 +63,12 @@ async function main() {
       return res.result?.value;
     };
 
-    const waitReady = async (handle = '__GARGANTUA__', backend = 'webgl2', maxMs = 20000) => {
+    const waitReady = async (handle = '__GARGANTUA__', maxMs = 20000) => {
       const t0 = Date.now();
       while (Date.now() - t0 < maxMs) {
         try {
           const d = await evalJS(`window.${handle}?.getDiagnostics?.()`);
-          if (d && d.backend === backend && !d.switchingBackend && d.allShadersCompiled) {
+          if (d && d.allShadersCompiled === true) {
             return d;
           }
         } catch {
@@ -109,7 +109,7 @@ async function main() {
     // 1. Boot blackhole and verify Shareable URL State & Deep-Linking
     console.log('1. Testing Shareable URL State & Deep-Linking...');
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/blackhole/` });
-    await waitReady('__GARGANTUA__', 'webgl2');
+    await waitReady('__GARGANTUA__');
 
     const shareUrl = await evalJS(`(() => {
       const api = window.__GARGANTUA__;
@@ -122,7 +122,7 @@ async function main() {
     const parsedShare = new URL(shareUrl);
     const rootRedirectShare = `http://127.0.0.1:${port}/?sim=blackhole&${parsedShare.search.slice(1)}${parsedShare.hash}`;
     await cdp.send('Page.navigate', { url: rootRedirectShare });
-    await waitReady('__GARGANTUA__', 'webgl2');
+    await waitReady('__GARGANTUA__');
     await sleep(300);
 
     const restoredState = await evalJS(`(() => ({
@@ -175,11 +175,11 @@ async function main() {
       'Physics Tour renders reticle pins, steps via ], updates on preset switch, hides with H, and toggles via I'
     );
 
-    // 3. Persistent Graphics & Quality Profiles across reload + WebGPU
+    // 3. Persistent Graphics & Quality Profiles across reload on WebGPU
     console.log('3. Testing Persistent Graphics Profiles & DPR Cap...');
     await evalJS(`window.__GARGANTUA__.setQualityProfile('eco')`);
     await cdp.send('Page.reload', { ignoreCache: false });
-    await waitReady('__GARGANTUA__', 'webgl2');
+    await waitReady('__GARGANTUA__');
     const ecoAfterReload = await evalJS(`({
       prefs: window.__GARGANTUA__.getGraphicsPrefs(),
       reducedGlass: document.body.classList.contains('reduced-glass'),
@@ -187,8 +187,8 @@ async function main() {
     })`);
 
     await evalJS(`window.__GARGANTUA__.setQualityProfile('ultra')`);
-    await evalJS(`window.__GARGANTUA__.setBackend('webgpu')`, true);
-    const ultraWebGPU = await waitReady('__GARGANTUA__', 'webgpu');
+    await cdp.send('Page.reload', { ignoreCache: false });
+    const ultraWebGPU = await waitReady('__GARGANTUA__');
 
     check(
       ecoAfterReload.prefs.profileId === 'eco' &&
@@ -198,7 +198,7 @@ async function main() {
         ecoAfterReload.reducedGlass === true &&
         ultraWebGPU.dprCap === 2.0 &&
         ultraWebGPU.qualityProfile === 'ultra',
-      'Eco/Ultra quality profiles & DPR cap persist across reload and synchronize across WebGL2/WebGPU'
+      'Eco/Ultra quality profiles & DPR cap persist across reloads on WebGPU'
     );
 
     // Reset localStorage so profile stays clean
@@ -207,7 +207,7 @@ async function main() {
     // 4. Cinema Recorder (PNG Frame Sequence + WebM on Supernova)
     console.log('4. Testing Cinema Recorder (PNG Frame Sequence & WebM)...');
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/supernova/` });
-    await waitReady('__SUPERNOVA__', 'webgl2');
+    await waitReady('__SUPERNOVA__');
 
     const framesStart = await evalJS(`(() => {
       window.__SUPERNOVA__.startRecording({ mode: 'turntable', format: 'frames', durationSec: 2, fps: 15 });
@@ -238,7 +238,7 @@ async function main() {
     // 5. Web Audio Sonification Toggle (`M` key on Binary & Pulsar)
     console.log('5. Testing Web Audio Sonification (`M`) on Binary & Pulsar...');
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/binary/` });
-    await waitReady('__BINARY_BH__', 'webgl2');
+    await waitReady('__BINARY_BH__');
     const binAudioBefore = await evalJS(`window.__BINARY_BH__.getDiagnostics().audio`);
     await pressKey('m', 'KeyM', 77);
     await sleep(120);
@@ -247,7 +247,7 @@ async function main() {
     const binAudioOff = await evalJS(`window.__BINARY_BH__.getDiagnostics().audio`);
 
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/pulsar/` });
-    await waitReady('__PULSAR__', 'webgl2');
+    await waitReady('__PULSAR__');
     await pressKey('m', 'KeyM', 77);
     await sleep(120);
     const pulsarAudioOn = await evalJS(`window.__PULSAR__.getDiagnostics().audio`);
@@ -262,21 +262,11 @@ async function main() {
       `binary=${binAudioOn?.readout || 'n/a'}`
     );
 
-    // 6. Live GPU Pass Profiler Overlay (`G` key across WebGL2 & WebGPU) + Service Worker Registration
-    console.log('6. Testing Live GPU Pass Profiler (`G`) on WebGL2 & WebGPU + PWA Service Worker...');
+    // 6. Live GPU Pass Profiler Overlay (`G` key on WebGPU) + Service Worker Registration
+    console.log('6. Testing Live GPU Pass Profiler (`G`) on WebGPU + PWA Service Worker...');
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/blackhole/` });
-    await waitReady('__GARGANTUA__', 'webgl2');
+    await waitReady('__GARGANTUA__');
     await pressKey('g', 'KeyG', 71);
-    await sleep(450);
-    const glProf = await evalJS(`({
-      diag: window.__GARGANTUA__.getDiagnostics().profiler,
-      visible: !document.getElementById('gpu-profiler-overlay')?.hidden,
-      totalText: document.getElementById('gp-total-val')?.textContent?.trim(),
-      badge: document.getElementById('gp-backend-badge')?.textContent?.trim(),
-    })`);
-
-    await evalJS(`window.__GARGANTUA__.setBackend('webgpu')`, true);
-    await waitReady('__GARGANTUA__', 'webgpu');
     await sleep(450);
     const gpuProf = await evalJS(`({
       diag: window.__GARGANTUA__.getDiagnostics().profiler,
@@ -298,16 +288,12 @@ async function main() {
     })()`, true);
 
     check(
-      glProf.visible === true &&
-        glProf.diag?.enabled === true &&
-        glProf.diag?.history?.length >= 1 &&
-        gpuProf.visible === true &&
+      gpuProf.visible === true &&
         gpuProf.diag?.enabled === true &&
-        gpuProf.diag?.backend === 'webgpu' &&
         gpuProf.diag?.history?.length >= 1 &&
         profHiddenAfter === true,
-      'G hotkey opens GPU Pass Profiler across WebGL2 & WebGPU with live pass metrics and closes cleanly',
-      `glTotal=${glProf.totalText} (${glProf.badge}), gpuTotal=${gpuProf.totalText} (${gpuProf.badge})`
+      'G hotkey opens WebGPU Pass Profiler with live pass metrics and closes cleanly',
+      `gpuTotal=${gpuProf.totalText} (${gpuProf.badge})`
     );
 
     check(
@@ -380,7 +366,7 @@ async function main() {
 
     // Verify Help Menu on a second simulator (TDE)
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/sims/tde/` });
-    await waitReady('__TDE__', 'webgl2');
+    await waitReady('__TDE__');
     await pressKey('F1', 'F1', 112);
     const tdeHelp = await evalJS(`(() => ({
       hasBtn: Boolean(document.getElementById('btn-help-menu')),

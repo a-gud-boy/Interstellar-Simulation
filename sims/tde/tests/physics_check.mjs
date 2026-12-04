@@ -2,7 +2,7 @@
 /**
  * Tidal Disruption Event — Relativistic Physics, Hills Criterion, Rees–Phinney t^(-5/3),
  * Outgoing Kerr–Schild Geodesic Verification, ZAMO Tetrad & Camera Orthonormality,
- * JS Syntax Check, and 320-Byte GLSL <-> WGSL Contract Check.
+ * JS Syntax Check, and 320-Byte WGSL Contract Check.
  */
 
 import fs from 'node:fs';
@@ -254,23 +254,13 @@ console.log('\n=== 5. JS Syntax Verification ===');
       console.error(`Syntax error in ${file}:`, err.stderr?.toString() || err.message);
     }
   }
-  assert(allOk && jsFiles.length >= 8, `All ${jsFiles.length} tde JS modules pass node --check`);
+  assert(allOk && jsFiles.length >= 7, `All ${jsFiles.length} tde JS modules pass node --check`);
 }
 
-console.log('\n=== 6. GLSL <-> WGSL 320-Byte Uniform Block & Uniformity Check ===');
+console.log('\n=== 6. WGSL 320-Byte Uniform Block & Uniformity Check ===');
 {
-  const { TDE_FRAG } = await import(path.join(ROOT, 'src/shaders/tde.frag.js'));
   const { TDE_WGSL } = await import(path.join(ROOT, 'src/shaders/tde.wgsl.js'));
   const rawWgsl = fs.readFileSync(path.join(ROOT, 'src/shaders/tde.wgsl'), 'utf8');
-
-  const glHasFields =
-    TDE_FRAG.includes('#version 300 es') &&
-    TDE_FRAG.includes('uniform TdeUniforms') &&
-    TDE_FRAG.includes('sampler3D uVolumeNoise') &&
-    TDE_FRAG.includes('sampler2D uSkyMap') &&
-    TDE_FRAG.includes('sampler2D uProcSkyMap') &&
-    TDE_FRAG.includes('sampler2D uBlackbodyLut') &&
-    TDE_FRAG.includes('sampler2D uBlueNoise');
 
   const wgHasFields =
     TDE_WGSL.includes('struct TdeUniforms') &&
@@ -283,8 +273,8 @@ console.log('\n=== 6. GLSL <-> WGSL 320-Byte Uniform Block & Uniformity Check ==
     rawWgsl.trim() === TDE_WGSL.trim();
 
   assert(
-    glHasFields && wgHasFields,
-    '320-byte TdeUniforms + bindings 0..8 match across GLSL & WGSL with strict WGSL uniformity (zero bare textureSample)'
+    wgHasFields,
+    '320-byte TdeUniforms + bindings 0..8 match canonical WGSL with strict uniformity (zero bare textureSample)'
   );
 }
 

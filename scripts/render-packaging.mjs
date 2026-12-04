@@ -95,9 +95,9 @@ function renderMetainfoXml(version) {
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="${version}" date="2026-12-02">
+    <release version="${version}" date="2026-12-04">
       <description>
-        <p>Smoked Obsidian Liquid Glass UI across the Observatory Homepage, Shared In-Sim HUD, and native Rust desktop app, with Snell-Law SVG bezel refraction and frosted fallbacks.</p>
+        <p>WebGPU-only cutover and single-source WGSL unification across all 9 simulators and native Rust desktop, with diagnostic WebGPU fallback UI and WebGPU vs. Desktop visual parity benchmarking.</p>
       </description>
     </release>
   </releases>

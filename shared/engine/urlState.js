@@ -1,11 +1,10 @@
 /**
  * urlState.js — Shareable URL state serialization & deep-linking across
- * all Interstellar Simulation engines (`?preset=`, `?backend=`, `?tour=`, `#s=<base64url>`).
+ * all Interstellar Simulation engines (`?preset=`, `?tour=`, `#s=<base64url>`).
  * Pure ES module, zero dependencies, safe in both browser and Node.js.
  */
 
 const EXCLUDED_STATE_KEYS = new Set([
-  'backend',
   'paused',
   'presetId',
   'resolutionScale',
@@ -155,7 +154,6 @@ export function computeParamDelta(state, baseParams = {}) {
  * Serializes simulator state into query parameters and optional `#s=` hash payload.
  */
 export function serializeUrlState({
-  backend = null,
   presetId = null,
   cameraState = null,
   state = null,
@@ -163,11 +161,6 @@ export function serializeUrlState({
   tourOpen = false,
 } = {}) {
   const searchParams = new URLSearchParams();
-  if (backend === 'webgpu' || backend === 'webgl2') {
-    if (backend === 'webgpu') {
-      searchParams.set('backend', 'webgpu');
-    }
-  }
   if (typeof presetId === 'string' && presetId.trim()) {
     searchParams.set('preset', presetId.trim());
   }
@@ -227,7 +220,6 @@ function sanitizeParsedRecord(obj) {
 export function parseUrlState(search = '', hash = '') {
   const out = {
     hasState: false,
-    backend: null,
     presetId: null,
     tour: null,
     camera: null,
@@ -236,12 +228,6 @@ export function parseUrlState(search = '', hash = '') {
 
   try {
     const query = new URLSearchParams(String(search || '').replace(/^\?/, ''));
-    const rawBackend = (query.get('backend') || '').trim().toLowerCase();
-    if (rawBackend === 'webgpu' || rawBackend === 'webgl2') {
-      out.backend = rawBackend;
-    } else if (rawBackend === 'webgl') {
-      out.backend = 'webgl2';
-    }
 
     const rawPreset = (query.get('preset') || '').trim();
     if (rawPreset) {

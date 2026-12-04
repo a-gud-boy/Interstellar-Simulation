@@ -16,7 +16,7 @@ await runSimFirefoxQA({
   switchCamera: { distance: 12.0, pivot: [0.5, -0.3, 0.2], azimuthDeg: 52.0, elevationDeg: 24.0, rollDeg: -5.0 },
   roundTripPreset: 'crab',
   roundTripPngName: 'firefox_webgpu_after_switch.png',
-  waitSamples: { initial: 6, afterGL: 6, roundTrip: 10, extra: 12 },
+  waitSamples: { initial: 6, roundTrip: 10, extra: 12 },
   extraPresetStep: {
     stepKey: 'flythroughWebGPU',
     presetId: 'pulsar_cathedral',

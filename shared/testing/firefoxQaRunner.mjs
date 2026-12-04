@@ -55,11 +55,11 @@ function buildInjectedScript(config) {
     const tel = getApi().getTelemetry();
     return { rafCount, fps: tel.fps, diag };
   };
-  const waitReadyBackend = async (backend, timeoutMs = 20000) => {
+  const waitReady = async (timeoutMs = 20000) => {
     const t0 = performance.now();
     while (performance.now() - t0 < timeoutMs) {
       const d = getApi()?.getDiagnostics?.();
-      if (d && d.backend === backend && !d.switchingBackend && d.skyMapLoaded === true) {
+      if (d && d.allShadersCompiled === true && d.skyMapLoaded === true) {
         return d;
       }
       await sleep(120);
@@ -96,8 +96,8 @@ function buildInjectedScript(config) {
     window.addEventListener('error', (e) => report.runtimeErrors.push(String(e.message || e.error)));
     window.addEventListener('unhandledrejection', (e) => report.runtimeErrors.push(String(e.reason)));
 
-    // 1. Initial WebGPU boot (?backend=webgpu) + continuous 2.6s render check
-    await waitReadyBackend('webgpu');
+    // 1. Initial WebGPU boot + continuous 2.6s render check
+    await waitReady();
     getApi().setState({ paused: false, autoOrbit: true });
     const webgpuRun1 = await countRafAndFps(2600);
     getApi().setState({ paused: true, autoOrbit: false });
@@ -106,55 +106,32 @@ function buildInjectedScript(config) {
     const png1 = await postPng('firefox_webgpu.png');
     report.steps.initialWebGPU = { ...webgpuRun1, pngBytes: png1 };
 
-    // 2. Open Controls drawer & switch live WebGPU -> WebGL2 while testing camera preservation
+    // 2. Open Controls drawer, verify no legacy backend toggle, apply camera pose & preset
     document.getElementById('controls-toggle')?.click();
     await sleep(250);
+    const hasLegacyBackendToggle = Boolean(document.getElementById('ctrl-backend'));
     getApi().setState({
       paused: true,
       autoOrbit: false,
       camera: ${cam1Json},
     });
-    const camBefore = getApi().getState().camera;
-
-    document.getElementById('ctrl-backend-webgl2')?.click();
-    const afterGL = await waitReadyBackend('webgl2');
-    const camAfterGL = getApi().getState().camera;
-    getApi().setState({ paused: false, autoOrbit: true });
-    const webglRun = await countRafAndFps(1800);
-    getApi().setState({ paused: true, autoOrbit: false });
-    if (SAMPLE_CFG?.afterGL) await waitSamples(SAMPLE_CFG.afterGL, 2500);
-    await sleep(SAMPLE_CFG ? 250 : 300);
-    const png2 = await postPng('firefox_webgl2.png');
-    report.steps.switchedWebGL2 = {
-      ...webglRun,
-      diagImmediate: afterGL,
-      camBefore,
-      camAfter: camAfterGL,
-      pngBytes: png2,
-    };
-
-    // 3. Switch live BACK WebGL2 -> WebGPU via Controls drawer + verify 2.6s continuous rendering
-    let camBeforeGPU = null;
-    if (SECOND_CAM) {
-      getApi().setState({ paused: true, autoOrbit: false, camera: SECOND_CAM });
-      camBeforeGPU = getApi().getState().camera;
-    }
-    document.getElementById('ctrl-backend-webgpu')?.click();
-    const afterGPU = await waitReadyBackend('webgpu');
-    const camAfterGPU = SECOND_CAM ? getApi().getState().camera : null;
+    const camAfterSet = getApi().getState().camera;
     document.getElementById('controls-close')?.click();
+
+    // 3. Switch preset + verify continuous 2.6s WebGPU rendering & PNG readback
     selectPreset('${roundTripPreset}');
     getApi().setState({ paused: false, autoOrbit: true });
     const webgpuRun2 = await countRafAndFps(2600);
     getApi().setState({ paused: true, autoOrbit: false });
     if (SAMPLE_CFG?.roundTrip) await waitSamples(SAMPLE_CFG.roundTrip, 3000);
     await sleep(SAMPLE_CFG ? 250 : 300);
-    const png3 = await postPng('${roundTripPngName}');
-    report.steps.switchedBackWebGPU = {
+    const png2 = await postPng('${roundTripPngName}');
+    report.steps.presetWebGPU = {
       ...webgpuRun2,
-      diagImmediate: afterGPU,
-      ...(SECOND_CAM ? { camBefore: camBeforeGPU, camAfter: camAfterGPU } : {}),
-      pngBytes: png3,
+      hasLegacyBackendToggle,
+      camTarget: ${cam1Json},
+      camAfterSet,
+      pngBytes: png2,
     };
 
     // 4. Optional extra preset capture on WebGPU
@@ -164,8 +141,8 @@ function buildInjectedScript(config) {
       if (SAMPLE_CFG?.extra) await waitSamples(SAMPLE_CFG.extra, 3500);
       await sleep(250);
       const extraDiag = getApi().getDiagnostics();
-      const png4 = await postPng(EXTRA_STEP.pngName);
-      report.steps[EXTRA_STEP.stepKey] = { diag: extraDiag, pngBytes: png4 };
+      const png3 = await postPng(EXTRA_STEP.pngName);
+      report.steps[EXTRA_STEP.stepKey] = { diag: extraDiag, pngBytes: png3 };
     }
 
     await fetch('/__qa_done', {
@@ -244,7 +221,7 @@ export async function runSimFirefoxQA(config) {
     cameraKind = 'radius',
     extraPresetStep = null,
     secondSwitchCamera = null,
-    roundTripLabel = 'Firefox live round-trip switch WebGL2 -> WebGPU succeeded cleanly',
+    roundTripLabel = 'Firefox WebGPU preset render & PNG readback succeeded cleanly',
   } = config;
 
   fs.mkdirSync(shotDir, { recursive: true });
@@ -257,7 +234,7 @@ export async function runSimFirefoxQA(config) {
     injectScript: script,
   });
 
-  const targetUrl = `http://127.0.0.1:${port}/${simDir}/?backend=webgpu`;
+  const targetUrl = `http://127.0.0.1:${port}/${simDir}/`;
   let sawFirefoxOnNvidia = false;
   let report;
   let stderr = '';
@@ -299,8 +276,7 @@ export async function runSimFirefoxQA(config) {
 
   const s1 = report?.steps?.initialWebGPU;
   check(
-    s1?.diag?.backend === 'webgpu' &&
-      s1?.diag?.allShadersCompiled === true &&
+    s1?.diag?.allShadersCompiled === true &&
       (!requireVolumeBaked || s1?.diag?.volumeBaked === true) &&
       (!requireTidalComputed || s1?.diag?.tidalComputed === true) &&
       s1?.diag?.skyMapLoaded === true,
@@ -314,44 +290,30 @@ export async function runSimFirefoxQA(config) {
   check((s1?.fps || 0) > 2 && (s1?.rafCount || 0) > 15, 'Firefox WebGPU renders continuously over 2.6s', `fps=${s1?.fps}, rafs=${s1?.rafCount}`);
   check((s1?.pngBytes || 0) > 50000, 'Firefox WebGPU capturePNG() offscreen readback valid', `${s1?.pngBytes} bytes`);
 
-  const s2 = report?.steps?.switchedWebGL2;
+  const s2 = report?.steps?.presetWebGPU;
   check(
-    s2?.diag?.backend === 'webgl2' && s2?.diag?.allShadersCompiled === true && s2?.diag?.skyMapLoaded === true,
-    'Firefox live switch WebGPU -> WebGL2 succeeded cleanly',
-    s2?.diag?.webglRenderer
+    s2?.hasLegacyBackendToggle === false,
+    'Controls drawer contains no legacy backend toggle'
   );
   check(
-    checkCameraPreserved(cameraKind, s2?.camBefore, s2?.camAfter),
-    cameraKind === 'pivotDistance'
-      ? 'Firefox preserved camera pose & pivot across WebGPU -> WebGL2 switch'
-      : 'Firefox preserved camera pose across WebGPU -> WebGL2 switch'
+    checkCameraPreserved(cameraKind, s2?.camTarget, s2?.camAfterSet),
+    'Firefox applied programmatic camera pose accurately'
   );
-  check((s2?.fps || 0) > 2 && (s2?.pngBytes || 0) > 50000, 'Firefox WebGL2 renders & exports PNG after switch', `fps=${s2?.fps}, ${s2?.pngBytes} bytes`);
-
-  const s3 = report?.steps?.switchedBackWebGPU;
   check(
-    s3?.diag?.backend === 'webgpu' &&
-      s3?.diag?.allShadersCompiled === true &&
-      (!requireVolumeBaked || s3?.diag?.volumeBaked === true) &&
-      (!s3?.diag?.errors || s3.diag.errors.length === 0),
+    s2?.diag?.allShadersCompiled === true &&
+      (!requireVolumeBaked || s2?.diag?.volumeBaked === true) &&
+      (!s2?.diag?.errors || s2.diag.errors.length === 0),
     roundTripLabel
   );
-  if (secondSwitchCamera) {
-    check(
-      checkCameraPreserved(cameraKind, s3?.camBefore, s3?.camAfter),
-      'Firefox preserved camera pose across WebGL2 -> WebGPU switch'
-    );
-  }
-  check((s3?.fps || 0) > 2 && (s3?.pngBytes || 0) > 50000, 'Firefox WebGPU after round-trip switch renders continuously & exports PNG', `fps=${s3?.fps}, ${s3?.pngBytes} bytes`);
+  check((s2?.fps || 0) > 2 && (s2?.pngBytes || 0) > 50000, 'Firefox WebGPU preset renders continuously & exports PNG', `fps=${s2?.fps}, ${s2?.pngBytes} bytes`);
 
   if (extraPresetStep) {
-    const s4 = report?.steps?.[extraPresetStep.stepKey];
+    const s3 = report?.steps?.[extraPresetStep.stepKey];
     check(
-      s4?.diag?.backend === 'webgpu' &&
-        s4?.diag?.activePreset === extraPresetStep.presetId &&
-        (s4?.pngBytes || 0) > 50000,
+      s3?.diag?.activePreset === extraPresetStep.presetId &&
+        (s3?.pngBytes || 0) > 50000,
       extraPresetStep.label,
-      `${s4?.pngBytes} bytes`
+      `${s3?.pngBytes} bytes`
     );
   }
 

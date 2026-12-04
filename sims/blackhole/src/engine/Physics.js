@@ -87,7 +87,7 @@ export function computeKerrTelemetry(spin, radiusEuclidean, elevationRad) {
 }
 
 /**
- * Zero-allocation frame constants writer for both WebGL2 and WebGPU Gargantua renderers.
+ * Zero-allocation frame constants writer for the WebGPU Gargantua renderer.
  * Packs 10 vec4f blocks (40 floats starting at `offset`):
  *   +0..15:  zamoE0..zamoE3 (4D Lorentzian Gram-Schmidt ZAMO tetrad)
  *   +16..19: camKS_l_2H (lx, ly, lz, 2.0 * H)

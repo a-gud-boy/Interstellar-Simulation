@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Gravitational Lensing Observatory — Analytical & Numerical Physics Verification,
- * Camera Basis & Reflow Guard Check, JS Syntax Check, and 176-Byte GLSL/WGSL
+ * Camera Basis & Reflow Guard Check, JS Syntax Check, and 176-Byte WGSL
  * Uniform/Uniformity Contract Verification Suite.
  */
 
@@ -279,23 +279,13 @@ console.log('\n=== 6. JS Syntax Verification ===');
       console.error(`Syntax error in ${file}:`, err.stderr?.toString() || err.message);
     }
   }
-  assert(allOk && jsFiles.length >= 8, `All ${jsFiles.length} lens-cluster JS modules pass node --check`);
+  assert(allOk && jsFiles.length >= 7, `All ${jsFiles.length} lens-cluster JS modules pass node --check`);
 }
 
-console.log('\n=== 7. GLSL <-> WGSL Uniform Block, Uniformity & Parity Check ===');
+console.log('\n=== 7. WGSL 176-Byte Uniform Block & Uniformity Check ===');
 {
-  const { LENS_CLUSTER_FRAG } = await import(path.join(ROOT, 'src/shaders/lens-cluster.frag.js'));
   const { LENS_CLUSTER_WGSL } = await import(path.join(ROOT, 'src/shaders/lens-cluster.wgsl.js'));
   const rawWgsl = fs.readFileSync(path.join(ROOT, 'src/shaders/lens-cluster.wgsl'), 'utf8');
-
-  const glHasFields =
-    LENS_CLUSTER_FRAG.includes('#version 300 es') &&
-    LENS_CLUSTER_FRAG.includes('uniform LensClusterUniforms') &&
-    LENS_CLUSTER_FRAG.includes('sampler3D uVolumeNoise') &&
-    LENS_CLUSTER_FRAG.includes('sampler2D uSkyMap') &&
-    LENS_CLUSTER_FRAG.includes('sampler2D uProcSkyMap') &&
-    LENS_CLUSTER_FRAG.includes('sampler2D uBlackbodyLut') &&
-    LENS_CLUSTER_FRAG.includes('sampler2D uBlueNoise');
 
   const wgHasFields =
     LENS_CLUSTER_WGSL.includes('struct LensClusterUniforms') &&
@@ -308,8 +298,8 @@ console.log('\n=== 7. GLSL <-> WGSL Uniform Block, Uniformity & Parity Check ===
     rawWgsl.trim() === LENS_CLUSTER_WGSL.trim();
 
   assert(
-    glHasFields && wgHasFields,
-    '176-byte LensClusterUniforms + bindings 0..8 match across GLSL & WGSL with strict WGSL uniformity (zero bare textureSample)'
+    wgHasFields,
+    '176-byte LensClusterUniforms + bindings 0..8 match canonical WGSL with strict uniformity (zero bare textureSample)'
   );
 }
 

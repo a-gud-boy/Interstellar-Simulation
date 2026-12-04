@@ -16,8 +16,8 @@ await runSimFirefoxQA({
   switchCamera: { radius: 14.5, elevationDeg: 10.0, azimuthDeg: -14.0, rollDeg: 2.0, fovDeg: 40.0 },
   roundTripPreset: 'einstein_cross',
   roundTripPngName: 'firefox_einstein_cross_webgpu.png',
-  roundTripLabel: 'Firefox live round-trip switch WebGL2 -> WebGPU (Einstein Cross preset) succeeded cleanly',
-  waitSamples: { initial: 6, afterGL: 6, roundTrip: 10, extra: 12 },
+  roundTripLabel: 'Firefox WebGPU preset render & PNG readback (Einstein Cross preset) succeeded cleanly',
+  waitSamples: { initial: 6, roundTrip: 10, extra: 12 },
   extraPresetStep: {
     stepKey: 'causticFermatWebGPU',
     presetId: 'caustic_fermat',

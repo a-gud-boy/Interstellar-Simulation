@@ -1,6 +1,6 @@
 # Interstellar Simulation — Agent Guide
 
-Static, zero-dependency, dual-backend (**WebGL2 + WebGPU**) relativistic GPU ray-tracer suite. Pure ES modules (`<script type="module" src="./src/main.js">`), no bundler, no `package.json`, GitHub Pages compatible (`.nojekyll` at repo root).
+Static, zero-dependency **WebGPU** relativistic GPU ray-tracer suite backed by single-source **WGSL** shaders shared with the native Rust `wgpu` desktop app. Pure ES modules (`<script type="module" src="./src/main.js">`), no bundler, no `package.json`, GitHub Pages compatible (`.nojekyll` at repo root).
 
 ## Repository Layout & Routing
 
@@ -19,15 +19,15 @@ Static, zero-dependency, dual-backend (**WebGL2 + WebGPU**) relativistic GPU ray
 | `sims/lens-cluster/` | Gravitational Lensing Observatory (Einstein Rings, Caustics & NFW Cluster) | `window.__LENS_CLUSTER__` |
 | `sims/tde/` | Tidal Disruption Event (Kerr Stream Precession, Nozzle Shock & Hills Limit) | `window.__TDE__` |
 
-- Root `index.html` renders the lightweight Observatory Homepage at `/` and `/?hub`, while `?sim=<alias>` redirects via `./shared/simRegistry.js` (forwarding query params such as `?backend=webgpu` and `#s=` state hash, or falling back to `./sims/blackhole/` for unknown aliases).
+- Root `index.html` renders the lightweight Observatory Homepage at `/` and `/?hub`, while `?sim=<alias>` redirects via `./shared/simRegistry.js` (forwarding query params such as `?preset=` and `#s=` state hash, stripping legacy `?backend=`, or falling back to `./sims/blackhole/` for unknown aliases).
 - Cross-sim navigation (`nav[aria-label="Simulation switcher"]`) is mounted dynamically from `shared/ui/simSwitcher.js` and `shared/simRegistry.js` using relative `../../sims/<id>/` links and canonical `#sim-switch-<id>` IDs; local HTTP servers **must serve the repository root**, not an individual simulator folder.
 
 ## Local Launch (`./launch.sh`)
 
-Serves the repo root via `python3 -m http.server` on the first free port in `127.0.0.1:8080..8179` and launches Chrome or Firefox with NVIDIA PRIME/Vulkan offload, or launches the native Rust `desktop/` app:
+Serves the repo root via `python3 -m http.server` on the first free port in `127.0.0.1:8080..8179` and launches Chrome or Firefox with NVIDIA PRIME/Vulkan WebGPU offload, or launches the native Rust `desktop/` app:
 
 ```bash
-# Default: Observatory Homepage (index.html), headed X11 Google Chrome (dark mode)
+# Default: Observatory Homepage (index.html), headed X11 Google Chrome (dark mode, WebGPU)
 ./launch.sh
 
 # Select simulator (--blackhole | --wormhole | --binary | --warp | --supernova | --pulsar | --starflight | --lens-cluster | --tde | --sim <name>)
@@ -41,11 +41,7 @@ Serves the repo root via `python3 -m http.server` on the first free port in `127
 ./launch.sh --lens-cluster
 ./launch.sh --tde
 
-# Start directly in WebGPU (?backend=webgpu) or WebGL2 (?backend=webgl2)
-./launch.sh --webgpu
-./launch.sh --sim warp --webgpu
-
-# Launch in headed Wayland Firefox (NVIDIA WebGL2 + WebGPU readback prefs)
+# Launch in headed Wayland Firefox (NVIDIA WebGPU readback prefs)
 ./launch.sh --firefox --warp
 
 # Launch native Rust desktop app (Observatory Homepage by default, or pass --<sim>)
@@ -63,15 +59,16 @@ Use either the unified runner (`scripts/run-tests.mjs`) or run individual suites
 # Unified runner
 node scripts/run-tests.mjs --physics            # shared/tests/shared_check.mjs + all 9 physics_check.mjs
 node scripts/run-tests.mjs --desktop            # cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation
+node scripts/run-tests.mjs --parity             # scripts/parity-diff.mjs (WebGPU vs Native Desktop wgpu PSNR/SSIM)
 node scripts/run-tests.mjs --all --sim pulsar   # scoped full run (gracefully skips browser/firefox if display/GPU absent)
 
 # 0. Shared layer contracts (registry, single milkyway_4k.jpg, shared LUTs/shaders/UI)
 node shared/tests/shared_check.mjs
 
-# 1. Physics math, syntax (--check), GLSL/WGSL contracts & LUT/sky checks (Node.js only, no browser/GPU)
+# 1. Physics math, syntax (--check), WGSL contracts & LUT/sky checks (Node.js only, no browser/GPU)
 node sims/<id>/tests/physics_check.mjs
 
-# 2. Headed X11 Chrome NVIDIA QA (live WebGL2 <-> WebGPU switch, RAM sky cache, presets, switcher E2E)
+# 2. Headed X11 Chrome NVIDIA WebGPU QA (NVIDIA adapter, 4K sky, presets, switcher E2E)
 node sims/<id>/tests/browser_qa.mjs
 
 # 3. Headed Wayland Firefox NVIDIA WebGPU QA (MOZ_LOG=WebGPU:4, swapchain readback, zero device-lost)
@@ -95,9 +92,9 @@ node sims/<id>/tests/firefox_qa.mjs
 
 ## Hard Invariants
 
-1. **Dual-Backend Parity**: Never modify shader uniforms, physics math, buffer layouts, or post-processing in WebGPU (`src/engine/WebGPURenderer.js`, `src/shaders/*.wgsl.js`, `shared/shaders/*.wgsl.js`) without updating the WebGL2 counterpart (`src/engine/WebGLRenderer.js`, `src/shaders/*.frag.js`, `src/shaders/*.glsl.js`, `shared/shaders/*.glsl.js`) and vice versa.
+1. **Single-Source WGSL & Cross-Platform Parity (WebGPU ↔ Native Desktop `wgpu`)**: Edit canonical `.wgsl` files (`sims/<id>/src/shaders/*.wgsl`, `shared/shaders/*.wgsl`) and regenerate `.wgsl.js` wrappers via `node scripts/sync-wgsl.mjs --write` (verified by `--check`). Keep uniform buffer layouts, physics equations, and post-processing parameters synchronized between web (`sims/<id>/src/engine/Renderer.js`, `shared/engine/SharedPostPipeline.js`) and native Rust (`desktop/`).
 2. **Session Scoping**: Only edit **one** simulation directory per task unless cross-sim propagation is explicitly requested by the user.
 3. **Ignore `docs/ideas.md`**: Do **not** treat `docs/ideas.md` as an active specification, roadmap, or requirements doc, and do **not** read it unless the user explicitly asks.
 4. **Shared Layer vs. Per-Simulator Modules**:
-   - **Shared in `shared/`**: `simRegistry.js`, single canonical `assets/milkyway_4k.jpg` (also embedded by `desktop/src/assets/sky.rs`), `assets/physicalLuts.js`, `assets/skyLoader.js`, `shaders/common.{glsl,wgsl}.js`, `shaders/postConfig.js`, `shaders/post.{glsl,wgsl}.js`, `ui/base.css`, `ui/simSwitcher.js`, and `testing/{staticServer,chromeCdp,firefoxHarness}.mjs`. Editing anything in `shared/` affects multiple simulators (or `desktop/` for the sky JPEG); verify all dependents.
-   - **Per-simulator only**: `sims/<id>/styles.css` holds `:root` Observatory token overrides (+ small sim-specific rules like `#btn-traverse span` in `sims/wormhole`), `sims/<id>/src/ui/ControlsHUD.js` is unique per simulator, `sims/<id>/src/shaders/<id>.*` and `sims/<id>/src/engine/{CameraController,Physics,Presets,WebGLRenderer,WebGPURenderer}.js` hold simulator physics, and `sims/wormhole/` intentionally uses the blue-noise-only subset of `physicalLuts.js` and dual-universe Universe A + B APIs from `skyLoader.js`. `sims/pulsar`, `sims/starflight`, `sims/lens-cluster`, and `sims/tde` pass `'pulsar'`, `'starflight'`, `'lens-cluster'`, and `'tde'` optical profile names into `createPostShaders{GLSL,WGSL}` from `shared/shaders/post.*.js`.
+   - **Shared in `shared/`**: `simRegistry.js`, single canonical `assets/milkyway_4k.jpg` (also embedded by `desktop/src/assets/sky.rs`), `assets/physicalLuts.js`, `assets/skyLoader.js`, `engine/SharedPostPipeline.js`, `engine/SimAppShell.js`, `shaders/common.wgsl.js`, `shaders/postConfig.js`, `shaders/post.wgsl.js`, `ui/base.css`, `ui/simSwitcher.js`, and `testing/{staticServer,chromeCdp,firefoxHarness,firefoxQaRunner}.mjs`. Editing anything in `shared/` affects multiple simulators (or `desktop/` for the sky JPEG / `.wgsl`); verify all dependents.
+   - **Per-simulator only**: `sims/<id>/styles.css` holds `:root` Observatory token overrides (+ small sim-specific rules like `#btn-traverse span` in `sims/wormhole`), `sims/<id>/src/ui/ControlsHUD.js` is unique per simulator, `sims/<id>/src/shaders/<id>.wgsl{,.js}` and `sims/<id>/src/engine/{CameraController,Physics,Presets,Renderer}.js` hold simulator physics and WebGPU rendering, and `sims/wormhole/` intentionally uses the blue-noise-only subset of `physicalLuts.js` and dual-universe Universe A + B APIs from `skyLoader.js`. `sims/pulsar`, `sims/starflight`, `sims/lens-cluster`, and `sims/tde` pass `'pulsar'`, `'starflight'`, `'lens-cluster'`, and `'tde'` optical profile names into `createPostShadersWGSL` from `shared/shaders/post.wgsl.js`.

@@ -22,7 +22,7 @@
       class="sim-canvas"
       aria-label="Interactive relativistic black hole simulation"
     >
-      Your browser requires HTML5 Canvas with WebGL2 or WebGPU to render the relativistic black hole simulation.
+      Your browser requires HTML5 Canvas with WebGPU to render the relativistic black hole simulation.
     </canvas>
 
     <!-- Non-blocking loading indicator while 3D volume bakes / sky map loads -->
@@ -39,16 +39,26 @@
 
     <!-- Renderer unsupported / fatal error fallback notice -->
     <section
-      id="webgl-error"
+      id="webgpu-error"
       class="error-notice glass-surface"
       role="alert"
-      aria-labelledby="webgl-error-title"
+      aria-labelledby="webgpu-error-title"
       hidden
     >
-      <h2 id="webgl-error-title" class="error-title">Renderer Unavailable</h2>
-      <p id="webgl-error-message" class="error-body">
-        Gargantua requires a WebGL2 or WebGPU capable browser and GPU to integrate Kerr geodesics in real time.
+      <h2 id="webgpu-error-title" class="error-title">WebGPU Required</h2>
+      <p id="webgpu-error-message" class="error-body">
+        Gargantua requires a WebGPU capable browser and GPU to integrate Kerr geodesics in real time.
       </p>
+      <ul id="webgpu-error-hints" class="error-hints" hidden></ul>
+      <details id="webgpu-error-details" class="error-details" hidden>
+        <summary>Technical details</summary>
+        <pre id="webgpu-error-detail-text"></pre>
+      </details>
+      <div class="error-actions">
+        <button type="button" id="webgpu-error-retry" class="error-btn error-btn-primary">Reload</button>
+        <a href="../../" class="error-btn">Observatory Home</a>
+        <a href="../../#controls" class="error-btn">Desktop App</a>
+      </div>
     </section>
 
     <!-- HUD Chrome Layer (hidden cleanly as a unit when Hide-HUD mode is active) -->

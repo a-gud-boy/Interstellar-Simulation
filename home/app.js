@@ -8,38 +8,10 @@ import { registerObservatorySw } from '../shared/engine/pwaRegister.js';
 import { initLiquidGlass } from '../shared/ui/liquidGlass.js';
 import { CATEGORIES, SIM_CATALOG_META } from './catalogData.js';
 
-const BACKEND_STORAGE_KEY = 'interstellar-backend';
-
 const state = {
-  backend: readInitialBackend(),
   category: 'all',
   spotlight: 'blackhole',
 };
-
-function readInitialBackend() {
-  try {
-    const params = new URLSearchParams(window.location.search || '');
-    const fromQuery = params.get('backend');
-    if (fromQuery === 'webgpu' || fromQuery === 'webgl2') {
-      return fromQuery;
-    }
-    const stored = window.sessionStorage.getItem(BACKEND_STORAGE_KEY);
-    if (stored === 'webgpu' || stored === 'webgl2') {
-      return stored;
-    }
-  } catch {
-    // sessionStorage unavailable
-  }
-  return 'webgl2';
-}
-
-function persistBackend(backend) {
-  try {
-    window.sessionStorage.setItem(BACKEND_STORAGE_KEY, backend);
-  } catch {
-    // ignore storage errors
-  }
-}
 
 export function getSimMeta(sim) {
   return SIM_CATALOG_META[sim.id];
@@ -59,9 +31,6 @@ function hexToRgbTuple(hex) {
 
 export function buildSimHref(sim, extraParams = {}) {
   const params = new URLSearchParams();
-  if (state.backend === 'webgpu') {
-    params.set('backend', 'webgpu');
-  }
   for (const [k, v] of Object.entries(extraParams)) {
     if (v != null && v !== '') {
       params.set(k, String(v));
@@ -121,7 +90,7 @@ function renderHeroStage(sim) {
     launchBtn.setAttribute('data-sim-launch', sim.id);
     launchBtn.setAttribute(
       'aria-label',
-      `Launch ${sanitizeDisplayTitle(sim.title)} using ${state.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}`
+      `Launch ${sanitizeDisplayTitle(sim.title)}`
     );
   }
 
@@ -291,40 +260,21 @@ function setSpotlight(simId) {
   renderHeroStage(sim);
 }
 
-function updateBackendUI() {
-  const group = document.getElementById('backend-radiogroup');
-  if (group) {
-    for (const btn of group.querySelectorAll('.backend-btn')) {
-      const selected = btn.getAttribute('data-backend') === state.backend;
-      btn.classList.toggle('is-active', selected);
-      btn.setAttribute('aria-checked', selected ? 'true' : 'false');
-    }
+function initWebGPUCompatBanner() {
+  const banner = document.getElementById('webgpu-compat-banner');
+  if (!banner) return;
+
+  const supported = typeof navigator !== 'undefined' && Boolean(navigator.gpu);
+  if (supported) {
+    banner.hidden = true;
+    return;
   }
 
-  for (const link of document.querySelectorAll('a[data-sim-launch]')) {
-    const simId = link.getAttribute('data-sim-launch');
-    const sim = getSimById(simId);
-    if (!sim) continue;
-    const preset = link.getAttribute('data-preset');
-    if (link.id === 'dossier-launch-webgl2') {
-      link.href = `./${sim.dir}/`;
-    } else if (link.id === 'dossier-launch-webgpu') {
-      link.href = `./${sim.dir}/?backend=webgpu`;
-    } else {
-      link.href = buildSimHref(sim, preset ? { preset } : {});
-    }
-  }
-
-  const activeSim = getSimById(state.spotlight);
-  if (activeSim) {
-    const launchBtn = document.getElementById('hero-launch-btn');
-    if (launchBtn) {
-      launchBtn.setAttribute(
-        'aria-label',
-        `Launch ${sanitizeDisplayTitle(activeSim.title)} using ${state.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}`
-      );
-    }
-  }
+  banner.hidden = false;
+  const dismissBtn = document.getElementById('webgpu-compat-dismiss');
+  dismissBtn?.addEventListener('click', () => {
+    banner.hidden = true;
+  });
 }
 
 function initCategoryFilters() {
@@ -344,23 +294,6 @@ function initCategoryFilters() {
       return btn;
     })
   );
-}
-
-function initBackendControls() {
-  const group = document.getElementById('backend-radiogroup');
-  if (!group) return;
-
-  for (const btn of group.querySelectorAll('.backend-btn')) {
-    btn.addEventListener('click', () => {
-      const next = btn.getAttribute('data-backend');
-      if (next !== 'webgl2' && next !== 'webgpu') return;
-      state.backend = next;
-      persistBackend(next);
-      updateBackendUI();
-    });
-  }
-
-  updateBackendUI();
 }
 
 function populateDossier(sim) {
@@ -425,19 +358,13 @@ function populateDossier(sim) {
 
   const cliCmd = document.getElementById('dossier-cli-cmd');
   if (cliCmd) {
-    cliCmd.textContent = `./launch.sh ${meta.cliFlag}${state.backend === 'webgpu' ? ' --webgpu' : ''}`;
+    cliCmd.textContent = `./launch.sh ${meta.cliFlag}`;
   }
 
-  const webgl2Link = document.getElementById('dossier-launch-webgl2');
-  if (webgl2Link) {
-    webgl2Link.setAttribute('data-sim-launch', sim.id);
-    webgl2Link.href = `./${sim.dir}/`;
-  }
-
-  const webgpuLink = document.getElementById('dossier-launch-webgpu');
-  if (webgpuLink) {
-    webgpuLink.setAttribute('data-sim-launch', sim.id);
-    webgpuLink.href = `./${sim.dir}/?backend=webgpu`;
+  const launchLink = document.getElementById('dossier-launch');
+  if (launchLink) {
+    launchLink.setAttribute('data-sim-launch', sim.id);
+    launchLink.href = buildSimHref(sim);
   }
 }
 
@@ -585,7 +512,7 @@ function bootHomepage() {
   renderStageRail();
   initCategoryFilters();
   renderCatalogGrid();
-  initBackendControls();
+  initWebGPUCompatBanner();
   initDialogs();
   initKeyboardNav();
   registerObservatorySw();

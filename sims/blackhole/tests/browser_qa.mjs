@@ -1,23 +1,22 @@
 #!/usr/bin/env node
 /**
- * Gargantua (Unified WebGL2 + WebGPU) — Automated Hardware NVIDIA Chrome QA & Visual Capture Suite
+ * Gargantua (WebGPU) — Automated Hardware NVIDIA Chrome QA & Visual Capture Suite
  *
  * Launches a local static HTTP server + headed X11 GPU-accelerated Google Chrome
- * in dark mode with BOTH WebGL2 and WebGPU enabled on NVIDIA RTX 5060 (matching launch.sh):
- *  1. Verifies default boot uses WebGL2, NVIDIA GL renderer, 4K Milky Way, toggle hidden in drawer
- *  2. Opens Controls drawer and clicks WebGPU toggle -> verifies live switch to NVIDIA Blackwell WebGPU,
- *     zero extra network fetch of milkyway_4k.jpg (RAM blob cache hit), preserved camera pose,
- *     capturePNG(), and all 6 presets' relativistic beaming & shadow asymmetry
- *  3. Opens Controls drawer and clicks WebGL2 toggle -> verifies clean switch BACK to WebGL2,
- *     live sliders, hotkey H, capturePNG(), and non-blank rendered pixels
- *  4. Verifies direct boot via ?backend=webgpu
+ * in dark mode with WebGPU enabled on NVIDIA RTX 5060 (matching launch.sh):
+ *  1. Verifies default /sims/blackhole/ boot initializes WebGPU on hardware NVIDIA Blackwell,
+ *     compiles all WGSL shaders, bakes 128^3 3D volume, loads 4K Milky Way, drawer collapsed
+ *  2. Opens Controls drawer -> verifies legacy backend toggle (#ctrl-backend) is absent,
+ *     verifies live slider input, camera state API, hotkey H, and valid capturePNG() (>50KB)
+ *  3. Captures all 6 presets and verifies relativistic Doppler beaming, blueshift,
+ *     Kerr shadow asymmetry (a=0.998), and Schwarzschild shadow symmetry (a=0)
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
@@ -30,11 +29,11 @@ async function main() {
 
   const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8779 });
   const debugPort = 9450 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: VIEWPORT_W,
     viewportH: VIEWPORT_H,
-    profilePrefix: 'gargantua-unified-qa-',
+    profilePrefix: 'gargantua-webgpu-qa-',
   });
 
   const consoleErrors = [];
@@ -73,6 +72,7 @@ async function main() {
       }
     });
     cdp.on('Network.loadingFailed', (p) => {
+      if (p.canceled) return;
       failedRequests.push(`FAILED: ${p.errorText}`);
     });
 
@@ -99,11 +99,16 @@ async function main() {
       );
     };
 
-    const waitForReadyBackend = async (expectedBackend, maxMs = 30000) => {
+    const waitForReady = async (maxMs = 30000) => {
       const start = Date.now();
       while (Date.now() - start < maxMs) {
         const d = await evalJS(`window.__GARGANTUA__?.getDiagnostics?.()`);
-        if (d && d.backend === expectedBackend && !d.switchingBackend && d.skyMapLoaded === true) {
+        if (
+          d &&
+          d.allShadersCompiled === true &&
+          d.volumeBaked === true &&
+          d.skyMapLoaded === true
+        ) {
           return d;
         }
         await sleep(120);
@@ -222,12 +227,14 @@ async function main() {
     };
 
     const baseUrl = `http://127.0.0.1:${port}/sims/blackhole/`;
-    console.log(`1. Navigating to default URL ${baseUrl} (expects WebGL2 default)...`);
+    console.log(`1. Navigating to ${baseUrl} (WebGPU)...`);
     await cdp.send('Page.navigate', { url: baseUrl });
 
-    const diagWebGLInit = await waitForReadyBackend('webgl2');
-    await waitFrames(25);
-    const pngBytesWebGL = await evalJS(`(async () => {
+    const diagWebGPU = await waitForReady();
+    await waitForSamples(16, 4500);
+    await waitFrames(15);
+    const skyRequestCount = getSkyRequestCount();
+    const pngBytesWebGPU = await evalJS(`(async () => {
       const b = await window.__GARGANTUA__.capturePNG();
       return b ? b.size : 0;
     })()`, true);
@@ -237,102 +244,19 @@ async function main() {
       return !!drawer && drawer.getAttribute('aria-hidden') === 'true' && drawer.inert === true && !drawer.classList.contains('is-open');
     })()`);
 
-    const s1 = await captureShot('01_webgl2_default_hud.png');
-    const statsWebGLInit = await analyzePng(s1.base64);
-    console.log('Captured 01_webgl2_default_hud.png');
+    const s1 = await captureShot('01_webgpu_default_hud.png');
+    const statsWebGPUInit = await analyzePng(s1.base64);
+    console.log('Captured 01_webgpu_default_hud.png');
 
-    // Open Controls drawer and inspect backend toggle
-    await evalJS(`(() => {
-      document.getElementById('controls-toggle')?.click();
-      document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' });
-    })()`);
-    await sleep(350);
-    const toggleCheckWebGL = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        hasBoth: Boolean(btnGL && btnGPU),
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
-    })()`);
-    const s2 = await captureShot('02_controls_drawer_webgl2.png');
-    console.log('Captured 02_controls_drawer_webgl2.png');
-
-    // Set a non-default camera pose before toggling backend to verify state preservation
-    await evalJS(`window.__GARGANTUA__.setState({
-      paused: true,
-      autoOrbit: false,
-      camera: { radius: 22.0, elevationDeg: 14.5, azimuthDeg: 35.0, rollDeg: -3.0 }
-    })`);
-    await waitFrames(4);
-    const camBeforeSwitch = await evalJS(`window.__GARGANTUA__.getState().camera`);
-    const skyFetchesBeforeSwitch = getSkyRequestCount();
-
-    console.log('2. Clicking WebGPU toggle inside Controls drawer...');
-    await evalJS(`document.getElementById('ctrl-backend-webgpu')?.click()`);
-    const diagWebGPU = await waitForReadyBackend('webgpu');
-    await waitForSamples(16, 4500);
-    await waitFrames(5);
-    await evalJS(`document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' })`);
-    await sleep(100);
-    const skyFetchesAfterSwitch = getSkyRequestCount();
-    const camAfterSwitch = await evalJS(`window.__GARGANTUA__.getState().camera`);
-    const toggleCheckWebGPU = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
-    })()`);
-
-    const s3 = await captureShot('03_controls_drawer_webgpu.png');
-    console.log('Captured 03_controls_drawer_webgpu.png');
-
-    // Close drawer for clean WebGPU verification & preset captures
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(300);
-
-    const pngBytesWebGPU = await evalJS(`(async () => {
-      const b = await window.__GARGANTUA__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-
-    const capturePreset = async (presetId, filename, targetSamples = 20) => {
-      await evalJS(`
-        window.__GARGANTUA__.selectPreset('${presetId}', true);
-        window.__GARGANTUA__.setState({ paused: true, autoOrbit: false });
-      `);
-      await waitFrames(6);
-      const d = await waitForSamples(targetSamples, 4500);
-      await waitFrames(4);
-      const shot = await captureShot(filename);
-      const stats = await analyzePng(shot.base64);
-      console.log(`Captured ${filename} (samples=${d?.samples}, leftLuma=${stats.leftBand.luma}, rightLuma=${stats.rightBand.luma}, shadowX=${stats.shadowCore.centroidOffsetXNorm})`);
-      return { file: shot.outPath, samples: d?.samples, stats };
-    };
-
-    const shots = {};
-    shots.gargantua_webgpu = await capturePreset('gargantua', '04_gargantua_webgpu.png', 20);
-    shots.relativistic_webgpu = await capturePreset('relativistic', '05_relativistic_webgpu.png', 20);
-    shots.schwarzschild_webgpu = await capturePreset('schwarzschild', '06_schwarzschild_webgpu.png', 20);
-    shots.millers_webgpu = await capturePreset('millers', '07_millers_webgpu.png', 20);
-    shots.m87_webgpu = await capturePreset('m87', '08_m87_webgpu.png', 20);
-    shots.quasar_webgpu = await capturePreset('quasar', '09_quasar_webgpu.png', 20);
-
-    // 3. Switch BACK from WebGPU to WebGL2 via Controls drawer
-    await evalJS(`window.__GARGANTUA__.selectPreset('gargantua', true); window.__GARGANTUA__.setState({ paused: true, autoOrbit: false });`);
+    // 2. Open Controls drawer, verify legacy backend toggle is removed, test slider & camera pose
+    console.log('2. Opening Controls drawer & verifying WebGPU-only UI, slider, camera & hotkey H...');
     await evalJS(`document.getElementById('controls-toggle')?.click()`);
-    await sleep(300);
-    console.log('3. Clicking WebGL2 toggle inside Controls drawer to switch back...');
-    await evalJS(`document.getElementById('ctrl-backend-webgl2')?.click()`);
-    const diagWebGLAfterSwitch = await waitForReadyBackend('webgl2');
-    await waitForSamples(16, 4500);
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(300);
+    await sleep(350);
+    const backendToggleAbsent = await evalJS(`document.getElementById('ctrl-backend') === null`);
+    await captureShot('02_controls_drawer_webgpu.png');
+    console.log('Captured 02_controls_drawer_webgpu.png');
 
-    // Test slider interaction on WebGL2 after switching back
+    // Test slider interaction
     const sliderTest = await evalJS(`(() => {
       const inputs = Array.from(document.querySelectorAll('input[type="range"]'));
       const tempInput = inputs.find(i => i.id?.toLowerCase().includes('temp')) || inputs[0];
@@ -346,6 +270,20 @@ async function main() {
       tempInput.dispatchEvent(new Event('input', { bubbles: true }));
       return { ok: before.diskTemp !== after.diskTemp, sliderCount: inputs.length };
     })()`);
+
+    // Close drawer for clean camera, hotkey & preset verification
+    await evalJS(`document.getElementById('controls-close')?.click()`);
+    await sleep(300);
+
+    // Verify camera pose API
+    const targetCamera = { radius: 22.0, elevationDeg: 14.5, azimuthDeg: 35.0, rollDeg: -3.0 };
+    await evalJS(`window.__GARGANTUA__.setState({
+      paused: true,
+      autoOrbit: false,
+      camera: ${JSON.stringify(targetCamera)}
+    })`);
+    await waitFrames(4);
+    const camApplied = await evalJS(`window.__GARGANTUA__.getState().camera`);
 
     // Test hotkey H hides and restores HUD
     const pressKey = async (key, code, keyCode) => {
@@ -364,40 +302,38 @@ async function main() {
     await pressKey('h', 'KeyH', 72);
     await waitFrames(4);
 
-    const pngBytesWebGLAfterSwitch = await evalJS(`(async () => {
-      const b = await window.__GARGANTUA__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-    const s10 = await captureShot('10_webgl2_after_switch.png');
-    const statsWebGLAfterSwitch = await analyzePng(s10.base64);
-    console.log('Captured 10_webgl2_after_switch.png');
+    // 3. Capture all 6 presets & verify relativistic physics
+    console.log('3. Capturing all 6 presets on WebGPU...');
+    const capturePreset = async (presetId, filename, targetSamples = 20) => {
+      await evalJS(`
+        window.__GARGANTUA__.selectPreset('${presetId}', true);
+        window.__GARGANTUA__.setState({ paused: true, autoOrbit: false });
+      `);
+      await waitFrames(6);
+      const d = await waitForSamples(targetSamples, 4500);
+      await waitFrames(4);
+      const shot = await captureShot(filename);
+      const stats = await analyzePng(shot.base64);
+      console.log(`Captured ${filename} (samples=${d?.samples}, leftLuma=${stats.leftBand.luma}, rightLuma=${stats.rightBand.luma}, shadowX=${stats.shadowCore.centroidOffsetXNorm})`);
+      return { file: shot.outPath, samples: d?.samples, stats };
+    };
 
-    // 4. Test direct boot with ?backend=webgpu
-    const directUrl = `http://127.0.0.1:${port}/sims/blackhole/?backend=webgpu`;
-    console.log(`4. Navigating directly to ${directUrl}...`);
-    await cdp.send('Page.navigate', { url: directUrl });
-    const diagDirectWebGPU = await waitForReadyBackend('webgpu');
-    await waitFrames(15);
+    const shots = {};
+    shots.gargantua_webgpu = await capturePreset('gargantua', '03_gargantua_webgpu.png', 20);
+    shots.relativistic_webgpu = await capturePreset('relativistic', '04_relativistic_webgpu.png', 20);
+    shots.schwarzschild_webgpu = await capturePreset('schwarzschild', '05_schwarzschild_webgpu.png', 20);
+    shots.millers_webgpu = await capturePreset('millers', '06_millers_webgpu.png', 20);
+    shots.m87_webgpu = await capturePreset('m87', '07_m87_webgpu.png', 20);
+    shots.quasar_webgpu = await capturePreset('quasar', '08_quasar_webgpu.png', 20);
 
     const report = {
-      diagWebGLInit,
       diagWebGPU,
-      diagWebGLAfterSwitch,
-      diagDirectWebGPU,
+      skyRequestCount,
       drawerClosedInitially,
-      toggleCheckWebGL,
-      toggleCheckWebGPU,
-      camBeforeSwitch,
-      camAfterSwitch,
-      skyFetchesBeforeSwitch,
-      skyFetchesAfterSwitch,
-      pngBytes: {
-        webglInit: pngBytesWebGL,
-        webgpu: pngBytesWebGPU,
-        webglAfterSwitch: pngBytesWebGLAfterSwitch,
-      },
-      statsWebGLInit,
-      statsWebGLAfterSwitch,
+      backendToggleAbsent,
+      cameraCheck: { target: targetCamera, applied: camApplied },
+      pngBytesWebGPU,
+      statsWebGPUInit,
       shots,
       sliderTest,
       hudHiddenAfterH,
@@ -406,7 +342,7 @@ async function main() {
 
     fs.writeFileSync(path.join(SHOT_DIR, 'qa_report.json'), JSON.stringify(report, null, 2));
 
-    console.log('\n=== AUTOMATED UNIFIED CHROME QA ASSERTIONS ===');
+    console.log('\n=== AUTOMATED WEBGPU CHROME QA ASSERTIONS ===');
     let qaFail = 0;
     const check = (cond, msg, detail = '') => {
       if (cond) console.log(`  [PASS] ${msg}${detail ? ` — ${detail}` : ''}`);
@@ -417,45 +353,34 @@ async function main() {
     check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
     check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
 
-    check(diagWebGLInit?.backend === 'webgl2', 'Default page boot uses WebGL2', diagWebGLInit?.backend);
-    check(diagWebGLInit?.allShadersCompiled === true, 'WebGL2 shaders compiled cleanly');
-    check(diagWebGLInit?.skyMapLoaded === true, 'WebGL2 4K Milky Way sky loaded');
-    check(
-      /nvidia|rtx 5060/i.test(String(diagWebGLInit?.webglRenderer || '')),
-      'WebGL2 running on hardware NVIDIA RTX 5060 GL',
-      diagWebGLInit?.webglRenderer
-    );
-    check(drawerClosedInitially === true, 'Controls drawer starts collapsed (backend toggle hidden from main viewport)');
-    check(
-      toggleCheckWebGL?.hasBoth && toggleCheckWebGL?.glChecked === 'true' && toggleCheckWebGL?.gpuChecked === 'false',
-      'Controls drawer shows WebGL2 active before toggle'
-    );
-
-    check(diagWebGPU?.backend === 'webgpu', 'Live switch updated active backend to WebGPU', diagWebGPU?.backend);
     check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
     check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
     check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
     check(
-      skyFetchesAfterSwitch === skyFetchesBeforeSwitch,
-      'Switching to WebGPU reused cached 4K sky blob (zero extra network requests)',
-      `skyFetches: ${skyFetchesBeforeSwitch} -> ${skyFetchesAfterSwitch}`
+      !diagWebGPU?.errors || diagWebGPU.errors.length === 0,
+      'WebGPU diagnostics report zero renderer errors',
+      (diagWebGPU?.errors || []).join(' | ')
     );
     check(
       diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell/i.test(String(diagWebGPU?.gpuRenderer || '')),
       'WebGPU running on hardware NVIDIA Blackwell (not SwiftShader)',
       diagWebGPU?.gpuRenderer
     );
-    check(
-      toggleCheckWebGPU?.glChecked === 'false' && toggleCheckWebGPU?.gpuChecked === 'true',
-      'Controls drawer radio state synced to WebGPU after switch'
-    );
+    check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
+    check(backendToggleAbsent === true, 'Controls drawer omits legacy backend switcher (#ctrl-backend === null)');
 
-    const camPreserved =
-      Math.abs(camAfterSwitch.radius - camBeforeSwitch.radius) < 0.1 &&
-      Math.abs(camAfterSwitch.elevationDeg - camBeforeSwitch.elevationDeg) < 0.5 &&
-      Math.abs(camAfterSwitch.azimuthDeg - camBeforeSwitch.azimuthDeg) < 0.5 &&
-      Math.abs(camAfterSwitch.rollDeg - camBeforeSwitch.rollDeg) < 0.5;
-    check(camPreserved, 'Camera pose preserved across WebGL2 -> WebGPU switch');
+    const camAppliedOk =
+      Math.abs((camApplied?.radius ?? 999) - targetCamera.radius) < 0.1 &&
+      Math.abs((camApplied?.elevationDeg ?? 999) - targetCamera.elevationDeg) < 0.5 &&
+      Math.abs((camApplied?.azimuthDeg ?? 999) - targetCamera.azimuthDeg) < 0.5 &&
+      Math.abs((camApplied?.rollDeg ?? 999) - targetCamera.rollDeg) < 0.5;
+    check(camAppliedOk, 'Camera pose updates cleanly via setState()');
+
+    check(
+      statsWebGPUInit.meanLuma > 5 && statsWebGPUInit.pureBlackCenter > 0,
+      'Default WebGPU frame renders non-blank black hole image with dark shadow core',
+      `meanLuma=${statsWebGPUInit.meanLuma}, blackCenter=${statsWebGPUInit.pureBlackCenter}`
+    );
 
     const rel = shots.relativistic_webgpu.stats;
     check(
@@ -481,22 +406,12 @@ async function main() {
       `centroidOffsetX=${schw.shadowCore.centroidOffsetXNorm}`
     );
 
-    check(diagWebGLAfterSwitch?.backend === 'webgl2' && diagWebGLAfterSwitch?.allShadersCompiled === true, 'Live switch BACK WebGPU -> WebGL2 succeeded cleanly');
-    check(
-      statsWebGLAfterSwitch.meanLuma > 5 && statsWebGLAfterSwitch.pureBlackCenter > 0,
-      'WebGL2 after round-trip switch renders non-blank black hole image',
-      `meanLuma=${statsWebGLAfterSwitch.meanLuma}, blackCenter=${statsWebGLAfterSwitch.pureBlackCenter}`
-    );
     check(sliderTest?.ok === true, 'Live slider input updates simulator state cleanly');
     check(hudHiddenAfterH === true, 'Hotkey H cleanly toggles HUD visibility');
     check(
-      pngBytesWebGL > 50000 && pngBytesWebGPU > 50000 && pngBytesWebGLAfterSwitch > 50000,
-      'capturePNG() produces valid PNG Blobs across WebGL2 & WebGPU',
-      `bytes=[${pngBytesWebGL}, ${pngBytesWebGPU}, ${pngBytesWebGLAfterSwitch}]`
-    );
-    check(
-      diagDirectWebGPU?.backend === 'webgpu' && diagDirectWebGPU?.allShadersCompiled === true && (!diagDirectWebGPU?.errors || diagDirectWebGPU.errors.length === 0),
-      'Direct boot via ?backend=webgpu starts cleanly in WebGPU'
+      pngBytesWebGPU > 50000,
+      'capturePNG() produces valid PNG Blob (>50KB) on WebGPU',
+      `bytes=${pngBytesWebGPU}`
     );
 
     console.log(`\nQA REPORT WRITTEN: ${path.join(SHOT_DIR, 'qa_report.json')}`);

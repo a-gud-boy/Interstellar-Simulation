@@ -16,8 +16,8 @@ await runSimFirefoxQA({
   switchCamera: { radius: 26.5, elevationDeg: 28.0, azimuthDeg: 24.0, rollDeg: -4.0, fovDeg: 46.0 },
   roundTripPreset: 'deep_plunge',
   roundTripPngName: 'firefox_deep_plunge_webgpu.png',
-  roundTripLabel: 'Firefox live round-trip switch WebGL2 -> WebGPU (Deep Plunge preset) succeeded cleanly',
-  waitSamples: { initial: 6, afterGL: 6, roundTrip: 10, extra: 12 },
+  roundTripLabel: 'Firefox WebGPU preset render & PNG readback (Deep Plunge preset) succeeded cleanly',
+  waitSamples: { initial: 6, roundTrip: 10, extra: 12 },
   extraPresetStep: {
     stepKey: 'eddingtonFlareWebGPU',
     presetId: 'eddington_flare',

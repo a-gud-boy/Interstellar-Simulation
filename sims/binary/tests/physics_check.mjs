@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Binary BH (Unified WebGL2 + WebGPU) — Relativistic Two-Body Physics,
+ * Binary BH (WebGPU) — Relativistic Two-Body Physics,
  * Eyebrow Shadow Lensing, 2.5PN Inspiral, Cartesian TT GW & Dual-Backend Contract Suite.
  */
 
@@ -254,7 +254,7 @@ console.log('\n=== 4. Pole-Free Cartesian TT Quadrupole Gravitational Wave Verif
   );
 }
 
-console.log('\n=== 5. Unified WebGL2 + WebGPU Codebase & Contract Verification ===');
+console.log('\n=== 5. WebGPU Codebase & WGSL Contract Verification ===');
 {
   const expectedFiles = [
     'index.html',
@@ -266,10 +266,6 @@ console.log('\n=== 5. Unified WebGL2 + WebGPU Codebase & Contract Verification =
     '../../shared/assets/milkyway_4k.jpg',
     '../../shared/assets/skyLoader.js',
     '../../shared/assets/physicalLuts.js',
-    '../../shared/shaders/common.glsl.js',
-    'src/shaders/tidal.glsl.js',
-    'src/shaders/binary.frag.js',
-    '../../shared/shaders/post.glsl.js',
     '../../shared/shaders/common.wgsl.js',
     'src/shaders/tidal.wgsl.js',
     'src/shaders/binary.wgsl.js',
@@ -277,8 +273,7 @@ console.log('\n=== 5. Unified WebGL2 + WebGPU Codebase & Contract Verification =
     'src/engine/Physics.js',
     'src/engine/Presets.js',
     'src/engine/CameraController.js',
-    'src/engine/WebGLRenderer.js',
-    'src/engine/WebGPURenderer.js',
+    'src/engine/Renderer.js',
     'src/ui/ControlsHUD.js',
     'src/main.js',
   ];
@@ -345,68 +340,21 @@ console.log('\n=== 5. Unified WebGL2 + WebGPU Codebase & Contract Verification =
   const binBindings = [...binWgsl.BINARY_BH_WGSL.matchAll(/@group\(0\)\s*@binding\((\d+)\)/g)].map((m) => Number(m[1]));
   assert(
     binBindings.length === 10 && binBindings.every((b, idx) => b === idx),
-    'BINARY_BH_WGSL declares contiguous bindings 0..9 matching WebGPURenderer',
+    'BINARY_BH_WGSL declares contiguous bindings 0..9 matching Renderer.js',
     `bindings=[${binBindings.join(',')}]`
   );
 
   const tidalBindings = [...tidalWgsl.TIDAL_FIELD_COMPUTE_WGSL.matchAll(/@group\(0\)\s*@binding\((\d+)\)/g)].map((m) => Number(m[1]));
   assert(
     tidalBindings.length === 4 && tidalBindings.every((b, idx) => b === idx),
-    'TIDAL_FIELD_COMPUTE_WGSL declares contiguous bindings 0..3 matching WebGPURenderer',
+    'TIDAL_FIELD_COMPUTE_WGSL declares contiguous bindings 0..3 matching Renderer.js',
     `bindings=[${tidalBindings.join(',')}]`
   );
 
-  const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGPURenderer.js'), 'utf8');
+  const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');
   assert(
     gpuRenSrc.includes('288') && gpuRenSrc.includes('binUniformBuf') && gpuRenSrc.includes('tidalPipeline'),
-    'WebGPURenderer.js allocates 288-byte Binary UBO, 64-byte Tidal UBO, and tidal compute pipeline'
-  );
-
-  const commonGlsl = await import(path.resolve(ROOT, '../../shared/shaders/common.glsl.js'));
-  const tidalGlsl = await import(path.join(ROOT, 'src/shaders/tidal.glsl.js'));
-  const binGlsl = await import(path.join(ROOT, 'src/shaders/binary.frag.js'));
-  const postGlsl = await import(path.resolve(ROOT, '../../shared/shaders/post.glsl.js'));
-
-  const glslStages = [
-    commonGlsl.FULLSCREEN_VERT,
-    commonGlsl.NOISE_BAKE_FRAG,
-    tidalGlsl.TIDAL_FIELD_FRAG,
-    binGlsl.BINARY_BH_FRAG,
-    postGlsl.TAA_FRAG,
-    postGlsl.BLOOM_PREFILTER_FRAG,
-    postGlsl.BLOOM_DOWNSAMPLE_FRAG,
-    postGlsl.BLOOM_UPSAMPLE_FRAG,
-    postGlsl.ANAMORPHIC_FRAG,
-    postGlsl.COMPOSITE_FRAG,
-  ];
-  assert(
-    glslStages.every((code) => typeof code === 'string' && code.includes('#version 300 es')),
-    'All 10 GLSL ES 3.00 shader stages declare #version 300 es'
-  );
-
-  function extractUniforms(src) {
-    const set = new Set();
-    const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?\w+\s+(\w+)\s*(?:\[[^\]]*\])?\s*;/g;
-    let m;
-    while ((m = re.exec(src)) !== null) set.add(m[1]);
-    return set;
-  }
-
-  const glRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGLRenderer.js'), 'utf8');
-  const binGlUniforms = extractUniforms(binGlsl.BINARY_BH_FRAG);
-  const unboundBinGl = [...binGlUniforms].filter((u) => !glRenSrc.includes(u));
-  assert(
-    binGlUniforms.size >= 34 && unboundBinGl.length === 0,
-    'binary.frag.js <-> WebGLRenderer.js uniform parity',
-    `declared=${binGlUniforms.size}, unbound=${unboundBinGl.length}`
-  );
-
-  const tidalGlUniforms = extractUniforms(tidalGlsl.TIDAL_FIELD_FRAG);
-  const unboundTidalGl = [...tidalGlUniforms].filter((u) => !glRenSrc.includes(u));
-  assert(
-    tidalGlUniforms.size >= 15 && unboundTidalGl.length === 0,
-    'tidal.glsl.js <-> WebGLRenderer.js uniform parity',
-    `declared=${tidalGlUniforms.size}, unbound=${unboundTidalGl.length}`
+    'Renderer.js allocates 288-byte Binary UBO, 64-byte Tidal UBO, and tidal compute pipeline'
   );
 
   const { DEFAULT_STATE, PRESETS } = await import(path.join(ROOT, 'src/engine/Presets.js'));
@@ -433,11 +381,8 @@ console.log('\n=== 5. Unified WebGL2 + WebGPU Codebase & Contract Verification =
     'DEFAULT_STATE and ControlsHUD.js share all 21 physics/optics parameters'
   );
   assert(
-    hudSrc.includes("key: 'backend'") &&
-      hudSrc.includes("value: 'webgl2'") &&
-      hudSrc.includes("value: 'webgpu'") &&
-      !htmlSrc.includes('ctrl-backend'),
-    'Rendering Backend toggle lives inside collapsible ControlsHUD drawer, not main HUD chrome'
+    !hudSrc.includes("key: 'backend'") && !htmlSrc.includes('ctrl-backend') && htmlSrc.includes('id="webgpu-error"'),
+    'Legacy backend toggle removed and #webgpu-error diagnostic overlay present'
   );
 
   const lutsMod = await import(path.resolve(ROOT, '../../shared/assets/physicalLuts.js'));
@@ -450,7 +395,7 @@ console.log('\n=== 5. Unified WebGL2 + WebGPU Codebase & Contract Verification =
   const gpuLut = lutsMod.createBlackbodyLUT(mockDevice, 512);
   assert(
     Boolean(gpuLut?.texture && gpuUploaded?.size[0] === 512 && gpuUploaded?.desc.format === 'rgba16float'),
-    'physicalLuts.js dual-backend Planck LUT works for WebGPU'
+    'physicalLuts.js Planck LUT works for WebGPU'
   );
 }
 

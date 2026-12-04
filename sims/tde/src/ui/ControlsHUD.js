@@ -3,6 +3,8 @@
  * and collapsible Tidal Stream & Kerr Shock controls drawer for sims/tde/.
  */
 
+import { renderWebGPUErrorOverlay } from '../../../../shared/engine/SimAppShell.js';
+
 const CONTROL_SECTIONS = [
   {
     id: 'encounter',
@@ -219,16 +221,6 @@ const CONTROL_SECTIONS = [
           { value: 1.0, label: '1.0×' },
         ],
       },
-      {
-        type: 'segmented',
-        key: 'backend',
-        label: 'Rendering Backend',
-        options: [
-          { value: 'webgl2', label: 'WebGL2' },
-          { value: 'webgpu', label: 'WebGPU' },
-        ],
-        statusNoteId: 'backend-status-note',
-      },
     ],
   },
 ];
@@ -255,6 +247,7 @@ function setTextIfChanged(el, cache, key, nextText) {
   cache[key] = nextText;
   el.textContent = nextText;
 }
+
 
 export function createHUD({
   state = {},
@@ -295,8 +288,7 @@ export function createHUD({
 
   const loadingIndicator = document.getElementById('loading-indicator');
   const loadingMessage = document.getElementById('loading-message');
-  const errorNotice = document.getElementById('webgl-error');
-  const errorMessage = document.getElementById('webgl-error-message');
+  const errorNotice = document.getElementById('webgpu-error');
 
   const controlBindings = new Map();
   const presetButtons = new Map();
@@ -619,13 +611,8 @@ export function createHUD({
     if (message) setTextIfChanged(loadingMessage, textCache, 'loading', String(message));
   }
 
-  function setError(message) {
-    if (!message) {
-      errorNotice.hidden = true;
-      return;
-    }
-    errorMessage.textContent = String(message);
-    errorNotice.hidden = false;
+  function setError(error) {
+    renderWebGPUErrorOverlay(errorNotice, error);
   }
 
   controlsToggle.addEventListener('click', () => setDrawerOpen(!drawerOpen, { returnFocus: drawerOpen }));
@@ -652,17 +639,6 @@ export function createHUD({
   });
   btnRestoreHud.addEventListener('click', () => onAction('toggleHud'));
 
-  function setBackendState({ backend, busy = false, statusNote = '' } = {}) {
-    const binding = controlBindings.get('backend');
-    if (!binding) return;
-    if (backend) binding.set(backend);
-    if (typeof binding.setDisabled === 'function') binding.setDisabled(Boolean(busy));
-    if (binding.statusEl) {
-      const note = String(statusNote || '').trim();
-      binding.statusEl.textContent = note;
-      binding.statusEl.hidden = !note;
-    }
-  }
 
   buildControls();
   buildPresets();
@@ -675,7 +651,6 @@ export function createHUD({
     updateTelemetry,
     setActivePreset,
     setSkyStatus,
-    setBackendState,
     toggleHud,
     setLoading,
     setError,

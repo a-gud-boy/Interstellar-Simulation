@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Gargantua (Unified WebGL2 + WebGPU) — Exact Kerr-Schild Relativistic Physics,
- * GLSL + WGSL Contract & Dual-Backend Asset Verification Suite.
+ * Gargantua (WebGPU) — Exact Kerr-Schild Relativistic Physics,
+ * WGSL Contract & Asset Verification Suite.
  */
 
 import fs from 'node:fs';
@@ -427,9 +427,9 @@ console.log('\n=== 3. Exact Schwarzschild & Kerr D-Shaped Shadow Geodesic Verifi
 }
 
 // ============================================================================
-// 4. UNIFIED CODEBASE, GLSL + WGSL & DUAL-BACKEND CONTRACT VERIFICATION
+// 4. WEBGPU CODEBASE & WGSL CONTRACT VERIFICATION
 // ============================================================================
-console.log('\n=== 4. Unified WebGL2 + WebGPU Codebase & Contract Verification ===');
+console.log('\n=== 4. WebGPU Codebase & WGSL Contract Verification ===');
 
 const expectedFiles = [
   'index.html',
@@ -441,17 +441,13 @@ const expectedFiles = [
   '../../shared/assets/milkyway_4k.jpg',
   '../../shared/assets/skyLoader.js',
   '../../shared/assets/physicalLuts.js',
-  '../../shared/shaders/common.glsl.js',
-  'src/shaders/blackhole.frag.js',
-  '../../shared/shaders/post.glsl.js',
   '../../shared/shaders/common.wgsl.js',
   'src/shaders/blackhole.wgsl.js',
   '../../shared/shaders/post.wgsl.js',
   'src/engine/Presets.js',
   'src/engine/Physics.js',
   'src/engine/CameraController.js',
-  'src/engine/WebGLRenderer.js',
-  'src/engine/WebGPURenderer.js',
+  'src/engine/Renderer.js',
   'src/ui/ControlsHUD.js',
   'src/main.js',
 ];
@@ -518,81 +514,17 @@ assert(
 const bhBindings = [...bhWgsl.BLACKHOLE_WGSL.matchAll(/@group\(0\)\s*@binding\((\d+)\)/g)].map((m) => Number(m[1]));
 assert(
   bhBindings.length === 9 && bhBindings.every((b, idx) => b === idx),
-  'BLACKHOLE_WGSL declares contiguous bindings 0..8 matching WebGPURenderer',
+  'BLACKHOLE_WGSL declares contiguous bindings 0..8 matching Renderer.js',
   `bindings=[${bhBindings.join(',')}]`
 );
 
-const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGPURenderer.js'), 'utf8');
+const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');
 assert(
   gpuRenSrc.includes('304') && gpuRenSrc.includes('bhUniformBuf') && gpuRenSrc.includes('noisePipeline'),
-  'WebGPURenderer.js allocates 304-byte Blackhole UBO and compute noise pipeline'
+  'Renderer.js allocates 304-byte Blackhole UBO and compute noise pipeline'
 );
 
-// GLSL ES 3.00 shader & WebGLRenderer uniform parity check
-const commonGlsl = await import(path.resolve(ROOT, '../../shared/shaders/common.glsl.js'));
-const bhGlsl = await import(path.join(ROOT, 'src/shaders/blackhole.frag.js'));
-const postGlsl = await import(path.resolve(ROOT, '../../shared/shaders/post.glsl.js'));
-
-const glslStages = [
-  { name: 'FULLSCREEN_VERT', code: commonGlsl.FULLSCREEN_VERT },
-  { name: 'NOISE_BAKE_FRAG', code: commonGlsl.NOISE_BAKE_FRAG },
-  { name: 'BLACKHOLE_FRAG', code: bhGlsl.BLACKHOLE_FRAG },
-  { name: 'TAA_FRAG', code: postGlsl.TAA_FRAG },
-  { name: 'BLOOM_PREFILTER_FRAG', code: postGlsl.BLOOM_PREFILTER_FRAG },
-  { name: 'BLOOM_DOWNSAMPLE_FRAG', code: postGlsl.BLOOM_DOWNSAMPLE_FRAG },
-  { name: 'BLOOM_UPSAMPLE_FRAG', code: postGlsl.BLOOM_UPSAMPLE_FRAG },
-  { name: 'ANAMORPHIC_FRAG', code: postGlsl.ANAMORPHIC_FRAG },
-  { name: 'COMPOSITE_FRAG', code: postGlsl.COMPOSITE_FRAG },
-];
-assert(
-  glslStages.every((s) => typeof s.code === 'string' && s.code.includes('#version 300 es')),
-  'All 9 GLSL ES 3.00 shader stages declare #version 300 es'
-);
-
-function extractUniforms(src) {
-  const set = new Set();
-  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?\w+\s+(\w+)\s*(?:\[[^\]]*\])?\s*;/g;
-  let m;
-  while ((m = re.exec(src)) !== null) set.add(m[1]);
-  return set;
-}
-
-const glRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGLRenderer.js'), 'utf8');
-const postPipeSrc = fs.readFileSync(path.resolve(ROOT, '../../shared/engine/SharedWebGLPostPipeline.js'), 'utf8');
-const bhGlUniforms = extractUniforms(bhGlsl.BLACKHOLE_FRAG);
-const expectedGlContract = [
-  'uVolumeNoise', 'uSkyMap', 'uProcSkyMap', 'uBlackbodyLut', 'uBlueNoise',
-  'uResolution', 'uTime', 'uFrameIndex', 'uJitter', 'uCamPos', 'uCamBasis', 'uFovY',
-  'uSpin', 'uRelativisticMode', 'uLensingStrength', 'uDiskTemp', 'uDiskDensity',
-  'uDiskThickness', 'uDiskOuterRadius', 'uTurbulence', 'uOrbitSpeed', 'uJetIntensity',
-  'uSkyIntensity', 'uSkyMode', 'uSkyRotation', 'uQuality',
-];
-const missingGlInShader = expectedGlContract.filter((u) => !bhGlUniforms.has(u));
-const unboundGl = [...bhGlUniforms].filter((u) => !glRenSrc.includes(u));
-assert(
-  missingGlInShader.length === 0 && unboundGl.length === 0,
-  'blackhole.frag.js <-> WebGLRenderer.js 26-uniform parity',
-  `declared=${bhGlUniforms.size}`
-);
-
-const postGlUniforms = extractUniforms(
-  [
-    postGlsl.TAA_FRAG,
-    postGlsl.BLOOM_PREFILTER_FRAG,
-    postGlsl.BLOOM_DOWNSAMPLE_FRAG,
-    postGlsl.BLOOM_UPSAMPLE_FRAG,
-    postGlsl.ANAMORPHIC_FRAG,
-    postGlsl.COMPOSITE_FRAG,
-  ].join('\n')
-);
-const unboundPostGl = [...postGlUniforms].filter((u) => !(glRenSrc + '\n' + postPipeSrc).includes(u));
-assert(
-  unboundPostGl.length === 0,
-  'post.glsl.js <-> WebGLRenderer.js + SharedWebGLPostPipeline.js uniform parity',
-  `${postGlUniforms.size} post uniforms bound`
-);
-
-// Presets, ControlsHUD & backend toggle placement checks
+// Presets & ControlsHUD checks
 const { DEFAULT_STATE, PRESETS } = await import(path.join(ROOT, 'src/engine/Presets.js'));
 const hudSrc = fs.readFileSync(path.join(ROOT, 'src/ui/ControlsHUD.js'), 'utf8');
 const htmlSrc = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
@@ -615,14 +547,11 @@ assert(
   'DEFAULT_STATE and ControlsHUD.js share all 17 physics/optics parameters'
 );
 assert(
-  hudSrc.includes("key: 'backend'") &&
-    hudSrc.includes("value: 'webgl2'") &&
-    hudSrc.includes("value: 'webgpu'") &&
-    !htmlSrc.includes('ctrl-backend'),
-  'Rendering Backend toggle (WebGL2/WebGPU) lives inside collapsible ControlsHUD drawer, not main HUD chrome'
+  !hudSrc.includes("key: 'backend'") && !htmlSrc.includes('ctrl-backend') && htmlSrc.includes('id="webgpu-error"'),
+  'Legacy backend toggle removed and #webgpu-error diagnostic overlay present'
 );
 
-// Dual-backend physicalLuts.js verification (mock GPUDevice AND mock WebGL2RenderingContext)
+// WebGPU physicalLuts.js verification (mock GPUDevice)
 const lutsMod = await import(path.resolve(ROOT, '../../shared/assets/physicalLuts.js'));
 assert(
   lutsMod.BLACKBODY_T_MIN === 800.0 && lutsMod.BLACKBODY_T_MAX === 40000.0,
@@ -644,26 +573,6 @@ const gpuLutRes = lutsMod.createBlackbodyLUT(mockDevice, 512);
 assert(
   Boolean(gpuLutRes?.texture && gpuLutRes?.view && gpuUploaded?.size[0] === 512 && gpuUploaded?.desc.format === 'rgba16float'),
   'createBlackbodyLUT handles WebGPU GPUDevice (512x1 rgba16float)'
-);
-
-let glUploaded = null;
-const mockGl = {
-  TEXTURE_2D: 0x0de1, RGBA16F: 0x881a, RGBA8: 0x8058, RGBA: 0x1908,
-  HALF_FLOAT: 0x140b, UNSIGNED_BYTE: 0x1401, TEXTURE_MIN_FILTER: 0x2801,
-  TEXTURE_MAG_FILTER: 0x2800, TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803,
-  LINEAR: 0x2601, CLAMP_TO_EDGE: 0x812f, NO_ERROR: 0,
-  createTexture: () => ({ id: 'mockGlTex' }),
-  bindTexture: () => {},
-  texParameteri: () => {},
-  getError: () => 0,
-  texImage2D: (_t, _l, internalFormat, width, height, _b, _f, type, data) => {
-    glUploaded = { internalFormat, width, height, type, data };
-  },
-};
-const glLutRes = lutsMod.createBlackbodyLUT(mockGl, 512);
-assert(
-  Boolean(glLutRes?.texture && glUploaded?.width === 512 && glUploaded?.internalFormat === mockGl.RGBA16F),
-  'createBlackbodyLUT handles WebGL2RenderingContext (512x1 RGBA16F)'
 );
 
 if (gpuUploaded?.data) {

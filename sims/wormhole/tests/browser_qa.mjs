@@ -1,26 +1,26 @@
 #!/usr/bin/env node
 /**
- * Wormhole Simulator (Unified WebGL2 + WebGPU) — Automated Hardware NVIDIA Chrome QA & E2E Switcher Suite
+ * Wormhole Simulator (WebGPU) — Automated Hardware NVIDIA Chrome QA & E2E Switcher Suite
  *
- * Serves the Trial workspace root so BOTH /sims/wormhole/ and /sims/blackhole/ resolve cleanly.
- * Launches headed X11 GPU-accelerated Google Chrome in dark mode with BOTH WebGL2 and WebGPU
- * enabled on NVIDIA RTX 5060 (matching launch.sh):
- *  1. Verifies default /sims/wormhole/ boot uses WebGL2, NVIDIA GL renderer, 4K Milky Way, drawer collapsed
- *  2. Opens Controls drawer and clicks #ctrl-backend-webgpu -> verifies live switch to NVIDIA Blackwell WebGPU,
- *     zero extra network fetch of milkyway_4k.jpg, preserved camera pose, valid capturePNG() (>50KB)
+ * Serves the repository root so BOTH /sims/wormhole/ and /sims/blackhole/ resolve cleanly.
+ * Launches headed X11 GPU-accelerated Google Chrome in dark mode with WebGPU enabled on NVIDIA RTX 5060:
+ *  1. Verifies default /sims/wormhole/ boot initializes WebGPU on hardware NVIDIA Blackwell,
+ *     compiles all WGSL shaders, bakes 128^3 3D volume, loads 4K Milky Way, drawer collapsed
+ *  2. Opens Controls drawer -> verifies legacy backend toggle (#ctrl-backend) is absent,
+ *     verifies live slider input, camera pose API, hotkey H, and valid capturePNG() (>50KB)
  *  3. Verifies bi-universal portal rendering (portal center Universe B golden-amber/teal nebula vs outer
- *     field Universe A Milky Way) and captures all 6 presets (interstellar, ellis, tunnel, crossing, universe_b, einstein)
+ *     field Universe A Milky Way), captures all 6 presets (interstellar, ellis, tunnel, crossing, universe_b, einstein)
+ *     plus zoomed-out l=30.04 M verification frame
  *  4. Verifies Traverse (T) smoothly flies camera across l=0 from Universe A (l>0) into Universe B (l<0)
- *  5. Switches BACK to WebGL2 -> verifies valid PNG (>50KB), non-blank frame, slider & H hotkey
- *  6. E2E Cross-Sim Switcher test: /sims/blackhole/?backend=webgpu -> #sim-switch-link -> /sims/wormhole/?backend=webgpu
- *     -> #sim-switch-link -> /sims/blackhole/?backend=webgpu cleanly on WebGPU with zero errors
+ *  5. E2E Cross-Sim Switcher test: /sims/blackhole/ -> #sim-switch-wormhole -> /sims/wormhole/
+ *     -> #sim-switch-blackhole -> /sims/blackhole/ with clean hrefs (no ?backend=) and zero errors
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, launchChromeDualCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
@@ -33,11 +33,11 @@ async function main() {
 
   const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8789 });
   const debugPort = 9550 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: VIEWPORT_W,
     viewportH: VIEWPORT_H,
-    profilePrefix: 'wormhole-unified-qa-',
+    profilePrefix: 'wormhole-webgpu-qa-',
   });
 
   const consoleErrors = [];
@@ -103,7 +103,7 @@ async function main() {
       );
     };
 
-    const waitForReadyBackend = async (expectedBackend, apiGlobal = '__WORMHOLE__', urlPart = '', maxMs = 30000) => {
+    const waitForReady = async (apiGlobal = '__WORMHOLE__', urlPart = '', maxMs = 30000) => {
       const start = Date.now();
       while (Date.now() - start < maxMs) {
         try {
@@ -115,8 +115,8 @@ async function main() {
           if (
             res?.urlOk &&
             res?.diag &&
-            res.diag.backend === expectedBackend &&
-            !res.diag.switchingBackend &&
+            res.diag.allShadersCompiled === true &&
+            res.diag.volumeBaked === true &&
             res.diag.skyMapLoaded === true
           ) {
             return res;
@@ -235,16 +235,18 @@ async function main() {
     };
 
     // =========================================================================
-    // 1. Default /sims/wormhole/ boot (WebGL2, NVIDIA RTX 5060, drawer collapsed)
+    // 1. Default /sims/wormhole/ boot (WebGPU, NVIDIA Blackwell, drawer collapsed)
     // =========================================================================
     const baseUrl = `http://127.0.0.1:${port}/sims/wormhole/`;
-    console.log(`1. Navigating to default URL ${baseUrl} (expects WebGL2 default)...`);
+    console.log(`1. Navigating to ${baseUrl} (WebGPU)...`);
     await cdp.send('Page.navigate', { url: baseUrl });
 
-    const initRes = await waitForReadyBackend('webgl2', '__WORMHOLE__', '/sims/wormhole/');
-    const diagWebGLInit = initRes?.diag;
-    await waitFrames(25);
-    const pngBytesWebGL = await evalJS(`(async () => {
+    const initRes = await waitForReady('__WORMHOLE__', '/sims/wormhole/');
+    const diagWebGPU = initRes?.diag;
+    await waitForSamples(16, '__WORMHOLE__', 4500);
+    await waitFrames(15);
+    const skyRequestCountInit = getSkyRequestCount();
+    const pngBytesWebGPU = await evalJS(`(async () => {
       const b = await window.__WORMHOLE__.capturePNG();
       return b ? b.size : 0;
     })()`, true);
@@ -254,70 +256,64 @@ async function main() {
       return !!drawer && drawer.getAttribute('aria-hidden') === 'true' && drawer.inert === true && !drawer.classList.contains('is-open');
     })()`);
 
-    const s1 = await captureShot('01_wormhole_webgl2_default_hud.png');
-    const statsWebGLInit = await analyzePortalPng(s1.base64);
-    console.log('Captured 01_wormhole_webgl2_default_hud.png');
+    const s1 = await captureShot('01_webgpu_default_hud.png');
+    const statsWebGPUInit = await analyzePortalPng(s1.base64);
+    console.log('Captured 01_webgpu_default_hud.png');
 
     // =========================================================================
-    // 2. Open Controls drawer & switch live WebGL2 -> WebGPU
+    // 2. Open Controls drawer, verify WebGPU-only UI, slider, camera & hotkey H
     // =========================================================================
-    await evalJS(`(() => {
-      document.getElementById('controls-toggle')?.click();
-      document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' });
-    })()`);
+    console.log('2. Opening Controls drawer & verifying WebGPU-only UI, slider, camera & hotkey H...');
+    await evalJS(`document.getElementById('controls-toggle')?.click()`);
     await sleep(350);
-    const toggleCheckWebGL = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        hasBoth: Boolean(btnGL && btnGPU),
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
-    })()`);
-    await captureShot('02_wormhole_controls_drawer_webgl2.png');
+    const backendToggleAbsent = await evalJS(`document.getElementById('ctrl-backend') === null`);
+    await captureShot('02_controls_drawer_webgpu.png');
 
-    // Non-default camera pose before switch to verify pose preservation
-    await evalJS(`window.__WORMHOLE__.setState({
-      paused: true,
-      autoOrbit: false,
-      camera: { l: 11.5, elevationDeg: 11.0, azimuthDeg: 28.0, lookYawDeg: 2.0, lookPitchDeg: -1.5, rollDeg: -3.5 }
-    })`);
-    await waitFrames(4);
-    const camBeforeSwitch = await evalJS(`window.__WORMHOLE__.getState().camera`);
-    const skyFetchesBeforeSwitch = getSkyRequestCount();
-
-    console.log('2. Clicking #ctrl-backend-webgpu inside Controls drawer...');
-    await evalJS(`document.getElementById('ctrl-backend-webgpu')?.click()`);
-    const gpuRes = await waitForReadyBackend('webgpu', '__WORMHOLE__', '/sims/wormhole/');
-    const diagWebGPU = gpuRes?.diag;
-    await waitForSamples(16, '__WORMHOLE__', 4500);
-    await waitFrames(5);
-    await evalJS(`document.getElementById('ctrl-backend')?.scrollIntoView({ block: 'end' })`);
-    await sleep(100);
-    const skyFetchesAfterSwitch = getSkyRequestCount();
-    const camAfterSwitch = await evalJS(`window.__WORMHOLE__.getState().camera`);
-    const toggleCheckWebGPU = await evalJS(`(() => {
-      const btnGL = document.getElementById('ctrl-backend-webgl2');
-      const btnGPU = document.getElementById('ctrl-backend-webgpu');
-      return {
-        glChecked: btnGL?.getAttribute('aria-checked'),
-        gpuChecked: btnGPU?.getAttribute('aria-checked'),
-      };
+    const sliderTest = await evalJS(`(() => {
+      const inputs = Array.from(document.querySelectorAll('input[type="range"]'));
+      const target = document.getElementById('ctrl-throatGlow') || inputs[0];
+      if (!target) return { ok: false, count: inputs.length };
+      const key = target.id.replace(/^ctrl-/, '');
+      const before = JSON.parse(JSON.stringify(window.__WORMHOLE__.getState()));
+      const origVal = target.value;
+      const nextVal = String(Math.min(Number(target.max || 1), Math.max(Number(target.min || 0), Number(origVal) + 0.15)));
+      target.value = nextVal;
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+      const after = JSON.parse(JSON.stringify(window.__WORMHOLE__.getState()));
+      target.value = origVal;
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+      return { ok: before[key] !== after[key], key, sliderCount: inputs.length };
     })()`);
 
-    await captureShot('03_wormhole_controls_drawer_webgpu.png');
     await evalJS(`document.getElementById('controls-close')?.click()`);
     await sleep(300);
 
-    const pngBytesWebGPU = await evalJS(`(async () => {
-      const b = await window.__WORMHOLE__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
+    // Non-default camera pose API verification
+    const targetCamera = {
+      l: 11.5,
+      elevationDeg: 11.0,
+      azimuthDeg: 28.0,
+      lookYawDeg: 2.0,
+      lookPitchDeg: -1.5,
+      rollDeg: -3.5,
+    };
+    await evalJS(`window.__WORMHOLE__.setState({
+      paused: true,
+      autoOrbit: false,
+      camera: ${JSON.stringify(targetCamera)}
+    })`);
+    await waitFrames(4);
+    const camApplied = await evalJS(`window.__WORMHOLE__.getState().camera`);
+
+    await pressKey('h', 'KeyH', 72);
+    const hudHiddenAfterH = await evalJS(`!!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
+    await pressKey('h', 'KeyH', 72);
+    await waitFrames(4);
 
     // =========================================================================
     // 3. Bi-universal portal rendering & capture all 6 presets on WebGPU
     // =========================================================================
+    console.log('3. Capturing all 6 presets + zoomed-out 30M frame on WebGPU...');
     const capturePreset = async (presetId, filename, targetSamples = 20) => {
       await evalJS(`
         window.__WORMHOLE__.selectPreset('${presetId}', true);
@@ -335,12 +331,12 @@ async function main() {
     };
 
     const shots = {};
-    shots.interstellar = await capturePreset('interstellar', '04_interstellar_webgpu.png', 20);
-    shots.ellis = await capturePreset('ellis', '05_ellis_webgpu.png', 20);
-    shots.tunnel = await capturePreset('tunnel', '06_tunnel_webgpu.png', 20);
-    shots.crossing = await capturePreset('crossing', '07_crossing_webgpu.png', 20);
-    shots.universe_b = await capturePreset('universe_b', '08_universe_b_webgpu.png', 20);
-    shots.einstein = await capturePreset('einstein', '09_einstein_webgpu.png', 20);
+    shots.interstellar = await capturePreset('interstellar', '03_interstellar_webgpu.png', 20);
+    shots.ellis = await capturePreset('ellis', '04_ellis_webgpu.png', 20);
+    shots.tunnel = await capturePreset('tunnel', '05_tunnel_webgpu.png', 20);
+    shots.crossing = await capturePreset('crossing', '06_crossing_webgpu.png', 20);
+    shots.universe_b = await capturePreset('universe_b', '07_universe_b_webgpu.png', 20);
+    shots.einstein = await capturePreset('einstein', '08_einstein_webgpu.png', 20);
 
     // Zoomed-out l=30.04 M verification shot on WebGPU (matches user screenshot angle)
     await evalJS(`
@@ -354,8 +350,8 @@ async function main() {
     await waitFrames(6);
     await waitForSamples(20, '__WORMHOLE__', 4500);
     await waitFrames(4);
-    await captureShot('14_zoomed_out_30M_webgpu.png');
-    console.log('Captured 14_zoomed_out_30M_webgpu.png');
+    await captureShot('09_zoomed_out_30M_webgpu.png');
+    console.log('Captured 09_zoomed_out_30M_webgpu.png');
 
     // =========================================================================
     // 4. Test Traverse (T) flies across l=0 from Universe A (l>0) -> Universe B (l<0)
@@ -386,76 +382,16 @@ async function main() {
       tel: window.__WORMHOLE__.getTelemetry(),
     })`);
     await waitFrames(6);
-    await captureShot('10_wormhole_after_traverse_univB.png');
+    await captureShot('10_after_traverse_univB.png');
     console.log(`Traverse (T): l ${traverseStart.cam.l.toFixed(2)} -> ${traverseEnd.cam.l.toFixed(2)} (${traverseEnd.tel.region})`);
 
     // =========================================================================
-    // 5. Switch BACK to WebGL2 & verify valid PNG, non-blank frame, slider & H
+    // 5. E2E Cross-Sim Switcher: /sims/blackhole/ <-> /sims/wormhole/ (clean URLs)
     // =========================================================================
-    console.log('5. Switching BACK from WebGPU to WebGL2...');
-    await evalJS(`
-      window.__WORMHOLE__.selectPreset('interstellar', true);
-      window.__WORMHOLE__.setState({ paused: true, autoOrbit: false });
-      document.getElementById('controls-toggle')?.click();
-    `);
-    await sleep(300);
-    await evalJS(`document.getElementById('ctrl-backend-webgl2')?.click()`);
-    const glBackRes = await waitForReadyBackend('webgl2', '__WORMHOLE__', '/sims/wormhole/');
-    const diagWebGLAfterSwitch = glBackRes?.diag;
-    await waitForSamples(16, '__WORMHOLE__', 4500);
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(300);
-
-    const sliderTest = await evalJS(`(() => {
-      const inputs = Array.from(document.querySelectorAll('input[type="range"]'));
-      const target = document.getElementById('ctrl-throatGlow') || inputs[0];
-      if (!target) return { ok: false, count: inputs.length };
-      const key = target.id.replace(/^ctrl-/, '');
-      const before = JSON.parse(JSON.stringify(window.__WORMHOLE__.getState()));
-      const origVal = target.value;
-      const nextVal = String(Math.min(Number(target.max || 1), Math.max(Number(target.min || 0), Number(origVal) + 0.15)));
-      target.value = nextVal;
-      target.dispatchEvent(new Event('input', { bubbles: true }));
-      const after = JSON.parse(JSON.stringify(window.__WORMHOLE__.getState()));
-      target.value = origVal;
-      target.dispatchEvent(new Event('input', { bubbles: true }));
-      return { ok: before[key] !== after[key], key, sliderCount: inputs.length };
-    })()`);
-
-    await pressKey('h', 'KeyH', 72);
-    const hudHiddenAfterH = await evalJS(`!!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
-    await pressKey('h', 'KeyH', 72);
-    await waitFrames(4);
-
-    const pngBytesWebGLAfterSwitch = await evalJS(`(async () => {
-      const b = await window.__WORMHOLE__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-    const s11 = await captureShot('11_wormhole_webgl2_after_switch.png');
-    const statsWebGLAfterSwitch = await analyzePortalPng(s11.base64);
-
-    // Zoomed-out l=30.04 M verification shot on WebGL2 (matches user screenshot angle)
-    await evalJS(`
-      window.__WORMHOLE__.selectPreset('interstellar', true);
-      window.__WORMHOLE__.setState({
-        paused: true,
-        autoOrbit: false,
-        camera: { l: 30.04, elevationDeg: 6.0, azimuthDeg: 0.0, lookYawDeg: 0.0, lookPitchDeg: 0.0, rollDeg: -4.0, fovDeg: 48.0 }
-      });
-    `);
-    await waitFrames(6);
-    await waitForSamples(20, '__WORMHOLE__', 4500);
-    await waitFrames(4);
-    await captureShot('15_zoomed_out_30M_webgl2.png');
-    console.log('Captured 15_zoomed_out_30M_webgl2.png');
-
-    // =========================================================================
-    // 6. E2E Cross-Sim Switcher: /sims/blackhole/?backend=webgpu <-> /sims/wormhole/?backend=webgpu
-    // =========================================================================
-    console.log('6. Running E2E Cross-Sim Switcher test on ?backend=webgpu...');
-    const bhWebgpuUrl = `http://127.0.0.1:${port}/sims/blackhole/?backend=webgpu`;
-    await cdp.send('Page.navigate', { url: bhWebgpuUrl });
-    const bhInitRes = await waitForReadyBackend('webgpu', '__GARGANTUA__', '/sims/blackhole/');
+    console.log('5. Running E2E Cross-Sim Switcher test (clean URLs, WebGPU)...');
+    const bhUrl = `http://127.0.0.1:${port}/sims/blackhole/`;
+    await cdp.send('Page.navigate', { url: bhUrl });
+    const bhInitRes = await waitForReady('__GARGANTUA__', '/sims/blackhole/');
     await waitFrames(12);
 
     const bhSwitcherCheck = await evalJS(`(() => {
@@ -470,7 +406,7 @@ async function main() {
     })()`);
 
     await evalJS(`document.getElementById('sim-switch-wormhole')?.click()`);
-    const whFromSwitchRes = await waitForReadyBackend('webgpu', '__WORMHOLE__', '/sims/wormhole/');
+    const whFromSwitchRes = await waitForReady('__WORMHOLE__', '/sims/wormhole/');
     await waitFrames(15);
     const whSwitcherCheck = await evalJS(`(() => {
       const link = document.getElementById('sim-switch-blackhole');
@@ -483,31 +419,21 @@ async function main() {
         search: window.location.search,
       };
     })()`);
-    await captureShot('12_e2e_wormhole_via_switcher.png');
+    await captureShot('11_e2e_wormhole_via_switcher.png');
 
     await evalJS(`document.getElementById('sim-switch-blackhole')?.click()`);
-    const bhBackRes = await waitForReadyBackend('webgpu', '__GARGANTUA__', '/sims/blackhole/');
+    const bhBackRes = await waitForReady('__GARGANTUA__', '/sims/blackhole/');
     await waitFrames(15);
-    await captureShot('13_e2e_blackhole_back_via_switcher.png');
+    await captureShot('12_e2e_blackhole_back_via_switcher.png');
 
     const report = {
-      diagWebGLInit,
       diagWebGPU,
-      diagWebGLAfterSwitch,
+      skyRequestCountInit,
       drawerClosedInitially,
-      toggleCheckWebGL,
-      toggleCheckWebGPU,
-      camBeforeSwitch,
-      camAfterSwitch,
-      skyFetchesBeforeSwitch,
-      skyFetchesAfterSwitch,
-      pngBytes: {
-        webglInit: pngBytesWebGL,
-        webgpu: pngBytesWebGPU,
-        webglAfterSwitch: pngBytesWebGLAfterSwitch,
-      },
-      statsWebGLInit,
-      statsWebGLAfterSwitch,
+      backendToggleAbsent,
+      cameraCheck: { target: targetCamera, applied: camApplied },
+      pngBytesWebGPU,
+      statsWebGPUInit,
       shots,
       traverse: { traverseStart, traverseEnd, lTrace },
       sliderTest,
@@ -526,7 +452,7 @@ async function main() {
 
     fs.writeFileSync(path.join(SHOT_DIR, 'qa_report.json'), JSON.stringify(report, null, 2));
 
-    console.log('\n=== AUTOMATED WORMHOLE CHROME QA ASSERTIONS ===');
+    console.log('\n=== AUTOMATED WORMHOLE WEBGPU CHROME QA ASSERTIONS ===');
     let qaFail = 0;
     const check = (cond, msg, detail = '') => {
       if (cond) console.log(`  [PASS] ${msg}${detail ? ` — ${detail}` : ''}`);
@@ -537,45 +463,34 @@ async function main() {
     check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
     check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
 
-    check(diagWebGLInit?.backend === 'webgl2', 'Default /sims/wormhole/ boot uses WebGL2', diagWebGLInit?.backend);
-    check(diagWebGLInit?.allShadersCompiled === true, 'WebGL2 shaders compiled cleanly');
-    check(diagWebGLInit?.skyMapLoaded === true, 'WebGL2 4K Milky Way sky loaded');
-    check(
-      /nvidia|rtx 5060/i.test(String(diagWebGLInit?.webglRenderer || '')),
-      'WebGL2 running on hardware NVIDIA RTX 5060 GL',
-      diagWebGLInit?.webglRenderer
-    );
-    check(drawerClosedInitially === true, 'Controls drawer starts collapsed (backend toggle hidden from main viewport)');
-    check(
-      toggleCheckWebGL?.hasBoth && toggleCheckWebGL?.glChecked === 'true' && toggleCheckWebGL?.gpuChecked === 'false',
-      'Controls drawer shows WebGL2 active before toggle'
-    );
-
-    check(diagWebGPU?.backend === 'webgpu', 'Live switch updated active backend to WebGPU', diagWebGPU?.backend);
     check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
     check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
     check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
     check(
-      skyFetchesAfterSwitch === skyFetchesBeforeSwitch,
-      'Switching to WebGPU reused cached 4K sky blob (zero extra network requests)',
-      `skyFetches: ${skyFetchesBeforeSwitch} -> ${skyFetchesAfterSwitch}`
+      !diagWebGPU?.errors || diagWebGPU.errors.length === 0,
+      'WebGPU diagnostics report zero renderer errors',
+      (diagWebGPU?.errors || []).join(' | ')
     );
     check(
       diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell/i.test(String(diagWebGPU?.gpuRenderer || '')),
       'WebGPU running on hardware NVIDIA Blackwell (not SwiftShader)',
       diagWebGPU?.gpuRenderer
     );
-    check(
-      toggleCheckWebGPU?.glChecked === 'false' && toggleCheckWebGPU?.gpuChecked === 'true',
-      'Controls drawer radio state synced to WebGPU after switch'
-    );
+    check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
+    check(backendToggleAbsent === true, 'Controls drawer omits legacy backend switcher (#ctrl-backend === null)');
 
-    const camPreserved =
-      Math.abs((camAfterSwitch?.l ?? 999) - (camBeforeSwitch?.l ?? -999)) < 0.15 &&
-      Math.abs((camAfterSwitch?.elevationDeg ?? 999) - (camBeforeSwitch?.elevationDeg ?? -999)) < 0.5 &&
-      Math.abs((camAfterSwitch?.azimuthDeg ?? 999) - (camBeforeSwitch?.azimuthDeg ?? -999)) < 0.5 &&
-      Math.abs((camAfterSwitch?.rollDeg ?? 999) - (camBeforeSwitch?.rollDeg ?? -999)) < 0.5;
-    check(camPreserved, 'Camera pose preserved across WebGL2 -> WebGPU switch');
+    const camAppliedOk =
+      Math.abs((camApplied?.l ?? 999) - targetCamera.l) < 0.15 &&
+      Math.abs((camApplied?.elevationDeg ?? 999) - targetCamera.elevationDeg) < 0.5 &&
+      Math.abs((camApplied?.azimuthDeg ?? 999) - targetCamera.azimuthDeg) < 0.5 &&
+      Math.abs((camApplied?.rollDeg ?? 999) - targetCamera.rollDeg) < 0.5;
+    check(camAppliedOk, 'Camera pose updates cleanly via setState()');
+
+    check(
+      statsWebGPUInit.meanLuma > 5 && statsWebGPUInit.maxLuma > 60,
+      'Default WebGPU frame renders non-blank wormhole image',
+      `meanLuma=${statsWebGPUInit.meanLuma}, maxLuma=${statsWebGPUInit.maxLuma}`
+    );
 
     // Bi-universal portal rendering verification
     const interStats = shots.interstellar.stats;
@@ -621,57 +536,52 @@ async function main() {
       `l: ${traverseStart.cam.l.toFixed(2)} -> ${traverseEnd.cam.l.toFixed(2)} (${traverseEnd.tel?.region})`
     );
 
-    // WebGPU -> WebGL2 switch back
-    check(
-      diagWebGLAfterSwitch?.backend === 'webgl2' && diagWebGLAfterSwitch?.allShadersCompiled === true,
-      'Live switch BACK WebGPU -> WebGL2 succeeded cleanly'
-    );
-    check(
-      statsWebGLAfterSwitch.meanLuma > 5 && statsWebGLAfterSwitch.maxLuma > 60,
-      'WebGL2 after round-trip switch renders non-blank wormhole image',
-      `meanLuma=${statsWebGLAfterSwitch.meanLuma}, maxLuma=${statsWebGLAfterSwitch.maxLuma}`
-    );
     check(sliderTest?.ok === true, 'Live slider input updates wormhole simulator state cleanly');
     check(hudHiddenAfterH === true, 'Hotkey H cleanly toggles HUD visibility');
     check(
-      pngBytesWebGL > 50000 && pngBytesWebGPU > 50000 && pngBytesWebGLAfterSwitch > 50000,
-      'capturePNG() produces valid PNG Blobs (>50KB) across WebGL2 & WebGPU',
-      `bytes=[${pngBytesWebGL}, ${pngBytesWebGPU}, ${pngBytesWebGLAfterSwitch}]`
+      pngBytesWebGPU > 50000,
+      'capturePNG() produces valid PNG Blob (>50KB) on WebGPU',
+      `bytes=${pngBytesWebGPU}`
     );
 
-    // E2E Cross-Sim Switcher assertions
+    // E2E Cross-Sim Switcher assertions (clean hrefs, no ?backend=)
     check(
       bhSwitcherCheck?.exists &&
         bhSwitcherCheck?.inNav &&
         bhSwitcherCheck?.noTabRole &&
-        bhSwitcherCheck?.hrefAttr.endsWith('../sims/wormhole/?backend=webgpu'),
-      'blackhole-sim #sim-switch-wormhole points cleanly to ../sims/wormhole/?backend=webgpu',
+        bhSwitcherCheck?.hrefAttr === '../../sims/wormhole/' &&
+        !bhSwitcherCheck?.hrefAttr.includes('?backend='),
+      'blackhole-sim #sim-switch-wormhole points cleanly to ../../sims/wormhole/ (no ?backend=)',
       bhSwitcherCheck?.hrefAttr
     );
     check(
       whFromSwitchRes?.href?.includes('/sims/wormhole/') &&
-        whFromSwitchRes?.diag?.backend === 'webgpu' &&
+        !whFromSwitchRes?.href?.includes('?backend=') &&
         whFromSwitchRes?.diag?.allShadersCompiled === true &&
+        whFromSwitchRes?.diag?.volumeBaked === true &&
         whFromSwitchRes?.diag?.skyMapLoaded === true &&
         (whFromSwitchRes?.diag?.errors || []).length === 0,
-      'Clicking switcher from blackhole-sim navigates cleanly to /sims/wormhole/?backend=webgpu running WebGPU',
+      'Clicking switcher from blackhole-sim navigates cleanly to /sims/wormhole/ running WebGPU',
       whFromSwitchRes?.href
     );
     check(
       whSwitcherCheck?.exists &&
         whSwitcherCheck?.inNav &&
         whSwitcherCheck?.noTabRole &&
-        whSwitcherCheck?.hrefAttr.endsWith('../sims/blackhole/?backend=webgpu'),
-      'wormhole-sim #sim-switch-blackhole points cleanly to ../sims/blackhole/?backend=webgpu',
+        whSwitcherCheck?.hrefAttr === '../../sims/blackhole/' &&
+        !whSwitcherCheck?.hrefAttr.includes('?backend=') &&
+        whSwitcherCheck?.search === '',
+      'wormhole-sim #sim-switch-blackhole points cleanly to ../../sims/blackhole/ (no ?backend=)',
       whSwitcherCheck?.hrefAttr
     );
     check(
       bhBackRes?.href?.includes('/sims/blackhole/') &&
-        bhBackRes?.diag?.backend === 'webgpu' &&
+        !bhBackRes?.href?.includes('?backend=') &&
         bhBackRes?.diag?.allShadersCompiled === true &&
+        bhBackRes?.diag?.volumeBaked === true &&
         bhBackRes?.diag?.skyMapLoaded === true &&
         (bhBackRes?.diag?.errors || []).length === 0,
-      'Clicking switcher back from wormhole-sim returns cleanly to /sims/blackhole/?backend=webgpu running WebGPU',
+      'Clicking switcher back from wormhole-sim returns cleanly to /sims/blackhole/ running WebGPU',
       bhBackRes?.href
     );
 

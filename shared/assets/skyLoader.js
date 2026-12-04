@@ -1,28 +1,18 @@
 /**
- * Unified sky texture loader & procedural deep-space synthesizer for WebGL2 and
- * WebGPU across all Interstellar simulators, with module-level CPU pixel & blob
- * caching so live backend switching reuses assets from RAM with zero redundant
- * synthesis or fetches.
+ * Unified WebGPU sky texture loader & procedural deep-space synthesizer across
+ * all Interstellar simulators, with module-level CPU pixel & blob caching.
  *
  * - Universe A: Canonical 4K Milky Way (shared/assets/milkyway_4k.jpg) + procedural indigo-silver fallback
  * - Universe B: Exotic Golden-Amber & Teal Emission Nebula + cosmic dust pillars (Wormhole Sim)
  */
 
-import { FULLSCREEN_VERT, SKY_BAKE_FRAG } from '../shaders/common.glsl.js';
 import { SKY_BAKE_WGSL } from '../shaders/common.wgsl.js';
 
 export const DEFAULT_SKY_URL = new URL('./milkyway_4k.jpg', import.meta.url).href;
 
-const ANISOTROPY_EXT_NAMES = [
-  'EXT_texture_filter_anisotropic',
-  'MOZ_texture_filter_anisotropic',
-  'WEBKIT_texture_filter_anisotropic',
-];
-
 const cachedProceduralSkyPixelsA = new Map();
 const cachedExoticNebulaPixelsB = new Map();
 const cachedSkyBlobs = new Map();
-const glSkyBakerCache = new WeakMap();
 const gpuSkyBakerCache = new WeakMap();
 
 // Precomputed 12-bit linear-to-sRGB byte LUT for fast pixel encoding
@@ -44,35 +34,7 @@ function linearToSrgbByte(c) {
   return SRGB_LUT[(c * SRGB_LUT_SIZE + 0.5) | 0];
 }
 
-function configureSkyTextureParams(gl, texture) {
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-  for (const name of ANISOTROPY_EXT_NAMES) {
-    const ext = gl.getExtension(name);
-    if (ext) {
-      const maxAniso = gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-      if (maxAniso && maxAniso > 1) {
-        gl.texParameterf(gl.TEXTURE_2D, ext.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(16, maxAniso));
-      }
-      break;
-    }
-  }
-}
-
-function uploadPixelsWebGL(gl, pixels, width, height) {
-  const texture = gl.createTexture();
-  configureSkyTextureParams(gl, texture);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-  gl.generateMipmap(gl.TEXTURE_2D);
-  return texture;
-}
-
-function uploadPixelsWebGPU(device, mipGen, pixels, width, height, label) {
+function uploadPixels(device, mipGen, pixels, width, height, label) {
   const mipLevelCount = Math.floor(Math.log2(Math.max(width, height))) + 1;
   const texture = device.createTexture({
     label,
@@ -568,112 +530,6 @@ export function getProceduralSkyPixels(width = 2048, height = 1024) {
   return getProceduralSkyPixelsA(width, height);
 }
 
-function createGlProgram(gl, vertSrc, fragSrc) {
-  const vs = gl.createShader(gl.VERTEX_SHADER);
-  const fs = gl.createShader(gl.FRAGMENT_SHADER);
-  if (!vs || !fs) {
-    if (vs) gl.deleteShader(vs);
-    if (fs) gl.deleteShader(fs);
-    return null;
-  }
-  gl.shaderSource(vs, vertSrc);
-  gl.compileShader(vs);
-  gl.shaderSource(fs, fragSrc);
-  gl.compileShader(fs);
-  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS) || !gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    return null;
-  }
-  const program = gl.createProgram();
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    gl.deleteProgram(program);
-    return null;
-  }
-  return program;
-}
-
-function getGlSkyBaker(gl) {
-  let entry = glSkyBakerCache.get(gl);
-  if (entry !== undefined) return entry;
-  const program = createGlProgram(gl, FULLSCREEN_VERT, SKY_BAKE_FRAG);
-  if (!program) {
-    glSkyBakerCache.set(gl, null);
-    return null;
-  }
-  entry = {
-    program,
-    vao: gl.createVertexArray(),
-    uUniverseLoc: gl.getUniformLocation(program, 'uUniverse'),
-  };
-  glSkyBakerCache.set(gl, entry);
-  return entry;
-}
-
-function bakeSkyWebGL(gl, universeIndex, width, height) {
-  if (
-    !gl ||
-    typeof gl.createShader !== 'function' ||
-    typeof gl.createFramebuffer !== 'function' ||
-    typeof gl.drawArrays !== 'function' ||
-    typeof gl.getParameter !== 'function' ||
-    gl.isContextLost?.()
-  ) {
-    return null;
-  }
-  const baker = getGlSkyBaker(gl);
-  if (!baker) return null;
-
-  const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-  const prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
-  const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
-  const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D);
-  const prevVp = gl.getParameter(gl.VIEWPORT);
-
-  const texture = gl.createTexture();
-  configureSkyTextureParams(gl, texture);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-
-  const fbo = gl.createFramebuffer();
-  let ok = false;
-  try {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
-      gl.viewport(0, 0, width, height);
-      gl.useProgram(baker.program);
-      if (baker.uUniverseLoc) gl.uniform1i(baker.uUniverseLoc, universeIndex | 0);
-      gl.bindVertexArray(baker.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      ok = true;
-    }
-  } finally {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
-    gl.deleteFramebuffer(fbo);
-    gl.useProgram(prevProg);
-    gl.bindVertexArray(prevVao);
-    if (prevVp && prevVp.length === 4) {
-      gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
-    }
-  }
-
-  if (!ok) {
-    gl.deleteTexture(texture);
-    gl.bindTexture(gl.TEXTURE_2D, prevTex);
-    return null;
-  }
-
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.generateMipmap(gl.TEXTURE_2D);
-  gl.bindTexture(gl.TEXTURE_2D, prevTex);
-  return texture;
-}
-
 function getGpuSkyBaker(device) {
   let entry = gpuSkyBakerCache.get(device);
   if (entry !== undefined) return entry;
@@ -709,7 +565,7 @@ function getGpuSkyBaker(device) {
   }
 }
 
-function bakeSkyWebGPU(device, mipGen, universeIndex, width, height, label) {
+function bakeSky(device, mipGen, universeIndex, width, height, label) {
   if (
     !device ||
     typeof device.createShaderModule !== 'function' ||
@@ -763,21 +619,9 @@ function bakeSkyWebGPU(device, mipGen, universeIndex, width, height, label) {
 const PLACEHOLDER_PIXEL = new Uint8Array([0, 0, 0, 255]);
 
 /**
- * Creates an instant 1x1 black WebGL2 placeholder texture for deferred procedural sky synthesis.
- */
-export function createPlaceholderSkyTextureWebGL(gl) {
-  const texture = gl.createTexture();
-  configureSkyTextureParams(gl, texture);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, PLACEHOLDER_PIXEL);
-  gl.generateMipmap(gl.TEXTURE_2D);
-  return texture;
-}
-
-/**
  * Creates an instant 1x1 black WebGPU placeholder texture for deferred procedural sky synthesis.
  */
-export function createPlaceholderSkyTextureWebGPU(device, label = 'proc-sky-placeholder') {
+export function createPlaceholderSkyTexture(device, label = 'proc-sky-placeholder') {
   const texture = device.createTexture({
     label,
     size: [1, 1, 1],
@@ -795,29 +639,12 @@ export function createPlaceholderSkyTextureWebGPU(device, label = 'proc-sky-plac
 }
 
 /**
- * Creates Universe A's procedural Milky Way WebGL2 texture with full mip chain (GPU-baked when available).
- */
-export function createProceduralSkyTextureAWebGL(gl, width = 2048, height = 1024) {
-  return (
-    bakeSkyWebGL(gl, 0, width, height) ||
-    uploadPixelsWebGL(gl, getProceduralSkyPixelsA(width, height), width, height)
-  );
-}
-
-/**
- * Single-universe alias for procedural Milky Way WebGL2 texture.
- */
-export function createProceduralSkyTextureWebGL(gl, width = 2048, height = 1024) {
-  return createProceduralSkyTextureAWebGL(gl, width, height);
-}
-
-/**
  * Creates Universe A's procedural Milky Way WebGPU texture with full mip chain (GPU-baked when available).
  */
-export function createProceduralSkyTextureAWebGPU(device, mipGen, width = 2048, height = 1024) {
+export function createProceduralSkyTextureA(device, mipGen, width = 2048, height = 1024) {
   return (
-    bakeSkyWebGPU(device, mipGen, 0, width, height, 'proc-sky-a-map') ||
-    uploadPixelsWebGPU(
+    bakeSky(device, mipGen, 0, width, height, 'proc-sky-a-map') ||
+    uploadPixels(
       device,
       mipGen,
       getProceduralSkyPixelsA(width, height),
@@ -831,10 +658,10 @@ export function createProceduralSkyTextureAWebGPU(device, mipGen, width = 2048, 
 /**
  * Single-universe alias for procedural Milky Way WebGPU texture.
  */
-export function createProceduralSkyTextureWebGPU(device, mipGen, width = 2048, height = 1024) {
+export function createProceduralSkyTexture(device, mipGen, width = 2048, height = 1024) {
   return (
-    bakeSkyWebGPU(device, mipGen, 0, width, height, 'proc-sky-map') ||
-    uploadPixelsWebGPU(
+    bakeSky(device, mipGen, 0, width, height, 'proc-sky-map') ||
+    uploadPixels(
       device,
       mipGen,
       getProceduralSkyPixelsA(width, height),
@@ -846,22 +673,12 @@ export function createProceduralSkyTextureWebGPU(device, mipGen, width = 2048, h
 }
 
 /**
- * Creates Universe B's exotic golden-amber & teal nebula WebGL2 texture with full mip chain.
- */
-export function createExoticNebulaTextureBWebGL(gl, width = 2048, height = 1024) {
-  return (
-    bakeSkyWebGL(gl, 1, width, height) ||
-    uploadPixelsWebGL(gl, getExoticNebulaPixelsB(width, height), width, height)
-  );
-}
-
-/**
  * Creates Universe B's exotic golden-amber & teal nebula WebGPU texture with full mip chain.
  */
-export function createExoticNebulaTextureBWebGPU(device, mipGen, width = 2048, height = 1024) {
+export function createExoticNebulaTextureB(device, mipGen, width = 2048, height = 1024) {
   return (
-    bakeSkyWebGPU(device, mipGen, 1, width, height, 'exotic-nebula-b-map') ||
-    uploadPixelsWebGPU(
+    bakeSky(device, mipGen, 1, width, height, 'exotic-nebula-b-map') ||
+    uploadPixels(
       device,
       mipGen,
       getExoticNebulaPixelsB(width, height),
@@ -910,47 +727,10 @@ async function decodeImageSource(url) {
 }
 
 /**
- * Loads Universe A's 4K equirectangular Milky Way into WebGL2 or falls back cleanly.
- * @returns {Promise<{ texture: WebGLTexture, width: number, height: number, isRealMap: boolean }>}
- */
-export async function loadSkyTextureAWebGL(gl, url = DEFAULT_SKY_URL) {
-  try {
-    const source = await decodeImageSource(url);
-    const width = source.width;
-    const height = source.height;
-
-    const texture = gl.createTexture();
-    configureSkyTextureParams(gl, texture);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    gl.generateMipmap(gl.TEXTURE_2D);
-
-    if (typeof source.close === 'function') {
-      source.close();
-    }
-
-    return { texture, width, height, isRealMap: true };
-  } catch (err) {
-    console.warn(`[skyLoader] Falling back to procedural sky A (${err?.message ?? err})`);
-    const width = 2048;
-    const height = 1024;
-    const texture = createProceduralSkyTextureAWebGL(gl, width, height);
-    return { texture, width, height, isRealMap: false };
-  }
-}
-
-/**
- * Single-universe alias for loading equirectangular sky texture into WebGL2.
- */
-export async function loadSkyTextureWebGL(gl, url = DEFAULT_SKY_URL) {
-  return loadSkyTextureAWebGL(gl, url);
-}
-
-/**
  * Loads Universe A's 4K equirectangular Milky Way into WebGPU or falls back cleanly.
  * @returns {Promise<{ texture: GPUTexture, width: number, height: number, isRealMap: boolean }>}
  */
-export async function loadSkyTextureAWebGPU(device, mipGen, url = DEFAULT_SKY_URL) {
+export async function loadSkyTextureA(device, mipGen, url = DEFAULT_SKY_URL) {
   try {
     const source = await decodeImageSource(url);
     const width = source.width;
@@ -987,7 +767,7 @@ export async function loadSkyTextureAWebGPU(device, mipGen, url = DEFAULT_SKY_UR
     console.warn(`[skyLoader] Falling back to procedural sky A (${err?.message ?? err})`);
     const width = 2048;
     const height = 1024;
-    const texture = createProceduralSkyTextureAWebGPU(device, mipGen, width, height);
+    const texture = createProceduralSkyTextureA(device, mipGen, width, height);
     return { texture, width, height, isRealMap: false };
   }
 }
@@ -995,6 +775,6 @@ export async function loadSkyTextureAWebGPU(device, mipGen, url = DEFAULT_SKY_UR
 /**
  * Single-universe alias for loading equirectangular sky texture into WebGPU.
  */
-export async function loadSkyTextureWebGPU(device, mipGen, url = DEFAULT_SKY_URL) {
-  return loadSkyTextureAWebGPU(device, mipGen, url);
+export async function loadSkyTexture(device, mipGen, url = DEFAULT_SKY_URL) {
+  return loadSkyTextureA(device, mipGen, url);
 }

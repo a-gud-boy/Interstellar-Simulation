@@ -1,9 +1,9 @@
 /**
  * Physically-based lookup tables for relativistic blackbody radiation (CIE 1931 2-deg
  * Planck chromaticity, 800 K..40,000 K) and high-frequency 4-channel toroidal
- * void-and-cluster blue-noise dithering for both WebGL2 and WebGPU, with pre-baked
- * standard payloads (512x1 blackbody, 128x128x4 blue noise) for near-zero boot latency
- * and module-level CPU data caching for live backend toggling.
+ * void-and-cluster blue-noise dithering for WebGPU, with pre-baked standard payloads
+ * (512x1 blackbody, 128x128x4 blue noise) for near-zero boot latency and module-level
+ * CPU data caching.
  */
 
 import {
@@ -115,10 +115,6 @@ const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
 
 const blackbodyDataCache = new Map();
 const blueNoiseDataCache = new Map();
-
-function isWebGPUDevice(target) {
-  return Boolean(target && typeof target.createTexture === 'function' && target.queue);
-}
 
 function decodeBase64ToBytes(b64) {
   if (typeof atob === 'function') {
@@ -267,41 +263,12 @@ export function getBlackbodyData(size = 512) {
 }
 
 /**
- * Uploads the cached 1D logarithmic blackbody LUT texture to WebGL2.
- * @param {WebGL2RenderingContext} gl
- * @param {number} [size=512]
- * @returns {{ texture: WebGLTexture, tMin: number, tMax: number }}
- */
-export function createBlackbodyLUTWebGL(gl, size = 512) {
-  const { halfData, byteData, tMin, tMax } = getBlackbodyData(size);
-
-  const texture = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-  // RGBA16F with HALF_FLOAT is guaranteed texture-filterable (LINEAR) in core WebGL2
-  try {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, size, 1, 0, gl.RGBA, gl.HALF_FLOAT, halfData);
-    if (gl.getError() !== gl.NO_ERROR) {
-      throw new Error('RGBA16F upload failed');
-    }
-  } catch {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, byteData);
-  }
-
-  return { texture, tMin, tMax };
-}
-
-/**
  * Uploads the cached 1D logarithmic blackbody LUT texture to WebGPU (rgba16float).
  * @param {GPUDevice} device
  * @param {number} [size=512]
  * @returns {{ texture: GPUTexture, view: GPUTextureView, tMin: number, tMax: number }}
  */
-export function createBlackbodyLUTWebGPU(device, size = 512) {
+export function createBlackbodyLUT(device, size = 512) {
   const { halfData, tMin, tMax } = getBlackbodyData(size);
 
   const texture = device.createTexture({
@@ -319,15 +286,6 @@ export function createBlackbodyLUTWebGPU(device, size = 512) {
   );
 
   return { texture, view: texture.createView(), tMin, tMax };
-}
-
-/**
- * Smart wrapper accepting either a WebGL2RenderingContext or WebGPU GPUDevice.
- */
-export function createBlackbodyLUT(ctxOrDevice, size = 512) {
-  return isWebGPUDevice(ctxOrDevice)
-    ? createBlackbodyLUTWebGPU(ctxOrDevice, size)
-    : createBlackbodyLUTWebGL(ctxOrDevice, size);
 }
 
 function createMulberry32(seed) {
@@ -560,33 +518,12 @@ export function getBlueNoiseData(size = 128) {
 }
 
 /**
- * Uploads cached 128x128 RGBA8 blue-noise texture to WebGL2 (REPEAT, NEAREST).
- * @param {WebGL2RenderingContext} gl
- * @param {number} [size=128]
- * @returns {WebGLTexture}
- */
-export function createBlueNoiseLUTWebGL(gl, size = 128) {
-  const rgba = getBlueNoiseData(size);
-
-  const texture = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-
-  return texture;
-}
-
-/**
  * Uploads cached 128x128 rgba8unorm blue-noise texture to WebGPU.
  * @param {GPUDevice} device
  * @param {number} [size=128]
  * @returns {GPUTexture}
  */
-export function createBlueNoiseLUTWebGPU(device, size = 128) {
+export function createBlueNoiseLUT(device, size = 128) {
   const rgba = getBlueNoiseData(size);
 
   const texture = device.createTexture({
@@ -604,13 +541,4 @@ export function createBlueNoiseLUTWebGPU(device, size = 128) {
   );
 
   return texture;
-}
-
-/**
- * Smart wrapper accepting either a WebGL2RenderingContext or WebGPU GPUDevice.
- */
-export function createBlueNoiseLUT(ctxOrDevice, size = 128) {
-  return isWebGPUDevice(ctxOrDevice)
-    ? createBlueNoiseLUTWebGPU(ctxOrDevice, size)
-    : createBlueNoiseLUTWebGL(ctxOrDevice, size);
 }

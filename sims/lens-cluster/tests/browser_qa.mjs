@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Gravitational Lensing Observatory (Unified WebGL2 + WebGPU) — Automated Hardware NVIDIA Chrome QA Suite
+ * Gravitational Lensing Observatory (WebGPU) — Automated Hardware NVIDIA Chrome QA Suite
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, angleDiffDeg, launchChromeDualCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { sleep, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
 import { SIMULATORS } from '../../../shared/simRegistry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -21,7 +21,7 @@ async function main() {
 
   const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8793 });
   const debugPort = 9550 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeDualCDP({
+  const cdp = await launchChromeCDP({
     debugPort,
     viewportW: VIEWPORT_W,
     viewportH: VIEWPORT_H,
@@ -64,6 +64,7 @@ async function main() {
       }
     });
     cdp.on('Network.loadingFailed', (p) => {
+      if (p.canceled) return;
       failedRequests.push(`FAILED: ${p.errorText}`);
     });
 
@@ -90,8 +91,7 @@ async function main() {
       );
     };
 
-    const waitForReadyBackend = async (
-      expectedBackend,
+    const waitForReady = async (
       globalVar = '__LENS_CLUSTER__',
       expectedPath = '/sims/lens-cluster/',
       maxMs = 15000
@@ -106,9 +106,9 @@ async function main() {
         if (
           res?.path?.includes(expectedPath) &&
           res?.d &&
-          res.d.backend === expectedBackend &&
-          !res.d.switchingBackend &&
-          res.d.skyMapLoaded === true
+          res.d.allShadersCompiled === true &&
+          res.d.skyMapLoaded === true &&
+          res.d.volumeBaked === true
         ) {
           return res.d;
         }
@@ -226,13 +226,14 @@ async function main() {
     };
 
     const url = `http://127.0.0.1:${port}/sims/lens-cluster/`;
-    console.log(`1. Navigating to ${url} (default WebGL2 boot)...`);
+    console.log(`1. Navigating to ${url} (WebGPU boot)...`);
     await cdp.send('Page.navigate', { url });
 
-    const diagWebGLInit = await waitForReadyBackend('webgl2');
+    const diagWebGPU = await waitForReady('__LENS_CLUSTER__', '/sims/lens-cluster/');
     await waitFrames(18);
+    const skyRequests = getSkyRequestCount();
 
-    const liveFpsWebGL = await evalJS(`(() => new Promise(r => {
+    const liveFpsWebGPU = await evalJS(`(() => new Promise(r => {
       let n = 0; const t0 = performance.now();
       function f() { if (++n >= 24) r(Number((n * 1000 / Math.max(performance.now() - t0, 1)).toFixed(1))); else requestAnimationFrame(f); }
       requestAnimationFrame(f);
@@ -303,70 +304,20 @@ async function main() {
 
     await evalJS(`document.getElementById('controls-toggle')?.click()`);
     await sleep(320);
-    const toggleCheckWebGL = await evalJS(`(() => {
-      const gl = document.getElementById('ctrl-backend-webgl2');
-      const gpu = document.getElementById('ctrl-backend-webgpu');
-      return { hasBoth: Boolean(gl && gpu), glChecked: gl?.getAttribute('aria-checked'), gpuChecked: gpu?.getAttribute('aria-checked') };
-    })()`);
+    const backendControlRemoved = await evalJS(`document.getElementById('ctrl-backend') === null`);
     await evalJS(`document.getElementById('controls-close')?.click()`);
     await sleep(250);
-
-    const pngBytesWebGL = await evalJS(`(async () => {
-      const b = await window.__LENS_CLUSTER__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-    const sGLInit = await captureShot('01_webgl2_jwst_cluster.png');
-    const statsWebGLInit = await analyzePng(sGLInit.base64);
-
-    // 2. Capture all 6 presets in WebGL2
-    const presetIds = ['einstein_ring', 'einstein_cross', 'jwst_cluster', 'fold_caustic', 'microlensing', 'caustic_fermat'];
-    const webglShots = {};
-    for (const id of presetIds) {
-      await evalJS(`
-        window.__LENS_CLUSTER__.applyPreset('${id}', true);
-        window.__LENS_CLUSTER__.setState({ paused: true, autoOrbit: false });
-      `);
-      await waitForSamples(24, 6000);
-      const s = await captureShot(`02_webgl2_preset_${id}.png`);
-      const tel = await evalJS(`window.__LENS_CLUSTER__.getTelemetry()`);
-      webglShots[id] = { stats: await analyzePng(s.base64), tel };
-    }
-
-    // 3. Switch to WebGPU and verify RAM sky cache reuse + camera preservation
-    console.log('3. Switching live WebGL2 -> WebGPU via Controls drawer...');
-    await evalJS(`window.__LENS_CLUSTER__.applyPreset('jwst_cluster', true); window.__LENS_CLUSTER__.setState({ paused: true, autoOrbit: false });`);
-    await sleep(150);
-    const camBeforeSwitch = await evalJS(`window.__LENS_CLUSTER__.getCameraState()`);
-    const skyFetchesBeforeSwitch = getSkyRequestCount();
-
-    await evalJS(`document.getElementById('controls-toggle')?.click()`);
-    await sleep(260);
-    await evalJS(`document.getElementById('ctrl-backend-webgpu')?.click()`);
-    const diagWebGPU = await waitForReadyBackend('webgpu');
-    await waitFrames(18);
-    const skyFetchesAfterSwitch = getSkyRequestCount();
-    const camAfterSwitch = await evalJS(`window.__LENS_CLUSTER__.getCameraState()`);
-
-    const toggleCheckWebGPU = await evalJS(`(() => {
-      const gl = document.getElementById('ctrl-backend-webgl2');
-      const gpu = document.getElementById('ctrl-backend-webgpu');
-      return { glChecked: gl?.getAttribute('aria-checked'), gpuChecked: gpu?.getAttribute('aria-checked') };
-    })()`);
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(260);
-
-    const liveFpsWebGPU = await evalJS(`(() => new Promise(r => {
-      let n = 0; const t0 = performance.now();
-      function f() { if (++n >= 24) r(Number((n * 1000 / Math.max(performance.now() - t0, 1)).toFixed(1))); else requestAnimationFrame(f); }
-      requestAnimationFrame(f);
-    }))()`, true);
 
     const pngBytesWebGPU = await evalJS(`(async () => {
       const b = await window.__LENS_CLUSTER__.capturePNG();
       return b ? b.size : 0;
     })()`, true);
+    const sInit = await captureShot('01_webgpu_jwst_cluster.png');
+    const statsWebGPUInit = await analyzePng(sInit.base64);
 
-    // 4. WebGPU preset parity captures + clean HUD-hidden 128-sample hero capture
+    // 2. Capture all 6 presets in WebGPU + clean 128-sample canvas-only hero shot
+    console.log('2. Capturing all 6 lens-cluster presets in WebGPU...');
+    const presetIds = ['einstein_ring', 'einstein_cross', 'jwst_cluster', 'fold_caustic', 'microlensing', 'caustic_fermat'];
     const webgpuShots = {};
     for (const id of presetIds) {
       await evalJS(`
@@ -374,7 +325,7 @@ async function main() {
         window.__LENS_CLUSTER__.setState({ paused: true, autoOrbit: false });
       `);
       await waitForSamples(24, 6000);
-      const s = await captureShot(`03_webgpu_preset_${id}.png`);
+      const s = await captureShot(`02_webgpu_preset_${id}.png`);
       const tel = await evalJS(`window.__LENS_CLUSTER__.getTelemetry()`);
       webgpuShots[id] = { stats: await analyzePng(s.base64), tel };
     }
@@ -396,13 +347,8 @@ async function main() {
     })()`, true);
     fs.writeFileSync(path.join(SHOT_DIR, '00_hero_jwst_cluster_canvas.png'), Buffer.from(heroCanvasB64, 'base64'));
 
-    const parityDiffs = {};
-    for (const id of presetIds) {
-      parityDiffs[id] = compareThumbs(webglShots[id].stats.thumb, webgpuShots[id].stats.thumb);
-    }
-
-    // 5. Interactive T (Drag Source <-> Orbit View), mouse drag source offset, Caustic/Fermat diff, & Space 128x accumulation
-    console.log('5. Verifying T Drag Source hotkey, pointer source drag, overlays, and 128x pause...');
+    // 3. Interactive T (Drag Source <-> Orbit View), mouse drag source offset, Caustic/Fermat diff, & Space 128x accumulation
+    console.log('3. Verifying T Drag Source hotkey, pointer source drag, overlays, and 128x pause...');
     await evalJS(`window.__LENS_CLUSTER__.applyPreset('einstein_cross', true); window.__LENS_CLUSTER__.setState({ paused: true, autoOrbit: false, dragMode: 0 });`);
     await waitForSamples(8, 4000);
     const dragBeforeT = await evalJS(`window.__LENS_CLUSTER__.getState()`);
@@ -427,10 +373,10 @@ async function main() {
     // Caustics / Fermat overlay visual check on caustic_fermat preset
     await evalJS(`window.__LENS_CLUSTER__.applyPreset('caustic_fermat', true); window.__LENS_CLUSTER__.setState({ paused: true, showCaustics: 0, showFermat: 0 });`);
     await waitForSamples(16, 5000);
-    const sNoOverlay = await captureShot('04_fermat_off.png');
+    const sNoOverlay = await captureShot('03_fermat_off.png');
     await evalJS(`window.__LENS_CLUSTER__.setState({ showCaustics: 1, showFermat: 1 });`);
     await waitForSamples(16, 5000);
-    const sWithOverlay = await captureShot('05_fermat_caustic_on.png');
+    const sWithOverlay = await captureShot('04_fermat_caustic_on.png');
     const overlayVisualDiff = compareThumbs((await analyzePng(sNoOverlay.base64)).thumb, (await analyzePng(sWithOverlay.base64)).thumb);
 
     // Spacebar 128-sample pause & resume check
@@ -442,23 +388,8 @@ async function main() {
     await pressKey(' ', 'Space', 32);
     const resumedAfterSpace = await evalJS(`window.__LENS_CLUSTER__.getState().paused === false`);
 
-    // 6. Switch back WebGPU -> WebGL2 + ?sim= redirect + Switcher link verification
-    await evalJS(`document.getElementById('controls-toggle')?.click()`);
-    await sleep(250);
-    await evalJS(`document.getElementById('ctrl-backend-webgl2')?.click()`);
-    const diagWebGLAfterSwitch = await waitForReadyBackend('webgl2');
-    await waitForSamples(12, 6000);
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    const pngBytesWebGLAfterSwitch = await evalJS(`(async () => {
-      const b = await window.__LENS_CLUSTER__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-
-    const directUrl = `http://127.0.0.1:${port}/sims/lens-cluster/?backend=webgpu`;
-    await cdp.send('Page.navigate', { url: directUrl });
-    const diagDirectWebGPU = await waitForReadyBackend('webgpu');
-    await waitFrames(10);
-
+    // 4. Switcher link verification, cross-sim WebGPU boot, & root ?sim=lens-cluster redirect
+    console.log('4. Verifying switcher clean hrefs, cross-sim WebGPU boot, and root redirect...');
     const switcherCheck = await evalJS(`(() => {
       const nav = document.querySelector('nav[aria-label="Simulation switcher"]');
       const cur = nav?.querySelector('[aria-current="page"]');
@@ -467,38 +398,32 @@ async function main() {
         hasNav: Boolean(nav),
         count: links.length,
         currentId: cur?.id,
-        allPropagateWebgpu: links.every(a => a.id === 'sim-switch-lens-cluster' || a.getAttribute('href')?.includes('?backend=webgpu')),
+        noBackendParams: links.every(a => !String(a.getAttribute('href') || '').includes('backend=')),
+        targetHrefsClean: links
+          .filter(a => a.id !== 'sim-switch-lens-cluster')
+          .every(a => /^\\.\\.\\/\\.\\.\\/sims\\/[^?]+\\/$/.test(a.getAttribute('href') || '')),
       };
     })()`);
 
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=lens-cluster&backend=webgpu` });
-    const diagRootRedirect = await waitForReadyBackend('webgpu');
+    await evalJS(`document.querySelector('nav[aria-label="Simulation switcher"] a[data-sim-href*="sims/starflight"]')?.click()`);
+    const diagStarflightSwitch = await waitForReady('__STARFLIGHT__', '/sims/starflight/');
+    await waitFrames(8);
+
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=lens-cluster` });
+    const diagRootRedirect = await waitForReady('__LENS_CLUSTER__', '/sims/lens-cluster/');
 
     const report = {
-      diagWebGLInit,
       diagWebGPU,
-      diagWebGLAfterSwitch,
-      diagDirectWebGPU,
+      diagStarflightSwitch,
       diagRootRedirect,
-      liveFpsWebGL,
       liveFpsWebGPU,
+      skyRequests,
       drawerClosedInitially,
+      backendControlRemoved,
       hudLayoutCheck,
-      toggleCheckWebGL,
-      toggleCheckWebGPU,
-      camBeforeSwitch,
-      camAfterSwitch,
-      skyFetchesBeforeSwitch,
-      skyFetchesAfterSwitch,
-      pngBytes: {
-        webglInit: pngBytesWebGL,
-        webgpu: pngBytesWebGPU,
-        webglAfterSwitch: pngBytesWebGLAfterSwitch,
-      },
-      statsWebGLInit,
-      webglShots,
+      pngBytesWebGPU,
+      statsWebGPUInit,
       webgpuShots,
-      parityDiffs,
       hotkeyT: {
         dragBefore: dragBeforeT.dragMode,
         dragAfterT: dragAfterT.dragMode,
@@ -530,13 +455,19 @@ async function main() {
     check(consoleErrors.length === 0, 'Zero JS console errors', consoleErrors.join(' | '));
     check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
     check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
-    check(diagWebGLInit?.backend === 'webgl2', 'Default boot uses WebGL2');
-    check(diagWebGLInit?.allShadersCompiled === true, 'WebGL2 shaders compiled cleanly');
-    check(diagWebGLInit?.volumeBaked === true, 'WebGL2 baked 128^3 3D ICM noise volume');
-    check(diagWebGLInit?.skyMapLoaded === true, 'WebGL2 loaded 4K Milky Way sky');
-    check(/nvidia|rtx/i.test(String(diagWebGLInit?.webglRenderer || '')), 'WebGL2 running on hardware NVIDIA GL', diagWebGLInit?.webglRenderer);
-    check(liveFpsWebGL >= 20, 'WebGL2 runs smoothly (>= 20 FPS)', `fps=${liveFpsWebGL}`);
+    check(diagWebGPU?.allShadersCompiled === true, 'WebGPU shaders compiled cleanly');
+    check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D ICM noise volume');
+    check(diagWebGPU?.skyMapLoaded === true, 'WebGPU loaded 4K Milky Way sky');
+    check(skyRequests === 1, '4K Milky Way sky fetched once', `skyRequests=${skyRequests}`);
+    check(
+      diagWebGPU?.adapterInfo?.isFallbackAdapter === false &&
+        /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
+      'WebGPU running on hardware NVIDIA GPU',
+      diagWebGPU?.gpuRenderer
+    );
+    check(liveFpsWebGPU >= 20, 'WebGPU runs smoothly (>= 20 FPS)', `fps=${liveFpsWebGPU}`);
     check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
+    check(backendControlRemoved === true, 'Backend switcher control (#ctrl-backend) removed from Controls drawer');
     check(
       hudLayoutCheck?.hasTrigger &&
         hudLayoutCheck?.hasPopover &&
@@ -552,34 +483,19 @@ async function main() {
       'Compact switcher trigger + categorized dropdown popover fit cleanly, filter live, and close on Escape',
       JSON.stringify(hudLayoutCheck)
     );
-    check(diagWebGPU?.backend === 'webgpu' && diagWebGPU?.allShadersCompiled === true, 'Live switch to WebGPU succeeded cleanly');
     check(
-      skyFetchesAfterSwitch === skyFetchesBeforeSwitch && skyFetchesBeforeSwitch === 1,
-      'Switching to WebGPU reused cached 4K sky blob (zero extra network requests)',
-      `${skyFetchesBeforeSwitch} -> ${skyFetchesAfterSwitch}`
+      statsWebGPUInit.meanLuma > 3.0 && statsWebGPUInit.maxLuma > 90 && statsWebGPUInit.stdLuma > 3.0,
+      'Default WebGPU JWST cluster viewport renders bright non-blank lensed scene',
+      `mean=${statsWebGPUInit.meanLuma}, max=${statsWebGPUInit.maxLuma}, std=${statsWebGPUInit.stdLuma}`
     );
-    check(
-      diagWebGPU?.adapterInfo?.isFallbackAdapter === false &&
-        /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
-      'WebGPU running on hardware NVIDIA GPU',
-      diagWebGPU?.gpuRenderer
-    );
-    check(liveFpsWebGPU >= 20, 'WebGPU runs smoothly (>= 20 FPS)', `fps=${liveFpsWebGPU}`);
 
     for (const id of presetIds) {
-      const glShot = webglShots[id];
       const gpuShot = webgpuShots[id];
-      check(
-        glShot.stats.meanLuma > 3.0 && glShot.stats.maxLuma > 90 && glShot.stats.stdLuma > 3.0,
-        `WebGL2 preset '${id}' renders bright non-blank lensed scene`,
-        `mean=${glShot.stats.meanLuma}, max=${glShot.stats.maxLuma}, std=${glShot.stats.stdLuma}`
-      );
       check(
         gpuShot.stats.meanLuma > 3.0 && gpuShot.stats.maxLuma > 90 && gpuShot.stats.stdLuma > 3.0,
         `WebGPU preset '${id}' renders bright non-blank lensed scene`,
         `mean=${gpuShot.stats.meanLuma}, max=${gpuShot.stats.maxLuma}, std=${gpuShot.stats.stdLuma}`
       );
-      check(parityDiffs[id] < 16.0, `WebGL2 <-> WebGPU parity holds for '${id}'`, `meanAbsDiff=${parityDiffs[id]}`);
     }
 
     const srcMovedDist = Math.hypot(...report.hotkeyT.sourceDelta);
@@ -594,15 +510,22 @@ async function main() {
       'Space pauses source drift & accumulates 128 progressive samples cleanly, then resumes',
       `samples=${diag128?.samples ?? 0}`
     );
-    check(diagWebGLAfterSwitch?.backend === 'webgl2' && diagWebGLAfterSwitch?.allShadersCompiled === true, 'Live switch BACK WebGPU -> WebGL2 succeeded cleanly');
-    check(pngBytesWebGL > 40000 && pngBytesWebGPU > 40000 && pngBytesWebGLAfterSwitch > 40000, 'capturePNG() produces valid PNG blobs');
-    check(diagDirectWebGPU?.backend === 'webgpu' && diagRootRedirect?.backend === 'webgpu', '?backend=webgpu & root ?sim=lens-cluster redirect work cleanly');
+    check(pngBytesWebGPU > 40000, 'capturePNG() produces a valid WebGPU PNG blob', `bytes=${pngBytesWebGPU}`);
     check(
       switcherCheck?.hasNav &&
         switcherCheck?.count === SIMULATORS.length &&
         switcherCheck?.currentId === 'sim-switch-lens-cluster' &&
-        switcherCheck?.allPropagateWebgpu,
-      `${SIMULATORS.length}-simulator navbar switcher marks lens-cluster current & propagates ?backend=webgpu`
+        switcherCheck?.noBackendParams &&
+        switcherCheck?.targetHrefsClean,
+      `${SIMULATORS.length}-simulator navbar switcher marks lens-cluster current with clean hrefs (no ?backend=)`
+    );
+    check(
+      diagStarflightSwitch?.allShadersCompiled === true && diagStarflightSwitch?.skyMapLoaded === true,
+      'Cross-sim switcher navigation to Starflight boots cleanly in WebGPU'
+    );
+    check(
+      diagRootRedirect?.allShadersCompiled === true && diagRootRedirect?.skyMapLoaded === true,
+      'Root /?sim=lens-cluster redirect boots cleanly in WebGPU'
     );
 
     console.log(`\nQA REPORT WRITTEN: ${path.join(SHOT_DIR, 'qa_report.json')}`);

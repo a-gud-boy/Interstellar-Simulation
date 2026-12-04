@@ -15,7 +15,7 @@ export function createGpuProfilerOverlay(mountEl) {
     <div class="gp-header">
       <div class="gp-title-wrap">
         <span class="gp-eyebrow">GPU pass profiler</span>
-        <span class="gp-badge" id="gp-backend-badge">WebGL2 · Timer</span>
+        <span class="gp-badge" id="gp-backend-badge">WebGPU · Timer</span>
       </div>
       <div class="gp-total-wrap">
         <span class="gp-total-val" id="gp-total-val">-- ms</span>
@@ -99,7 +99,7 @@ export function createGpuProfilerOverlay(mountEl) {
   function update(metrics) {
     if (!visible || !metrics) return;
     const modeTag = metrics.hardwareSupported ? 'HW TIMER' : 'CPU FALLBACK';
-    if (badgeEl) badgeEl.textContent = `${String(metrics.backend || 'gpu').toUpperCase()} · ${modeTag}`;
+    if (badgeEl) badgeEl.textContent = `WEBGPU · ${modeTag}`;
     const total = Number(metrics.totalMs || 0);
     if (totalEl) totalEl.textContent = `${total.toFixed(2)} ms`;
     if (cpuEl) cpuEl.textContent = `CPU submit: ${Number(metrics.cpuMs || 0).toFixed(2)} ms`;

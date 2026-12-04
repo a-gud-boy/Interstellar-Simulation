@@ -9,7 +9,6 @@ SIM_LABEL="Interstellar Observatory Homepage"
 HOST="127.0.0.1"
 START_PORT=8080
 MODE="chrome"
-BACKEND=""
 DRY_RUN=0
 EXTRA_ARGS=()
 
@@ -18,8 +17,8 @@ usage() {
 Usage: ./launch.sh [OPTIONS] [-- EXTRA_BROWSER_ARGS...]
 
 Global launcher for the Interstellar Spacetime Simulators (resolved dynamically
-from shared/sims.json) on NVIDIA GPU with live WebGL2/WebGPU switching,
-cross-simulation navigation, and native Rust desktop launch.
+from shared/sims.json) on NVIDIA GPU with WebGPU acceleration, cross-simulation
+navigation, and native Rust desktop launch.
 
 Simulation Options:
   --home, --hub         Open Interstellar Observatory Homepage (default)
@@ -34,13 +33,9 @@ Simulation Options:
   --tde, --tidal        Open Tidal Disruption Event Observatory
   --sim <name>          Select target: home | any canonical ID or alias in shared/sims.json
 
-Backend Options:
-  --webgpu, -w          Start directly in WebGPU backend (?backend=webgpu)
-  --webgl2, --webgl     Start directly in WebGL2 backend (default)
-
 Target / Browser Options:
-  --chrome              Launch in Google Chrome / Chromium in dark mode (default)
-  --firefox, -f         Launch in Firefox (with NVIDIA WebGL2 + WebGPU enabled)
+  --chrome              Launch in Google Chrome / Chromium in dark mode (default, WebGPU)
+  --firefox, -f         Launch in Firefox (with NVIDIA Wayland WebGPU enabled)
   --desktop, -d         Launch native Rust desktop binary (desktop/run.sh)
   --dry-run             Resolve target/URL from shared/sims.json and exit without launching
   --help, -h            Show this help message
@@ -97,13 +92,10 @@ while [[ $# -gt 0 ]]; do
       set_sim_target "${1#*=}"
       shift
       ;;
-    --webgpu|-w|webgpu)
-      BACKEND="webgpu"
-      shift
-      ;;
-    --webgl2|--webgl|webgl2|webgl)
-      BACKEND="webgl2"
-      shift
+    --webgpu|-w|webgpu|--webgl2|--webgl|webgl2|webgl)
+      echo "Error: backend flag '${1}' is no longer supported; the web suite now runs exclusively on WebGPU." >&2
+      usage >&2
+      exit 2
       ;;
     --firefox|-f)
       MODE="firefox"
@@ -146,19 +138,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${BACKEND}" == "webgpu" ]]; then
-  BACKEND_LABEL="WebGPU (switchable to WebGL2 in Controls)"
-  QUERY="?backend=webgpu"
-elif [[ "${BACKEND}" == "webgl2" ]]; then
-  BACKEND_LABEL="WebGL2 (switchable to WebGPU in Controls)"
-  QUERY="?backend=webgl2"
-else
-  BACKEND_LABEL="WebGL2 default (switchable to WebGPU in Controls)"
-  QUERY=""
-fi
-
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-  echo "DRY_RUN target=${SIM_TARGET} dir=${SIM_DIR:-<root>} mode=${MODE} backend=${BACKEND:-default} label=${SIM_LABEL} query=${QUERY:-none}"
+  echo "DRY_RUN target=${SIM_TARGET} dir=${SIM_DIR:-<root>} mode=${MODE} label=${SIM_LABEL}"
   exit 0
 fi
 
@@ -258,16 +239,16 @@ sys.exit(1)
 PY
 
 if [[ -n "${SIM_DIR}" ]]; then
-  URL="http://${HOST}:${PORT}/${SIM_DIR}/${QUERY}"
+  URL="http://${HOST}:${PORT}/${SIM_DIR}/"
 else
-  URL="http://${HOST}:${PORT}/${QUERY}"
+  URL="http://${HOST}:${PORT}/"
 fi
 
-echo "Serving ${SCRIPT_DIR} (${SIM_LABEL} · ${BACKEND_LABEL}) at ${URL} (PID ${SERVER_PID})"
+echo "Serving ${SCRIPT_DIR} (${SIM_LABEL} · WebGPU) at ${URL} (PID ${SERVER_PID})"
 echo "Launching ${BROWSER} on NVIDIA GPU (press Ctrl-C or close the browser window to stop)..."
 
 if [[ "${MODE}" == "firefox" ]]; then
-  # Always enable WebGPU + readback workaround alongside WebGL2 on NVIDIA Wayland so live switching works
+  # Enable WebGPU + readback workaround on NVIDIA Wayland (Mozilla Bug 1927839)
   cat > "${PROFILE_DIR}/user.js" <<'EOF'
 user_pref("dom.webgpu.enabled", true);
 user_pref("gfx.webgpu.ignore-blocklist", true);
@@ -291,7 +272,7 @@ else
 {"browser":{"theme":{"color_scheme":2,"color_scheme2":2}},"extensions":{"theme":{"id":"","system_theme":0}}}
 EOF
 
-  # Enable BOTH WebGL2 (ANGLE GL) and WebGPU (Vulkan without --use-angle=vulkan) on NVIDIA GPU
+  # Enable hardware WebGPU (Vulkan) on NVIDIA GPU
   GTK_THEME=Adwaita:dark \
   __NV_PRIME_RENDER_OFFLOAD=1 \
   __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 \

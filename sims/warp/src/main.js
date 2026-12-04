@@ -5,8 +5,7 @@
 import { PRESETS, createInitialState, getPresetById } from './engine/Presets.js';
 import { WarpCamera } from './engine/CameraController.js';
 import { computeWarpTelemetry } from './engine/Physics.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import {
   createSimApp,
@@ -20,20 +19,14 @@ async function bootstrap() {
     simId: 'warp',
     logPrefix: '[WarpDrive]',
     canvasId: 'warp-drive-canvas',
-    canvasAriaLabel: 'Interactive relativistic Alcubierre warp drive simulation',
-    storageKey: 'warp-drive.backend',
     screenshotPrefix: 'warp-drive',
     presetFlightSec: 1.1,
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU & baking 3D exotic wall volume…',
-      webgl2: 'Compiling ADM warp metric geodesics & 3D exotic wall…',
-    },
+    Renderer,
+    loadingMessage: 'Initializing WebGPU & baking 3D exotic wall volume…',
     initState: (state) => {
       lastFrameBlend = state.cameraMode === 1 ? 1.0 : 0.0;
     },
@@ -53,11 +46,10 @@ async function bootstrap() {
     updateCamera: (camera, dt, state) => {
       camera.update(dt, state.paused ? false : state.autoOrbit);
     },
-    buildTelemetry: ({ state, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, renderer, fpsSmoothed }) => {
       const physicsTel = computeWarpTelemetry(state);
       return {
         ...physicsTel,
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         cameraMode: state.cameraMode,
@@ -177,7 +169,7 @@ async function bootstrap() {
             lastFrameBlend = camState.frameBlend;
           }
         }
-        if (ctx.renderer && ctx.camera && !ctx.switchingBackend) {
+        if (ctx.renderer && ctx.camera) {
           resetRendererAccumulationCompat(ctx.renderer, true);
           ctx.renderImmediate({ dt: 0 });
           ctx.pushTelemetry();
@@ -193,7 +185,7 @@ async function bootstrap() {
             : 1;
         ctx.state.cameraMode = Number(nextMode) === 1 ? 1 : 0;
         ctx.hud?.syncState({ cameraMode: ctx.state.cameraMode });
-        if (ctx.renderer && ctx.camera && !ctx.switchingBackend) {
+        if (ctx.renderer && ctx.camera) {
           ctx.renderer.resetAccumulation(true);
           const camMatrices = ctx.camera.getCameraMatrices();
           lastFrameBlend = camMatrices.frameBlend ?? (ctx.state.cameraMode === 1 ? 1.0 : 0.0);

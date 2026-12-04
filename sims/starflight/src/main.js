@@ -5,8 +5,7 @@
 import { PRESETS, DEFAULT_STATE, createInitialState, getPresetById } from './engine/Presets.js';
 import { StarflightCamera } from './engine/CameraController.js';
 import { computeStarflightTelemetry } from './engine/Physics.js';
-import { WebGLRenderer } from './engine/WebGLRenderer.js';
-import { WebGPURenderer } from './engine/WebGPURenderer.js';
+import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import {
   createSimApp,
@@ -21,20 +20,14 @@ async function bootstrap() {
     simId: 'starflight',
     logPrefix: '[Starflight]',
     canvasId: 'starflight-canvas',
-    canvasAriaLabel: 'Interactive special-relativistic starflight simulation',
-    storageKey: 'starflight-sim.backend',
     screenshotPrefix: 'starflight',
     presetFlightSec: 1.1,
     presets: PRESETS,
     getPresetById,
     createInitialState,
     createHUD,
-    WebGLRenderer,
-    WebGPURenderer,
-    loadingMessages: {
-      webgpu: 'Initializing WebGPU & baking 3D volumetric star-corridor dust…',
-      webgl2: 'Compiling Lorentz aberration, Planck Doppler sky & Terrell geometry…',
-    },
+    Renderer,
+    loadingMessage: 'Initializing WebGPU & baking 3D volumetric star-corridor dust…',
     initState: (state) => {
       if (!Number.isFinite(state.flightPosZ)) state.flightPosZ = 0.0;
       if (!Number.isFinite(state.properTimeYr)) state.properTimeYr = 0.0;
@@ -46,7 +39,7 @@ async function bootstrap() {
     updateCamera: (camera, dt, state) => {
       camera.update(dt, state.paused ? false : state.autoOrbit);
     },
-    buildTelemetry: ({ state, camera, renderer, activeBackend, fpsSmoothed }) => {
+    buildTelemetry: ({ state, camera, renderer, fpsSmoothed }) => {
       const physicsTel = computeStarflightTelemetry(state);
       let isAft = Boolean(physicsTel?.isAft);
       if (camera && typeof camera.getState === 'function') {
@@ -57,7 +50,6 @@ async function bootstrap() {
       return {
         ...physicsTel,
         isAft,
-        backend: activeBackend,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         rendererName: renderer ? renderer.rendererName : 'Unavailable',
@@ -175,7 +167,7 @@ async function bootstrap() {
           applyCameraPoseCompat(cam, { lookYawDeg: nextYaw }, dur);
         }
         resetRendererAccumulationCompat(ctx.renderer, true);
-        if (instant && ctx.renderer && cam && !ctx.switchingBackend) {
+        if (instant && ctx.renderer && cam) {
           ctx.renderImmediate({ dt: 0, isMotion: false });
         }
         ctx.pushTelemetry();
@@ -185,7 +177,7 @@ async function bootstrap() {
         const active = getPresetById(ctx.state.presetId) || PRESETS[0];
         if (ctx.camera) applyCameraPoseCompat(ctx.camera, active.camera, instant ? 0 : 1.0);
         resetRendererAccumulationCompat(ctx.renderer, true);
-        if (instant && ctx.renderer && ctx.camera && !ctx.switchingBackend) {
+        if (instant && ctx.renderer && ctx.camera) {
           ctx.renderImmediate({ dt: 0, isMotion: false });
         }
         ctx.pushTelemetry();

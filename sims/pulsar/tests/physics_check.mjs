@@ -400,10 +400,10 @@ console.log('\n=== 3. Presets, Telemetry & PulsarCamera Orthonormal / Inner Clam
   cam.dispose?.();
 }
 
-console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset Contracts ===');
+console.log('\n=== 4. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ===');
 {
   const jsFiles = collectJsFiles(path.join(ROOT, 'src')).sort();
-  assert(jsFiles.length >= 9, `Discovered ${jsFiles.length} JS modules under sims/pulsar/src/`);
+  assert(jsFiles.length >= 7, `Discovered ${jsFiles.length} JS modules under sims/pulsar/src/`);
   for (const fullPath of jsFiles) {
     const rel = path.relative(ROOT, fullPath);
     try {
@@ -414,10 +414,8 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
     }
   }
 
-  const glslSrc = fs.readFileSync(path.join(ROOT, 'src/shaders/pulsar.frag.js'), 'utf8');
   const wgslSrc = fs.readFileSync(path.join(ROOT, 'src/shaders/pulsar.wgsl.js'), 'utf8');
-  const glRendererSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGLRenderer.js'), 'utf8');
-  const gpuRendererSrc = fs.readFileSync(path.join(ROOT, 'src/engine/WebGPURenderer.js'), 'utf8');
+  const gpuRendererSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');
   const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main.js'), 'utf8');
   const htmlSrc = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 
@@ -435,17 +433,7 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
     'extraParams',
   ];
 
-  const glslStructMatch = glslSrc.match(/layout\(std140\)\s+uniform\s+PulsarUniforms\s*\{([\s\S]*?)\}\s*u\s*;/);
   const wgslStructMatch = wgslSrc.match(/struct\s+PulsarUniforms\s*\{([\s\S]*?)\}\s*;/);
-
-  const glslFields = [];
-  if (glslStructMatch) {
-    for (const line of glslStructMatch[1].split('\n')) {
-      const m = line.match(/^\s*vec4\s+([A-Za-z0-9_]+)\s*;/);
-      if (m) glslFields.push(m[1]);
-    }
-  }
-
   const wgslFields = [];
   if (wgslStructMatch) {
     for (const line of wgslStructMatch[1].split('\n')) {
@@ -455,24 +443,20 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
   }
 
   const fieldsEqual =
-    glslFields.length === 11 &&
     wgslFields.length === 11 &&
-    expectedFields.every((name, idx) => glslFields[idx] === name && wgslFields[idx] === name);
-  const expectedBytes = glslFields.length * 16;
+    expectedFields.every((name, idx) => wgslFields[idx] === name);
+  const expectedBytes = wgslFields.length * 16;
 
   assert(
     fieldsEqual &&
       expectedBytes === 176 &&
-      glRendererSrc.includes('Float32Array(44)') &&
-      glRendererSrc.includes('176') &&
-      glRendererSrc.includes("'PulsarUniforms'") &&
       gpuRendererSrc.includes('new ArrayBuffer(176)') &&
       gpuRendererSrc.includes('176'),
-    'GLSL & WGSL PulsarUniforms match byte-for-byte (176 bytes / 11 vec4<f32> fields) and renderer UBO allocations',
-    `fields=${glslFields.length}, bytes=${expectedBytes}`
+    'WGSL PulsarUniforms layout (176 bytes / 11 vec4<f32> fields) matches Renderer.js UBO allocation',
+    `fields=${wgslFields.length}, bytes=${expectedBytes}`
   );
 
-  // Check WGSL @group(0) @binding(0..8) & GLSL texture units
+  // Check WGSL @group(0) @binding(0..8)
   const wgslBindings = Array.from(
     wgslSrc.matchAll(/@group\(0\)\s+@binding\((\d+)\)\s+var(?:<uniform>)?\s+([A-Za-z0-9_]+)/g)
   ).map((m) => [Number(m[1]), m[2]]);
@@ -491,14 +475,7 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
     wgslBindings.length === expectedBindings.length &&
     expectedBindings.every(([bIdx, bName], i) => wgslBindings[i][0] === bIdx && wgslBindings[i][1] === bName);
 
-  const glslUnitsOk =
-    glslSrc.includes('uniform sampler3D uVolumeNoise;') &&
-    glslSrc.includes('uniform sampler2D uSkyMap;') &&
-    glslSrc.includes('uniform sampler2D uProcSkyMap;') &&
-    glslSrc.includes('uniform sampler2D uBlackbodyLut;') &&
-    glslSrc.includes('uniform sampler2D uBlueNoise;');
-
-  assert(bindingsOk && glslUnitsOk, 'WGSL @group(0) @binding(0..8) & GLSL texture unit declarations match contract');
+  assert(bindingsOk, 'WGSL @group(0) @binding(0..8) declarations match contract');
 
   // Static WGSL uniformity safeguard & zero GLSL-isms
   const hasAnyBareTextureSample = /\btextureSample\s*\(/.test(wgslSrc);
@@ -507,9 +484,6 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
   const hasSkySampleGrad =
     /textureSampleGrad\s*\(\s*uSkyMap\b/.test(wgslSrc) &&
     /textureSampleGrad\s*\(\s*uProcSkyMap\b/.test(wgslSrc);
-  const hasGlslLod =
-    /textureLod\s*\(\s*uVolumeNoise\b/.test(glslSrc) &&
-    /textureLod\s*\(\s*uBlackbodyLut\b/.test(glslSrc);
 
   const commonWgsl = await import(path.resolve(ROOT, '../../shared/shaders/common.wgsl.js'));
   const postWgslMod = await import(path.resolve(ROOT, '../../shared/shaders/post.wgsl.js'));
@@ -529,7 +503,7 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
   const noGlslIsms = wgslSources.every((s) => typeof s === 'string' && !forbiddenGlsl.test(s));
 
   assert(
-    !hasAnyBareTextureSample && hasVolSampleLevel && hasLutSampleLevel && hasSkySampleGrad && hasGlslLod && noGlslIsms,
+    !hasAnyBareTextureSample && hasVolSampleLevel && hasLutSampleLevel && hasSkySampleGrad && noGlslIsms,
     'WGSL uniformity safeguard: zero bare textureSample() calls, zero GLSL-isms, explicit Level/Grad sampling'
   );
 
@@ -545,7 +519,7 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
     'Zero stale blackhole/supernova debug handles; window.__PULSAR__ and #pulsar-canvas present'
   );
 
-  // Assets & physicalLuts WebGPU + WebGL2 check
+  // Assets & physicalLuts WebGPU check
   const skyPath = path.resolve(ROOT, '../../shared/assets/milkyway_4k.jpg');
   const skyExists = fs.existsSync(skyPath) && fs.statSync(skyPath).size > 1_000_000;
   assert(skyExists, 'shared/assets/milkyway_4k.jpg present and complete');
@@ -560,7 +534,7 @@ console.log('\n=== 4. Syntax, GLSL/WGSL 176-Byte UBO Parity, Uniformity & Asset 
   const gpuLut = lutsMod.createBlackbodyLUT(mockDevice, 512);
   assert(
     Boolean(gpuLut?.texture && gpuUploaded?.size[0] === 512 && gpuUploaded?.desc.format === 'rgba16float'),
-    'physicalLuts.js dual-backend Planck LUT works for WebGPU'
+    'physicalLuts.js Planck LUT works for WebGPU'
   );
 }
 
