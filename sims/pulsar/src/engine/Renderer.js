@@ -12,14 +12,18 @@
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { PULSAR_WGSL } from '../shaders/pulsar.wgsl.js';
+import { PULSAR_MAG_BAKE_WGSL } from '../shaders/pulsar_mag_bake.wgsl.js';
+import { PULSAR_PWN_WGSL } from '../shaders/pulsar_pwn.wgsl.js';
 import {
   SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import { computePulsarTelemetry } from './Physics.js';
 import {
   createProceduralSkyTexture,
@@ -28,6 +32,11 @@ import {
 import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
 
 const VOLUME_SIZE = 128;
+const MAG_VOL_SIZE = 96;
+const PWN_PARTICLE_COUNT = 32768;
+const PWN_GRID_X = 96;
+const PWN_GRID_Y = 32;
+const PWN_GRID_Z = 96;
 const MAX_DPR = 1.5;
 const MAX_FRAMES_IN_FLIGHT = 3;
 
@@ -115,11 +124,19 @@ export class Renderer {
     this._prevSpinPhase = null;
 
     this.pulsarBindGroup = null;
+    this.pulsarExtraBindGroup = null;
+    this.magBakedReady = false;
+    this.pwnReady = false;
+    this._lastMagKey = '';
+    this._pwnTime = 0;
     this.post = null;
 
     // Locked 176 bytes = 11 vec4<f32> slots for PulsarUniforms
     this._pulsarBufData = new ArrayBuffer(176);
     this._pulsarF32 = new Float32Array(this._pulsarBufData);
+    this._magBakeF32 = new Float32Array(8);
+    this._magMetaF32 = new Float32Array(4);
+    this._pwnSimF32 = new Float32Array(8);
   }
 
   static async create(canvas, options = {}) {
@@ -145,17 +162,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -269,11 +276,26 @@ export class Renderer {
       modNoise,
       modMipmap,
       modPulsar,
+      modMagBake,
+      modPwn,
     ] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
       this._compileModule('pulsar', PULSAR_WGSL, true),
+      this._compileModule('pulsarMagBake', PULSAR_MAG_BAKE_WGSL, true),
+      this._compileModule('pulsarPwn', PULSAR_PWN_WGSL, true),
     ]);
+
+    this.sMagClamp = device.createSampler({
+      label: 'pulsar-mag-clamp',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      addressModeW: 'clamp-to-edge',
+    });
+
+    this.cursorProbe = createCursorProbe(device);
 
     if (modNoise) {
       this.noiseBgl = device.createBindGroupLayout({
@@ -329,9 +351,20 @@ export class Renderer {
           { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         ],
       });
+      this.pulsarExtraBgl = device.createBindGroupLayout({
+        label: 'pulsar-extra-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        ],
+      });
       this.pulsarPipeline = device.createRenderPipeline({
         label: 'pulsar-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.pulsarBgl] }),
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [this.pulsarBgl, this.pulsarExtraBgl, this.cursorProbe.bindGroupLayout],
+        }),
         vertex: { module: modPulsar, entryPoint: 'vs_main' },
         fragment: {
           module: modPulsar,
@@ -339,6 +372,69 @@ export class Renderer {
           targets: [{ format: this.hdrFormat }],
         },
         primitive: { topology: 'triangle-list' },
+      });
+    }
+
+    if (modMagBake) {
+      this.magBakeBgl = device.createBindGroupLayout({
+        label: 'pulsar-mag-bake-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+        ],
+      });
+      this.magBakePipe = device.createComputePipeline({
+        label: 'pulsar-mag-bake-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.magBakeBgl] }),
+        compute: { module: modMagBake, entryPoint: 'cs_bake' },
+      });
+    }
+
+    if (modPwn) {
+      this.pwnBgl = device.createBindGroupLayout({
+        label: 'pulsar-pwn-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+        ],
+      });
+      const pwnLayout = device.createPipelineLayout({ bindGroupLayouts: [this.pwnBgl] });
+      this.pwnInitPipe = device.createComputePipeline({
+        label: 'pulsar-pwn-init',
+        layout: pwnLayout,
+        compute: { module: modPwn, entryPoint: 'cs_init_pwn' },
+      });
+      this.pwnStepPipe = device.createComputePipeline({
+        label: 'pulsar-pwn-step',
+        layout: pwnLayout,
+        compute: { module: modPwn, entryPoint: 'cs_step_pwn' },
+      });
+      this.pwnClearPipe = device.createComputePipeline({
+        label: 'pulsar-pwn-clear',
+        layout: pwnLayout,
+        compute: { module: modPwn, entryPoint: 'cs_clear_pwn' },
+      });
+      this.pwnSplatPipe = device.createComputePipeline({
+        label: 'pulsar-pwn-splat',
+        layout: pwnLayout,
+        compute: { module: modPwn, entryPoint: 'cs_splat_pwn' },
+      });
+      this.pwnResolvePipe = device.createComputePipeline({
+        label: 'pulsar-pwn-resolve',
+        layout: pwnLayout,
+        compute: { module: modPwn, entryPoint: 'cs_resolve_pwn' },
       });
     }
 
@@ -369,6 +465,9 @@ export class Renderer {
       });
 
     this.pulsarUniformBuf = makeUbo('pulsar-ubo', 176);
+    this.magBakeUbo = makeUbo('pulsar-mag-bake-ubo', 32);
+    this.magMetaUbo = makeUbo('pulsar-mag-meta-ubo', 16);
+    this.pwnSimUbo = makeUbo('pulsar-pwn-sim-ubo', 32);
 
     const blackbodyRes = createBlackbodyLUT(device, 512);
     this.blackbodyTex = blackbodyRes.texture;
@@ -385,6 +484,8 @@ export class Renderer {
 
     this.volumeNoiseTex = this._bakeVolumeNoise();
     this.volumeNoiseView = this.volumeNoiseTex.createView();
+
+    this._initPulsarComputeResources();
 
     await device.queue.onSubmittedWorkDone();
     const syncStart = performance.now();
@@ -462,6 +563,128 @@ export class Renderer {
     device.queue.submit([encoder.finish()]);
     this.volumeBaked = true;
     return tex;
+  }
+
+  _initPulsarComputeResources() {
+    const device = this.device;
+    this.magVolTex = device.createTexture({
+      label: 'pulsar-mag-vol-3d',
+      size: [MAG_VOL_SIZE, MAG_VOL_SIZE, MAG_VOL_SIZE],
+      dimension: '3d',
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    this.magVolView = this.magVolTex.createView();
+
+    this.pwnVolTex = device.createTexture({
+      label: 'pulsar-pwn-vol-3d',
+      size: [PWN_GRID_X, PWN_GRID_Y, PWN_GRID_Z],
+      dimension: '3d',
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    this.pwnVolView = this.pwnVolTex.createView();
+
+    this.pwnParticlesBuf = device.createBuffer({
+      label: 'pulsar-pwn-particles',
+      size: PWN_PARTICLE_COUNT * 32,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.pwnSplatBuf = device.createBuffer({
+      label: 'pulsar-pwn-splat',
+      size: PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z * 8,
+      usage: GPUBufferUsage.STORAGE,
+    });
+
+    if (this.magBakeBgl && this.volumeNoiseView) {
+      this.magBakeBg = device.createBindGroup({
+        label: 'pulsar-mag-bake-bg',
+        layout: this.magBakeBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.magBakeUbo } },
+          { binding: 1, resource: this.volumeNoiseView },
+          { binding: 2, resource: this.sVolumeRepeat },
+          { binding: 3, resource: this.magVolView },
+        ],
+      });
+    }
+
+    if (this.pwnBgl) {
+      this.pwnBg = device.createBindGroup({
+        label: 'pulsar-pwn-bg',
+        layout: this.pwnBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.pwnSimUbo } },
+          { binding: 1, resource: { buffer: this.pwnParticlesBuf } },
+          { binding: 2, resource: { buffer: this.pwnSplatBuf } },
+          { binding: 3, resource: this.pwnVolView },
+        ],
+      });
+    }
+
+    if (this.pulsarExtraBgl) {
+      this.pulsarExtraBindGroup = device.createBindGroup({
+        label: 'pulsar-extra-bg',
+        layout: this.pulsarExtraBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.magMetaUbo } },
+          { binding: 1, resource: this.magVolView },
+          { binding: 2, resource: this.pwnVolView },
+          { binding: 3, resource: this.sMagClamp },
+        ],
+      });
+    }
+
+    if (this.pwnInitPipe && this.pwnStepPipe && this.pwnClearPipe && this.pwnSplatPipe && this.pwnResolvePipe && this.pwnBg) {
+      this._pwnSimF32[0] = 0.0;
+      this._pwnSimF32[1] = 0.025;
+      this._pwnSimF32[2] = 1.0;
+      this._pwnSimF32[3] = 1.1;
+      this._pwnSimF32[4] = 1.15;
+      this._pwnSimF32[5] = 7.6;
+      this._pwnSimF32[6] = 0.0;
+      this._pwnSimF32[7] = PWN_PARTICLE_COUNT;
+      device.queue.writeBuffer(this.pwnSimUbo, 0, this._pwnSimF32);
+
+      const enc = device.createCommandEncoder({ label: 'pulsar-pwn-bootstrap' });
+      const wgP = Math.ceil(PWN_PARTICLE_COUNT / 128);
+      const wgC = Math.ceil((PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z) / 128);
+
+      const initPass = enc.beginComputePass();
+      initPass.setPipeline(this.pwnInitPipe);
+      initPass.setBindGroup(0, this.pwnBg);
+      initPass.dispatchWorkgroups(wgP, 1, 1);
+      initPass.end();
+
+      for (let s = 0; s < 16; s++) {
+        const st = enc.beginComputePass();
+        st.setPipeline(this.pwnStepPipe);
+        st.setBindGroup(0, this.pwnBg);
+        st.dispatchWorkgroups(wgP, 1, 1);
+        st.end();
+      }
+
+      const clr = enc.beginComputePass();
+      clr.setPipeline(this.pwnClearPipe);
+      clr.setBindGroup(0, this.pwnBg);
+      clr.dispatchWorkgroups(wgC, 1, 1);
+      clr.end();
+
+      const spl = enc.beginComputePass();
+      spl.setPipeline(this.pwnSplatPipe);
+      spl.setBindGroup(0, this.pwnBg);
+      spl.dispatchWorkgroups(wgP, 1, 1);
+      spl.end();
+
+      const res = enc.beginComputePass();
+      res.setPipeline(this.pwnResolvePipe);
+      res.setBindGroup(0, this.pwnBg);
+      res.dispatchWorkgroups(Math.ceil(PWN_GRID_X / 4), Math.ceil(PWN_GRID_Y / 4), Math.ceil(PWN_GRID_Z / 4));
+      res.end();
+
+      device.queue.submit([enc.finish()]);
+      this.pwnReady = true;
+    }
   }
 
   _rebuildPulsarBindGroup() {
@@ -605,6 +828,18 @@ export class Renderer {
     return this.profiler ? this.profiler.getMetrics() : null;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe ? this.cursorProbe.getReading() : null;
+  }
+
   getAllShadersCompiled() {
     const entries = Object.values(this.shaderStatus);
     return entries.length > 0 && entries.every((s) => s.ok);
@@ -619,6 +854,8 @@ export class Renderer {
       canvasFormat: this.canvasFormat,
       hdrFormat: this.hdrFormat,
       volumeBaked: this.volumeBaked,
+      magBakedReady: this.magBakedReady,
+      pwnReady: this.pwnReady,
       skyMapLoaded: this.skyMapLoaded,
       skyDimensions: [...this.skyDimensions],
       resolution: [this.width, this.height],
@@ -779,14 +1016,94 @@ export class Renderer {
     this.device.queue.writeBuffer(this.pulsarUniformBuf, 0, this._pulsarBufData);
   }
 
-  _encodePulsarAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive, telemetry = null) {
+  _encodeMagnetosphereAndPwn(encoder, state, simTime, telemetry = null) {
+    const tel = telemetry || computePulsarTelemetry(state);
+    const obliquityRad = Number.isFinite(tel?.obliquityRad) ? tel.obliquityRad : (45 * Math.PI) / 180;
+    const twistShear = Math.max(0, Number(state?.twistShear ?? 0.45));
+    const rLightCylVis = Math.max(1.5, Number(tel?.rLightCylVis ?? 7.6));
+    const plasmaDensity = Math.max(0, Number(state?.plasmaDensity ?? 1.15));
+    const magHalf = Math.max(rLightCylVis * 1.45, 7.5);
+
+    const magKey = `${obliquityRad.toFixed(4)}:${twistShear.toFixed(4)}:${rLightCylVis.toFixed(4)}:${plasmaDensity.toFixed(4)}`;
+    if (this.magBakePipe && this.magBakeBg && (!this.magBakedReady || magKey !== this._lastMagKey)) {
+      this._magBakeF32[0] = obliquityRad;
+      this._magBakeF32[1] = twistShear;
+      this._magBakeF32[2] = rLightCylVis;
+      this._magBakeF32[3] = plasmaDensity;
+      this._magBakeF32[4] = magHalf;
+      this._magBakeF32[5] = 0.0;
+      this._magBakeF32[6] = 0.0;
+      this._magBakeF32[7] = 0.0;
+      this.device.queue.writeBuffer(this.magBakeUbo, 0, this._magBakeF32);
+
+      const bakePass = encoder.beginComputePass({ label: 'pulsar-mag-bake' });
+      bakePass.setPipeline(this.magBakePipe);
+      bakePass.setBindGroup(0, this.magBakeBg);
+      const wgM = Math.ceil(MAG_VOL_SIZE / 4);
+      bakePass.dispatchWorkgroups(wgM, wgM, wgM);
+      bakePass.end();
+      this._lastMagKey = magKey;
+      this.magBakedReady = true;
+    }
+
+    if (!state?.paused && this.pwnStepPipe && this.pwnClearPipe && this.pwnSplatPipe && this.pwnResolvePipe && this.pwnBg) {
+      this._pwnSimF32[0] = Number.isFinite(simTime) ? simTime : 0.0;
+      this._pwnSimF32[1] = 0.018;
+      this._pwnSimF32[2] = Math.max(0.0, Number(state?.spinVisualSpeed ?? 1.0));
+      this._pwnSimF32[3] = Math.max(0.0, Number(state?.pwnVisibility ?? 1.1));
+      this._pwnSimF32[4] = Math.max(0.0, Number(state?.pwnJetPower ?? 1.15));
+      this._pwnSimF32[5] = rLightCylVis;
+      this._pwnSimF32[6] = 0.0;
+      this._pwnSimF32[7] = PWN_PARTICLE_COUNT;
+      this.device.queue.writeBuffer(this.pwnSimUbo, 0, this._pwnSimF32);
+
+      const wgP = Math.ceil(PWN_PARTICLE_COUNT / 128);
+      const wgC = Math.ceil((PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z) / 128);
+
+      const st = encoder.beginComputePass({ label: 'pulsar-pwn-step' });
+      st.setPipeline(this.pwnStepPipe);
+      st.setBindGroup(0, this.pwnBg);
+      st.dispatchWorkgroups(wgP, 1, 1);
+      st.end();
+
+      const clr = encoder.beginComputePass({ label: 'pulsar-pwn-clear' });
+      clr.setPipeline(this.pwnClearPipe);
+      clr.setBindGroup(0, this.pwnBg);
+      clr.dispatchWorkgroups(wgC, 1, 1);
+      clr.end();
+
+      const spl = encoder.beginComputePass({ label: 'pulsar-pwn-splat' });
+      spl.setPipeline(this.pwnSplatPipe);
+      spl.setBindGroup(0, this.pwnBg);
+      spl.dispatchWorkgroups(wgP, 1, 1);
+      spl.end();
+
+      const res = encoder.beginComputePass({ label: 'pulsar-pwn-resolve' });
+      res.setPipeline(this.pwnResolvePipe);
+      res.setBindGroup(0, this.pwnBg);
+      res.dispatchWorkgroups(Math.ceil(PWN_GRID_X / 4), Math.ceil(PWN_GRID_Y / 4), Math.ceil(PWN_GRID_Z / 4));
+      res.end();
+    }
+
+    this._magMetaF32[0] = magHalf;
+    this._magMetaF32[1] = 9.5;
+    this._magMetaF32[2] = 2.4;
+    this._magMetaF32[3] = this.magBakedReady && this.pwnReady ? 1.0 : 0.0;
+    this.device.queue.writeBuffer(this.magMetaUbo, 0, this._magMetaF32);
+  }
+
+  _encodePulsarPassOnly(encoder, state, cam, simTime, jitterX, jitterY, isProgressive, telemetry = null, options = {}) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
+    this._encodeMagnetosphereAndPwn(encoder, state, simTime, telemetry);
     this._writePulsarUniforms(state, cam, simTime, jitterX, jitterY, isProgressive, telemetry);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(options?.disableProbe),
+    });
 
     const sceneView = this.post.getSceneView();
-    if (this.pulsarPipeline && this.pulsarBindGroup && sceneView) {
+    if (this.pulsarPipeline && this.pulsarBindGroup && this.pulsarExtraBindGroup && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -801,16 +1118,27 @@ export class Renderer {
       });
       pass.setPipeline(this.pulsarPipeline);
       pass.setBindGroup(0, this.pulsarBindGroup);
+      pass.setBindGroup(1, this.pulsarExtraBindGroup);
+      if (this.cursorProbe?.bindGroup) {
+        pass.setBindGroup(2, this.cursorProbe.bindGroup);
+      }
       pass.draw(3);
       pass.end();
     }
+  }
 
+  _encodePulsarAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive, telemetry = null, options = {}) {
+    this._encodePulsarPassOnly(encoder, state, cam, simTime, jitterX, jitterY, isProgressive, telemetry, options);
+    if (!options?.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
+    }
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
   }
 
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -889,6 +1217,16 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (
+        this.cursorProbe?.enabled &&
+        this.cursorProbe.hasActiveTarget() &&
+        this.cursorProbe.isDirty()
+      ) {
+        const encoder = this.device.createCommandEncoder({ label: 'frame-cursor-probe' });
+        this._encodePulsarPassOnly(encoder, state, cam, simTime, 0.0, 0.0, true, opts.telemetry || null);
+        this.cursorProbe.encodeReadback(encoder);
+        this._submitFrame(encoder.finish());
+        return true;
       }
       return false;
     }
@@ -955,7 +1293,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodePulsarAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state?.paused));
+        this._encodePulsarAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state?.paused), null, {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(
@@ -1024,9 +1364,14 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
+    this.magVolTex?.destroy();
+    this.pwnVolTex?.destroy();
+    this.pwnParticlesBuf?.destroy();
+    this.pwnSplatBuf?.destroy();
     this.blackbodyTex?.destroy();
     this.blueNoiseTex?.destroy();
     if (this.skyTex && this.skyTex !== this.procSkyTex) {
@@ -1034,6 +1379,9 @@ export class Renderer {
     }
     this.procSkyTex?.destroy();
     this.pulsarUniformBuf?.destroy();
+    this.magBakeUbo?.destroy();
+    this.magMetaUbo?.destroy();
+    this.pwnSimUbo?.destroy();
     try {
       this.context?.unconfigure?.();
     } catch {

@@ -104,6 +104,9 @@ async function bootstrap() {
       traverse(duration = 3.2) {
         return ctx.camera ? ctx.camera.traverse(duration) : null;
       },
+      readAdaptiveTileStats() {
+        return ctx.renderer?.readAdaptiveTileStats ? ctx.renderer.readAdaptiveTileStats() : null;
+      },
     }),
     onReady: ({ api }) => {
       window.__WORMHOLE__ = api;

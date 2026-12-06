@@ -351,6 +351,13 @@ console.log('\n=== 5. Telemetry, Presets, Dual-Mode WarpCamera & Assets ===');
   const telFast = computeWarpTelemetry({ ...createInitialState(), warpVelocity: 3.5 });
   const telNat = computeWarpTelemetry({ ...createInitialState(), metricType: 1, warpVelocity: 2.0 });
   const telLentz = computeWarpTelemetry({ ...createInitialState(), metricType: 2, warpVelocity: 2.5 });
+  const telTwin = computeWarpTelemetry({ ...createInitialState(), metricType: 3, warpVelocity: 2.5 });
+
+  assert(
+    telTwin.metricLabel === 'Twin' && telTwin.peakYork > 0 && telTwin.peakEnergyDensity < 0,
+    'computeWarpTelemetry supports Phase 15 Twin Asymmetric metric (metricType=3)',
+    `label=${telTwin.metricLabel}, T00=${telTwin.peakEnergyDensity.toExponential(2)}`
+  );
 
   assert(
     approx(telSuper.gForward, 3.5, 1e-9) &&
@@ -388,7 +395,7 @@ console.log('\n=== 5. Telemetry, Presets, Dual-Mode WarpCamera & Assets ===');
 
   const requiredStateKeys = [
     'presetId', 'metricType', 'cameraMode', 'warpVelocity', 'bubbleRadius', 'wallThickness',
-    'dopplerStrength', 'wallShimmer', 'causticGlow', 'starStreaks', 'flowSpeed',
+    'dopplerStrength', 'wallShimmer', 'causticGlow', 'starStreaks', 'flowSpeed', 'energySliceOverlay',
     'exposure', 'bloomIntensity', 'anamorphicIntensity', 'skyIntensity', 'skyMode',
     'skyRotation', 'quality', 'resolutionScale', 'paused', 'autoOrbit',
   ];

@@ -23,6 +23,7 @@ on:
       - shared/sims.json
       - shared/shaders/*.wgsl
       - "sims/*/src/shaders/*.wgsl"
+      - sims/starflight/assets/star_catalog.bin
       - .github/workflows/build-macos.yml
     tags:
       - "v*"

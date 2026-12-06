@@ -8,6 +8,22 @@ function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
 }
 
+export function computeKerrHorizon(spin) {
+  const a = clamp(Number.isFinite(spin) ? spin : 0, 0, 0.998);
+  return 1.0 + Math.sqrt(Math.max(0, 1.0 - a * a));
+}
+
+export function computeKerrISCO(spin) {
+  const a = clamp(Number.isFinite(spin) ? spin : 0, 0, 0.998);
+  const a2 = a * a;
+  const oneMinusA2 = Math.max(0, 1.0 - a2);
+  const z1 =
+    1.0 +
+    Math.cbrt(oneMinusA2) * (Math.cbrt(1.0 + a) + Math.cbrt(Math.max(0, 1.0 - a)));
+  const z2 = Math.sqrt(3.0 * a2 + z1 * z1);
+  return 3.0 + z2 - Math.sqrt(Math.max(0, (3.0 - z1) * (3.0 + z1 + 2.0 * z2)));
+}
+
 /**
  * Exact Kerr metric relativistic quantities in geometrised units (G = c = M = 1).
  * Exported as a pure function as well for testing/verification.
@@ -16,16 +32,9 @@ export function computeKerrTelemetry(spin, radiusEuclidean, elevationRad) {
   const a = clamp(Number.isFinite(spin) ? spin : 0, 0, 0.998);
   const a2 = a * a;
 
-  // Event horizon r+ = 1 + sqrt(1 - a^2)
-  const horizonR = 1.0 + Math.sqrt(Math.max(0, 1.0 - a2));
-
-  // Exact Bardeen-Press-Teukolsky (1972) prograde ISCO radius
-  const oneMinusA2 = Math.max(0, 1.0 - a2);
-  const z1 =
-    1.0 +
-    Math.cbrt(oneMinusA2) * (Math.cbrt(1.0 + a) + Math.cbrt(Math.max(0, 1.0 - a)));
-  const z2 = Math.sqrt(3.0 * a2 + z1 * z1);
-  const iscoR = 3.0 + z2 - Math.sqrt(Math.max(0, (3.0 - z1) * (3.0 + z1 + 2.0 * z2)));
+  // Event horizon r+ = 1 + sqrt(1 - a^2) and prograde ISCO (Bardeen-Press-Teukolsky 1972)
+  const horizonR = computeKerrHorizon(a);
+  const iscoR = computeKerrISCO(a);
 
   // Exact prograde & retrograde equatorial photon radii (Bardeen 1972)
   const photonProgradeR = 2.0 * (1.0 + Math.cos((2.0 / 3.0) * Math.acos(clamp(-a, -1, 1))));

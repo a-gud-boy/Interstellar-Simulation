@@ -16,6 +16,8 @@ const ROOT = path.resolve(__dirname, '..');
 const {
   LENS_CONSTANTS,
   LENS_MODEL_LABELS,
+  generateSubhaloCatalog,
+  generateSourceGalaxyCatalog,
   evalNfwFunctions,
   evalLensField,
   evalFermatPotential,
@@ -300,6 +302,103 @@ console.log('\n=== 7. WGSL 176-Byte Uniform Block & Uniformity Check ===');
   assert(
     wgHasFields,
     '176-byte LensClusterUniforms + bindings 0..8 match canonical WGSL with strict uniformity (zero bare textureSample)'
+  );
+}
+
+console.log('\n=== 8. Phase 8 Storage Halo Catalog, Custom Clumps & Compute Field/Caustic Bake ===');
+{
+  const sub64a = generateSubhaloCatalog(64);
+  const sub64b = generateSubhaloCatalog(64);
+  const sub256 = generateSubhaloCatalog(256);
+  const canonicalMatch = LENS_CONSTANTS.SUBHALOS.every(
+    (c, idx) =>
+      sub64a[idx].x === c.x &&
+      sub64a[idx].y === c.y &&
+      sub64a[idx].z === c.z &&
+      sub64a[idx].bFrac === c.bFrac
+  );
+  const allSubFinite = sub256.every(
+    (s) =>
+      Number.isFinite(s.x) &&
+      Number.isFinite(s.y) &&
+      Number.isFinite(s.z) &&
+      Number.isFinite(s.bFrac) &&
+      Number.isFinite(s.coreFrac) &&
+      Number.isFinite(s.ellip) &&
+      Number.isFinite(s.angleRad) &&
+      Number.isFinite(s.tempK)
+  );
+  const detMatch = sub64a.every((s, idx) => s.x === sub64b[idx].x && s.bFrac === sub64b[idx].bFrac);
+  assert(
+    sub64a.length === 64 && sub256.length === 256 && canonicalMatch && detMatch && allSubFinite,
+    'generateSubhaloCatalog(64..256) deterministic, finite, and preserves canonical 6 hero halos'
+  );
+
+  const sources = generateSourceGalaxyCatalog();
+  const sourcesOk =
+    sources.length >= 20 &&
+    approx(sources[0].x, -0.78, 1e-12) &&
+    approx(sources[4].x, 4.10, 1e-12) &&
+    sources.every(
+      (g) =>
+        Number.isFinite(g.x) &&
+        Number.isFinite(g.y) &&
+        Number.isFinite(g.scale) &&
+        Number.isFinite(g.weight) &&
+        g.tint.every(Number.isFinite)
+    );
+  assert(sourcesOk, `generateSourceGalaxyCatalog() provides ${sources.length} finite deep-field galaxies`);
+
+  const h = 1e-5;
+  const catalogParams = {
+    lensModel: 2,
+    einsteinRadius: 2.85,
+    ellipticity: 0.28,
+    extShear: 0.08,
+    lensAngleDeg: -14,
+    shearAngleDeg: 32,
+    subhaloStrength: 1.0,
+    subhaloCount: 256,
+    customClumps: [{ x: 0.9, y: -0.6, z: 0.0, bFrac: 0.14, coreFrac: 0.10, ellip: 0.14, angleRad: 0.3, tempK: 4400 }],
+  };
+  const px = 1.05;
+  const py = -0.72;
+  const fCenter = evalLensField(px, py, catalogParams);
+  const axUp = evalLensField(px, py + h, catalogParams).ax;
+  const axDn = evalLensField(px, py - h, catalogParams).ax;
+  const ayRt = evalLensField(px + h, py, catalogParams).ay;
+  const ayLt = evalLensField(px - h, py, catalogParams).ay;
+  const curl256 = Math.abs((axUp - axDn) / (2 * h) - (ayRt - ayLt) / (2 * h));
+  assert(
+    Number.isFinite(fCenter.ax) && Number.isFinite(fCenter.ay) && curl256 < 1e-4,
+    'evalLensField with 256 NFW subhalos + custom clump is finite and curl-free',
+    `curl=${curl256.toExponential(2)}`
+  );
+
+  const { LENS_CLUSTER_WGSL } = await import(path.join(ROOT, 'src/shaders/lens-cluster.wgsl.js'));
+  const { LENS_FIELD_BAKE_WGSL } = await import(path.join(ROOT, 'src/shaders/lens_field_bake.wgsl.js'));
+  const rawBakeWgsl = fs.readFileSync(path.join(ROOT, 'src/shaders/lens_field_bake.wgsl'), 'utf8');
+
+  const bakeOk =
+    rawBakeWgsl.trim() === LENS_FIELD_BAKE_WGSL.trim() &&
+    LENS_FIELD_BAKE_WGSL.includes('fn cs_bake_field') &&
+    LENS_FIELD_BAKE_WGSL.includes('fn cs_splat_caustics') &&
+    LENS_FIELD_BAKE_WGSL.includes('fn cs_resolve_caustics') &&
+    LENS_FIELD_BAKE_WGSL.includes('atomic<u32>') &&
+    LENS_FIELD_BAKE_WGSL.includes('texture_storage_2d<rgba32float, write>') &&
+    !LENS_FIELD_BAKE_WGSL.includes('textureSample(');
+
+  const renderGroup1Ok =
+    LENS_CLUSTER_WGSL.includes('@group(1) @binding(1) var uFieldMap: texture_2d<f32>;') &&
+    LENS_CLUSTER_WGSL.includes('@group(1) @binding(2) var uAuxMap: texture_2d<f32>;') &&
+    LENS_CLUSTER_WGSL.includes('@group(1) @binding(3) var uCausticMap: texture_2d<f32>;') &&
+    LENS_CLUSTER_WGSL.includes('@group(1) @binding(4) var<storage, read> uSubhalos: array<SubhaloEntry>;') &&
+    LENS_CLUSTER_WGSL.includes('@group(1) @binding(5) var<storage, read> uSourceGalaxies: array<SourceGalaxyEntry>;') &&
+    !LENS_CLUSTER_WGSL.includes('fn getSubhaloData');
+
+  assert(
+    bakeOk && renderGroup1Ok,
+    'lens_field_bake.wgsl & lens-cluster.wgsl @group(1) storage/baked-map contracts verified'
   );
 }
 

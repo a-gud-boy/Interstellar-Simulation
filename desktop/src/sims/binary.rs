@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
 use crate::renderer::{SharedGpuAssets, SimBglKind};
 use crate::shaders;
 use crate::sims::blackhole::format_thousands;
@@ -30,7 +30,7 @@ const AUTO_BREATH_AMP: f32 = 0.009;
 const AUTO_BREATH_FREQ: f32 = 0.22;
 const INTERACTION_COOLDOWN: f32 = 2.4;
 
-const TIDAL_SIZE: u32 = 256;
+const TIDAL_SIZE: u32 = 384;
 
 const CLAMP_MIN_Q: f64 = 0.05;
 const CLAMP_MAX_Q: f64 = 1.0;
@@ -895,6 +895,7 @@ pub struct BinaryBhSim {
     orbit: OrbitState,
     camera: BinaryCamera,
 
+    tidal_init_pipeline: Arc<wgpu::ComputePipeline>,
     tidal_pipeline: Arc<wgpu::ComputePipeline>,
     tidal_ubo: wgpu::Buffer,
     _tidal_tex_a: wgpu::Texture,
@@ -915,7 +916,8 @@ impl BinaryBhSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
 
-        let (tidal_bgl, tidal_pipeline) = assets.get_or_create_tidal_pipeline();
+        let (tidal_bgl, tidal_init_pipeline, tidal_pipeline) =
+            assets.get_or_create_tidal_pipelines();
 
         let tidal_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tidal-ubo"),
@@ -1048,6 +1050,7 @@ impl BinaryBhSim {
                 ringdown_factor: 0.0,
             },
             camera: BinaryCamera::from_preset(p),
+            tidal_init_pipeline,
             tidal_pipeline,
             tidal_ubo,
             _tidal_tex_a: tidal_tex_a,
@@ -1097,6 +1100,11 @@ impl BinaryBhSim {
         dt_sec: f32,
         force_reset: bool,
     ) {
+        let substep_dt = if force_reset {
+            0.028_f32
+        } else {
+            dt_sec.clamp(0.004, 0.033) * 0.5
+        };
         let ubo = TidalUniforms {
             sep_q_omega_dens: [
                 bin.d as f32,
@@ -1111,8 +1119,8 @@ impl BinaryBhSim {
                 self.sim_time,
             ],
             dt_reset_roche: [
-                dt_sec,
-                if force_reset { 1.0 } else { 0.0 },
+                substep_dt,
+                0.0,
                 bin.roche_l1 as f32,
                 bin.roche_l2 as f32,
             ],
@@ -1122,17 +1130,45 @@ impl BinaryBhSim {
             .queue
             .write_buffer(&self.tidal_ubo, 0, bytemuck::bytes_of(&ubo));
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tidal-compute-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.tidal_pipeline);
-            pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
-            let wg = TIDAL_SIZE.div_ceil(8);
-            pass.dispatch_workgroups(wg, wg, 1);
+        let wg = TIDAL_SIZE.div_ceil(8);
+        if force_reset {
+            {
+                let mut init_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("tidal-init-pass"),
+                    timestamp_writes: None,
+                });
+                init_pass.set_pipeline(&self.tidal_init_pipeline);
+                init_pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
+                init_pass.dispatch_workgroups(wg, wg, 1);
+            }
+            std::mem::swap(&mut self.tidal_read_idx, &mut self.tidal_write_idx);
+
+            for _ in 0..28 {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("tidal-warmup-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.tidal_pipeline);
+                    pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
+                    pass.dispatch_workgroups(wg, wg, 1);
+                }
+                std::mem::swap(&mut self.tidal_read_idx, &mut self.tidal_write_idx);
+            }
+        } else {
+            for _ in 0..2 {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("tidal-compute-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.tidal_pipeline);
+                    pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
+                    pass.dispatch_workgroups(wg, wg, 1);
+                }
+                std::mem::swap(&mut self.tidal_read_idx, &mut self.tidal_write_idx);
+            }
         }
-        std::mem::swap(&mut self.tidal_read_idx, &mut self.tidal_write_idx);
         self.tidal_reset = false;
         self.last_tidal_sig = Some([
             bin.q as f32,
@@ -1243,6 +1279,14 @@ impl BinaryBhSim {
 impl Simulation for BinaryBhSim {
     fn id(&self) -> SimId {
         SimId::BinaryBh
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::from_basis9(
+            self.camera.basis,
+            self.camera.pos,
+            self.camera.fov,
+        ))
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1792,6 +1836,10 @@ impl Simulation for BinaryBhSim {
         ];
     }
 
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1818,7 +1866,7 @@ impl Simulation for BinaryBhSim {
                     || (self.disk_density - prev[1]).abs() > 1e-3
                     || (self.bridge_intensity - prev[2]).abs() > 1e-3
                     || (self.disk_outer_radius - prev[3]).abs() > 0.1
-                    || (bin.d as f32 - prev[4]).abs() > 0.35)
+                    || (bin.d as f32 - prev[4]).abs() > 1.25)
             {
                 need_reset = true;
             }
@@ -1846,13 +1894,25 @@ impl Simulation for BinaryBhSim {
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "binary-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bin_bgs[self.tidal_read_idx],
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("binary-raytrace"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
             timestamp_writes,
-        );
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bin_bgs[self.tidal_read_idx], &[]);
+        pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
     }
 }

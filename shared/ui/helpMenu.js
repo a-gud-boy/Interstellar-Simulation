@@ -10,7 +10,7 @@
 import { getSimById } from '../simRegistry.js';
 import { SIM_CATALOG_META } from '../../home/catalogData.js';
 
-export const HELP_VERSION_LABEL = '0.1.5.0 beta';
+export const HELP_VERSION_LABEL = '0.1.5.1 beta';
 
 const DEFAULT_CAMERA_BINDINGS = Object.freeze([
   Object.freeze({ keys: 'Drag', desc: 'Orbit azimuth & elevation' }),
@@ -104,7 +104,7 @@ const TAB_ITEMS = Object.freeze([
 const OBSERVATORY_TIPS = Object.freeze([
   Object.freeze({
     title: '128× Cinema Still & PNG Capture',
-    body: 'Press Space to freeze simulation motion and accumulate up to 128 jittered temporal antialiasing samples, then press P to save a lossless PNG frame.',
+    body: 'Press Space to freeze simulation motion and accumulate up to 128 jittered samples in lossless rgba32float precision, or press Shift + P for one-click Cinema Capture PNG export (P saves an instant PNG).',
   }),
   Object.freeze({
     title: 'Quality Profiles & Performance',
@@ -294,6 +294,7 @@ export function createHelpMenu({
       { keys: 'C', desc: 'Open / close Controls drawer' },
       { keys: 'I', desc: 'Interactive Physics Tour ([ / ] step)' },
       { keys: 'V', desc: 'Cinema Recorder (WebM / PNG zip)' },
+      { keys: 'Shift + P', desc: 'Cinema Capture (128× rgba32float PNG)' },
       { keys: 'G', desc: 'Live GPU Pass Profiler overlay' },
       { keys: 'L', desc: 'Copy shareable URL state' },
       {

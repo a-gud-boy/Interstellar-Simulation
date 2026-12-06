@@ -28,6 +28,11 @@ export const LENS_CONSTANTS = Object.freeze({
   SIE_CORE_FRAC: 0.035,
   NFW_CORE_FRAC: 0.04,
   NFW_RS_RATIO: 2.6,
+  MAX_SUBHALOS: 256,
+  MAX_CUSTOM_CLUMPS: 32,
+  MAX_SOURCE_GALAXIES: 32,
+  LUMINOUS_CATALOG_CAP: 18,
+  FIELD_GRID_SIZE: 512,
   // 6 deterministic 3D foreground cluster member galaxies (arcsec normalized to thetaE = 2.85")
   SUBHALOS: Object.freeze([
     Object.freeze({ x: -1.25, y:  0.72, z:  0.45, bFrac: 0.24, coreFrac: 0.14, ellip: 0.22, angleRad:  0.42, tempK: 4100 }),
@@ -38,6 +43,202 @@ export const LENS_CONSTANTS = Object.freeze({
     Object.freeze({ x: -0.42, y: -1.85, z:  0.60, bFrac: 0.17, coreFrac: 0.13, ellip: 0.20, angleRad: -1.05, tempK: 3950 }),
   ]),
 });
+
+const SUBHALO_SEED = 0x4c454e53; // 'LENS'
+const SOURCE_GALAXY_SEED = 0x53524347; // 'SRCG'
+
+function createMulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296.0;
+  };
+}
+
+/**
+ * Generates a deterministic catalog of NFW cluster subhalos (up to MAX_SUBHALOS = 256).
+ * Entries 0..6 match LENS_CONSTANTS.SUBHALOS identically; entries 6..count follow a
+ * projected 3D NFW radial distribution with realistic power-law substructure masses.
+ */
+export function generateSubhaloCatalog(count = 64) {
+  const n = Math.max(0, Math.min(LENS_CONSTANTS.MAX_SUBHALOS, Math.round(Number(count) || 0)));
+  const out = [];
+  const heroCount = Math.min(n, LENS_CONSTANTS.SUBHALOS.length);
+  for (let i = 0; i < heroCount; i++) {
+    out.push({ ...LENS_CONSTANTS.SUBHALOS[i] });
+  }
+  if (n <= LENS_CONSTANTS.SUBHALOS.length) {
+    return out;
+  }
+
+  const rng = createMulberry32(SUBHALO_SEED);
+  for (let i = LENS_CONSTANTS.SUBHALOS.length; i < n; i++) {
+    const uRad = rng();
+    const angle = rng() * Math.PI * 2.0;
+    const zRand = rng();
+    const uMass = rng();
+    const coreU = rng();
+    const ellipU = rng();
+    const paU = rng();
+    const tempU = rng();
+
+    // Projected 3D NFW-like radius in [0.45, 3.60] (normalized to thetaE = 2.85")
+    const r = 0.45 + 3.15 * Math.pow(uRad, 0.72);
+    const x = r * Math.cos(angle);
+    const y = r * Math.sin(angle);
+    const z = (zRand * 2.0 - 1.0) * 1.15;
+
+    // Power-law substructure mass profile keeping total enclosed mass realistic
+    const bFrac = 0.010 + 0.035 * Math.pow(uMass, 2.2);
+    const coreFrac = 0.06 + 0.08 * coreU;
+    const ellip = 0.08 + 0.28 * ellipU;
+    const angleRad = (paU - 0.5) * Math.PI * 2.0;
+    const tempK = i < LENS_CONSTANTS.LUMINOUS_CATALOG_CAP ? 3500.0 + 1200.0 * tempU : -1.0;
+
+    out.push({ x, y, z, bFrac, coreFrac, ellip, angleRad, tempK });
+  }
+  return out;
+}
+
+/**
+ * Generates 24 deterministic JWST deep-field background source galaxies.
+ * Entries 0..5 match the canonical 5 strong-lensing & outer-field galaxies;
+ * entries 5..24 populate the wider deep field with spiral and elliptical sources.
+ */
+export function generateSourceGalaxyCatalog() {
+  const catalog = [
+    // kind: 0 = spiral (rel scale), 1 = elliptical (rel scale), 2 = spiral (abs scale), 3 = elliptical (abs scale)
+    { x: -0.78, y: 0.86, scale: 0.72, paRad: -0.85, inclOrQ: 0.56, extra: 0.40, kind: 0, weight: 1.0, tint: [0.30, 0.62, 1.48], tempK: 4800.0 },
+    { x: 0.92, y: 0.52, scale: 0.44, paRad: 0.70, inclOrQ: 0.58, extra: 1.75, kind: 1, weight: 1.0, tint: [1.0, 1.0, 1.0], tempK: 2650.0 },
+    { x: 0.16, y: -0.14, scale: 0.42, paRad: 1.30, inclOrQ: 0.72, extra: 0.32, kind: 0, weight: 1.0, tint: [0.95, 0.46, 0.78], tempK: 3900.0 },
+    { x: -3.85, y: -2.55, scale: 0.78, paRad: -0.42, inclOrQ: 0.55, extra: 0.30, kind: 2, weight: 1.0, tint: [0.38, 0.72, 1.35], tempK: 4400.0 },
+    { x: 4.10, y: 2.35, scale: 0.62, paRad: 0.95, inclOrQ: 0.74, extra: 1.25, kind: 3, weight: 1.0, tint: [1.0, 1.0, 1.0], tempK: 3600.0 },
+  ];
+
+  const rng = createMulberry32(SOURCE_GALAXY_SEED);
+  for (let i = 5; i < 24; i++) {
+    const r = 1.65 + 3.45 * Math.sqrt(rng());
+    const ang = rng() * Math.PI * 2.0;
+    const x = clamp(r * Math.cos(ang), -4.85, 4.85);
+    const y = clamp(r * Math.sin(ang), -4.85, 4.85);
+    const isEllip = rng() < 0.38;
+    const scale = 0.18 + 0.34 * rng();
+    const paRad = (rng() - 0.5) * Math.PI * 2.0;
+    const inclOrQ = 0.45 + 0.45 * rng();
+    const extra = isEllip ? (0.85 + 0.95 * rng()) : (0.18 + 0.42 * rng());
+    const weight = 0.45 + 0.40 * rng();
+    const tintRoll = rng();
+    const tint = isEllip
+      ? [1.0, 1.0, 1.0]
+      : tintRoll < 0.5
+        ? [0.34, 0.68, 1.42]
+        : tintRoll < 0.8
+          ? [0.76, 0.58, 1.28]
+          : [1.15, 0.62, 0.82];
+    const tempK = isEllip ? (2700.0 + 1300.0 * rng()) : (3800.0 + 1400.0 * rng());
+
+    catalog.push({
+      x,
+      y,
+      scale,
+      paRad,
+      inclOrQ,
+      extra,
+      kind: isEllip ? 3 : 2,
+      weight,
+      tint,
+      tempK,
+    });
+  }
+  return catalog;
+}
+
+/**
+ * Packs user-placed custom clumps first ([0..customCount)), followed by
+ * deterministic NFW catalog subhalos ([customCount..customCount + catalogCount)).
+ * Layout per SubhaloEntry (32 bytes / 8 floats):
+ *   vec4 pos_bFrac  = (x, y, bFrac, z)
+ *   vec4 shape_meta = (coreFrac, ellip, angleRad, tempK)
+ */
+export function packSubhalosBuffer(subhaloCount = 64, customClumps = [], outF32 = null) {
+  const maxEntries = LENS_CONSTANTS.MAX_CUSTOM_CLUMPS + LENS_CONSTANTS.MAX_SUBHALOS;
+  const f32 = outF32 instanceof Float32Array && outF32.length >= maxEntries * 8
+    ? outF32
+    : new Float32Array(maxEntries * 8);
+  f32.fill(0);
+
+  const clumps = Array.isArray(customClumps)
+    ? customClumps.slice(0, LENS_CONSTANTS.MAX_CUSTOM_CLUMPS)
+    : [];
+  let cursor = 0;
+
+  for (let i = 0; i < clumps.length; i++) {
+    const c = clumps[i];
+    const o = cursor * 8;
+    f32[o + 0] = Number.isFinite(Number(c?.x)) ? Number(c.x) : 0.0;
+    f32[o + 1] = Number.isFinite(Number(c?.y)) ? Number(c.y) : 0.0;
+    f32[o + 2] = Number.isFinite(Number(c?.bFrac)) ? Number(c.bFrac) : 0.28;
+    f32[o + 3] = Number.isFinite(Number(c?.z)) ? Number(c.z) : 0.0;
+    f32[o + 4] = Number.isFinite(Number(c?.coreFrac)) ? Number(c.coreFrac) : 0.10;
+    f32[o + 5] = Number.isFinite(Number(c?.ellip)) ? Number(c.ellip) : 0.14;
+    f32[o + 6] = Number.isFinite(Number(c?.angleRad)) ? Number(c.angleRad) : 0.0;
+    f32[o + 7] = Number.isFinite(Number(c?.tempK)) ? Number(c.tempK) : 4400.0;
+    cursor++;
+  }
+
+  const catalog = generateSubhaloCatalog(subhaloCount);
+  for (let i = 0; i < catalog.length; i++) {
+    const s = catalog[i];
+    const o = cursor * 8;
+    f32[o + 0] = s.x;
+    f32[o + 1] = s.y;
+    f32[o + 2] = s.bFrac;
+    f32[o + 3] = s.z;
+    f32[o + 4] = s.coreFrac;
+    f32[o + 5] = s.ellip;
+    f32[o + 6] = s.angleRad;
+    f32[o + 7] = s.tempK;
+    cursor++;
+  }
+
+  return f32;
+}
+
+/**
+ * Packs deep-field background galaxies into storage layout (48 bytes / 12 floats per entry):
+ *   vec4 pos_scale_pa  = (x, y, scale, paRad)
+ *   vec4 incl_q_kind_wt = (inclOrQ, extra, kind, weight)
+ *   vec4 tint_temp     = (tint.r, tint.g, tint.b, tempK)
+ */
+export function packSourceGalaxiesBuffer(catalog = null, outF32 = null) {
+  const list = Array.isArray(catalog) ? catalog : generateSourceGalaxyCatalog();
+  const maxEntries = LENS_CONSTANTS.MAX_SOURCE_GALAXIES;
+  const f32 = outF32 instanceof Float32Array && outF32.length >= maxEntries * 12
+    ? outF32
+    : new Float32Array(maxEntries * 12);
+  f32.fill(0);
+
+  const n = Math.min(list.length, maxEntries);
+  for (let i = 0; i < n; i++) {
+    const g = list[i];
+    const o = i * 12;
+    f32[o + 0] = g.x;
+    f32[o + 1] = g.y;
+    f32[o + 2] = g.scale;
+    f32[o + 3] = g.paRad;
+    f32[o + 4] = g.inclOrQ;
+    f32[o + 5] = g.extra;
+    f32[o + 6] = g.kind;
+    f32[o + 7] = g.weight;
+    f32[o + 8] = g.tint[0];
+    f32[o + 9] = g.tint[1];
+    f32[o + 10] = g.tint[2];
+    f32[o + 11] = g.tempK;
+  }
+  return f32;
+}
 
 const DEG2RAD = Math.PI / 180;
 
@@ -234,8 +435,14 @@ export function evalLensField(tx, ty, params = {}) {
 
     if (subhaloStrength > 1e-5) {
       const clusterScale = thetaE / 2.85;
-      for (let i = 0; i < LENS_CONSTANTS.SUBHALOS.length; i++) {
-        const sh = LENS_CONSTANTS.SUBHALOS[i];
+      const subhaloCount = params.subhaloCount !== undefined
+        ? Math.max(0, Math.min(LENS_CONSTANTS.MAX_SUBHALOS, Math.round(Number(params.subhaloCount) || 0)))
+        : LENS_CONSTANTS.SUBHALOS.length;
+      const subhalos = subhaloCount <= LENS_CONSTANTS.SUBHALOS.length
+        ? LENS_CONSTANTS.SUBHALOS.slice(0, subhaloCount)
+        : generateSubhaloCatalog(subhaloCount);
+      for (let i = 0; i < subhalos.length; i++) {
+        const sh = subhalos[i];
         const sx0 = sh.x * clusterScale;
         const sy0 = sh.y * clusterScale;
         const bSh = sh.bFrac * thetaE * subhaloStrength;
@@ -243,6 +450,20 @@ export function evalLensField(tx, ty, params = {}) {
         const qSh = clamp(1.0 - sh.ellip, 0.45, 1.0);
         addSoftenedSie(acc, tx - sx0, ty - sy0, bSh, qSh, sSh, sh.angleRad);
       }
+    }
+  }
+
+  // User-placed interactive mass clumps (active across all lens models)
+  if (Array.isArray(params.customClumps) && params.customClumps.length > 0) {
+    const clumpLimit = Math.min(params.customClumps.length, LENS_CONSTANTS.MAX_CUSTOM_CLUMPS);
+    for (let i = 0; i < clumpLimit; i++) {
+      const c = params.customClumps[i];
+      const cx0 = Number(c?.x) || 0.0;
+      const cy0 = Number(c?.y) || 0.0;
+      const bClump = (Number(c?.bFrac) || 0.28) * thetaE;
+      const sClump = (Number(c?.coreFrac) || 0.10) * thetaE;
+      const qClump = clamp(1.0 - (Number(c?.ellip) || 0.14), 0.45, 1.0);
+      addSoftenedSie(acc, tx - cx0, ty - cy0, bClump, qClump, sClump, Number(c?.angleRad) || 0.0);
     }
   }
 
@@ -338,8 +559,10 @@ export function solveLensedImages(params = {}) {
   const lensModel = (params.lensModel | 0);
   const offset = Math.hypot(sx, sy);
 
+  const customClumpCount = Array.isArray(params.customClumps) ? params.customClumps.length : 0;
+
   // Axisymmetric Einstein ring special case
-  if (lensModel === 0 && extShear < 1e-4 && offset < 0.02 * thetaE) {
+  if (lensModel === 0 && extShear < 1e-4 && customClumpCount === 0 && offset < 0.02 * thetaE) {
     const uEff = Math.max(offset / thetaE, 0.015);
     const ex = evalPointMassExact(uEff, thetaE);
     return {
@@ -543,9 +766,18 @@ export function computeLensTelemetry(state = {}) {
   }
 
   // Enclosed lens mass M(< theta_E) inside Einstein radius (scaled for NFW/SIE halo richness)
+  const subhaloCount = state.subhaloCount !== undefined
+    ? Math.max(0, Math.min(LENS_CONSTANTS.MAX_SUBHALOS, Math.round(Number(state.subhaloCount) || 0)))
+    : LENS_CONSTANTS.SUBHALOS.length;
+  const customClumps = Array.isArray(state.customClumps) ? state.customClumps : [];
   const subhaloBoost = lensModel === 2 ? 1.0 + 0.08 * (Number(state.subhaloStrength) || 0.0) : 1.0;
+  let clumpMassFrac = 0.0;
+  for (let i = 0; i < customClumps.length; i++) {
+    const bFrac = Number(customClumps[i]?.bFrac) || 0.28;
+    clumpMassFrac += bFrac * bFrac * 0.65;
+  }
   const enclosedMass1e12Msun =
-    LENS_CONSTANTS.MASS_PER_ARCSEC2_1E12_MSUN * thetaE * thetaE * subhaloBoost;
+    LENS_CONSTANTS.MASS_PER_ARCSEC2_1E12_MSUN * thetaE * thetaE * (subhaloBoost + clumpMassFrac);
 
   const isNearCaustic = solved.images.some((im) => im.mu >= 18.0) || solved.isEinsteinRing;
 
@@ -561,6 +793,8 @@ export function computeLensTelemetry(state = {}) {
     sourceOffsetArcsec,
     isEinsteinRing: solved.isEinsteinRing,
     isNearCaustic,
+    subhaloCount,
+    customClumpCount: customClumps.length,
     images: solved.images,
   };
 }

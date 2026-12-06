@@ -20,8 +20,10 @@ import {
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import {
   createProceduralSkyTexture,
   createPlaceholderSkyTexture,
@@ -30,7 +32,7 @@ import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/asset
 import { computeBinaryState } from './Physics.js';
 
 const VOLUME_SIZE = 128;
-const TIDAL_SIZE = 256;
+const TIDAL_SIZE = 384;
 const MAX_DPR = 1.5;
 
 export class Renderer {
@@ -78,6 +80,7 @@ export class Renderer {
 
     this.tidalBindGroups = [null, null];
     this.binBindGroups = [null, null];
+    this.cursorProbe = null;
     this.post = null;
 
     // 288 bytes = 18 vec4 slots for BinaryUniforms; 64 bytes = 4 vec4 slots for TidalUniforms
@@ -110,17 +113,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -262,6 +255,11 @@ export class Renderer {
           },
         ],
       });
+      this.tidalInitPipeline = device.createComputePipeline({
+        label: 'tidal-init-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.tidalBgl] }),
+        compute: { module: modTidal, entryPoint: 'cs_init' },
+      });
       this.tidalPipeline = device.createComputePipeline({
         label: 'tidal-pipe',
         layout: device.createPipelineLayout({ bindGroupLayouts: [this.tidalBgl] }),
@@ -291,6 +289,7 @@ export class Renderer {
     }
 
     if (modBinary) {
+      this.cursorProbe = createCursorProbe(device);
       this.binBgl = device.createBindGroupLayout({
         label: 'binary-bgl',
         entries: [
@@ -308,7 +307,9 @@ export class Renderer {
       });
       this.binPipeline = device.createRenderPipeline({
         label: 'binary-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.binBgl] }),
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [this.binBgl, this.cursorProbe.bindGroupLayout],
+        }),
         vertex: { module: modBinary, entryPoint: 'vs_main' },
         fragment: {
           module: modBinary,
@@ -416,8 +417,8 @@ export class Renderer {
       ];
     }
 
-    // Seed initial tidal state immediately on startup
-    if (this.tidalPipeline && this.tidalBindGroups[0]) {
+    // Seed initial tidal hydrodynamics immediately on startup (cs_init + warm-up burst)
+    if (this.tidalInitPipeline && this.tidalPipeline && this.tidalBindGroups[0]) {
       const defBin = computeBinaryState({ massRatio: 1.0, separation: 7.4 }, 0.0);
       const halfSz = Math.max(28.0 * 1.15, defBin.d * 3.8);
       this._writeTidalUniforms(
@@ -425,20 +426,32 @@ export class Renderer {
         defBin,
         halfSz,
         0.0,
-        0.0,
-        true
+        0.028,
+        false
       );
       const enc = device.createCommandEncoder({ label: 'init-tidal' });
-      const pass = enc.beginComputePass();
-      pass.setPipeline(this.tidalPipeline);
-      pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
       const wg = Math.ceil(TIDAL_SIZE / 8);
-      pass.dispatchWorkgroups(wg, wg, 1);
-      pass.end();
+      {
+        const pass = enc.beginComputePass();
+        pass.setPipeline(this.tidalInitPipeline);
+        pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+        pass.dispatchWorkgroups(wg, wg, 1);
+        pass.end();
+        const tmp = this.tidalReadIdx;
+        this.tidalReadIdx = this.tidalWriteIdx;
+        this.tidalWriteIdx = tmp;
+      }
+      for (let step = 0; step < 28; step++) {
+        const pass = enc.beginComputePass();
+        pass.setPipeline(this.tidalPipeline);
+        pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+        pass.dispatchWorkgroups(wg, wg, 1);
+        pass.end();
+        const tmp = this.tidalReadIdx;
+        this.tidalReadIdx = this.tidalWriteIdx;
+        this.tidalWriteIdx = tmp;
+      }
       device.queue.submit([enc.finish()]);
-      const tmp = this.tidalReadIdx;
-      this.tidalReadIdx = this.tidalWriteIdx;
-      this.tidalWriteIdx = tmp;
       this.tidalComputed = true;
     }
   }
@@ -642,6 +655,18 @@ export class Renderer {
     this._postDirty = true;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe?.getReading() || null;
+  }
+
   setProfilerEnabled(enabled) {
     this.profiler?.setEnabled(enabled);
   }
@@ -812,7 +837,7 @@ export class Renderer {
         Math.abs(dens - prev[1]) > 1e-3 ||
         Math.abs(bridge - prev[2]) > 1e-3 ||
         Math.abs(outer - prev[3]) > 0.1 ||
-        Math.abs(d - prev[4]) > 0.35
+        Math.abs(d - prev[4]) > 1.25
       ) {
         needReset = true;
       }
@@ -820,24 +845,56 @@ export class Renderer {
 
     if (needReset || (!isProgressive && dtSec > 0.0)) {
       if (this.tidalPipeline && this.tidalBindGroups[this.tidalReadIdx]) {
-        this._writeTidalUniforms(
-          state,
-          binState,
-          fieldHalfSize,
-          simTime,
-          isProgressive ? 0.0 : dtSec,
-          needReset
-        );
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(this.tidalPipeline);
-        pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
         const wg = Math.ceil(TIDAL_SIZE / 8);
-        pass.dispatchWorkgroups(wg, wg, 1);
-        pass.end();
+        if (needReset && this.tidalInitPipeline) {
+          this._writeTidalUniforms(
+            state,
+            binState,
+            fieldHalfSize,
+            simTime,
+            0.028,
+            false
+          );
+          const initPass = encoder.beginComputePass();
+          initPass.setPipeline(this.tidalInitPipeline);
+          initPass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+          initPass.dispatchWorkgroups(wg, wg, 1);
+          initPass.end();
+          const tmp0 = this.tidalReadIdx;
+          this.tidalReadIdx = this.tidalWriteIdx;
+          this.tidalWriteIdx = tmp0;
 
-        const tmp = this.tidalReadIdx;
-        this.tidalReadIdx = this.tidalWriteIdx;
-        this.tidalWriteIdx = tmp;
+          for (let sub = 0; sub < 28; sub++) {
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(this.tidalPipeline);
+            pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+            pass.dispatchWorkgroups(wg, wg, 1);
+            pass.end();
+            const tmp = this.tidalReadIdx;
+            this.tidalReadIdx = this.tidalWriteIdx;
+            this.tidalWriteIdx = tmp;
+          }
+        } else {
+          const dtSub = Math.min(Math.max(dtSec, 0.004), 0.033) * 0.5;
+          this._writeTidalUniforms(
+            state,
+            binState,
+            fieldHalfSize,
+            simTime,
+            dtSub,
+            false
+          );
+          for (let sub = 0; sub < 2; sub++) {
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(this.tidalPipeline);
+            pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+            pass.dispatchWorkgroups(wg, wg, 1);
+            pass.end();
+            const tmp = this.tidalReadIdx;
+            this.tidalReadIdx = this.tidalWriteIdx;
+            this.tidalWriteIdx = tmp;
+          }
+        }
         this.tidalComputed = true;
       }
       this._tidalReset = false;
@@ -850,15 +907,18 @@ export class Renderer {
     }
   }
 
-  _encodeBinaryAndTaa(encoder, state, camData, simTime, binState, fieldHalfSize, jitterX, jitterY, blendFactor, isProgressive) {
+  _encodeBinaryAndTaa(encoder, state, camData, simTime, binState, fieldHalfSize, jitterX, jitterY, blendFactor, isProgressive, opts = {}) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
     this._writeBinaryUniforms(state, camData, simTime, binState, fieldHalfSize, jitterX, jitterY);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(opts.disableProbe),
+    });
 
     const binBg = this.binBindGroups[this.tidalReadIdx];
     const sceneView = this.post.getSceneView();
-    if (this.binPipeline && binBg && sceneView) {
+    if (this.binPipeline && binBg && this.cursorProbe && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -873,8 +933,13 @@ export class Renderer {
       });
       pass.setPipeline(this.binPipeline);
       pass.setBindGroup(0, binBg);
+      pass.setBindGroup(1, this.cursorProbe.bindGroup);
       pass.draw(3);
       pass.end();
+    }
+
+    if (!opts.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
     }
 
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
@@ -883,6 +948,7 @@ export class Renderer {
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -959,6 +1025,13 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (this.cursorProbe?.hasActiveTarget() && this.cursorProbe?.isDirty()) {
+        this.profiler?.beginFrame();
+        const encoder = this.device.createCommandEncoder({ label: 'frame-probe' });
+        this._encodeBinaryAndTaa(encoder, state, camData, simTime, activeBin, fieldHalfSize, 0.0, 0.0, 0.0, true);
+        this.profiler?.endFrame(encoder);
+        this._submitFrame(encoder.finish());
+        return false;
       }
       return false;
     }
@@ -1026,7 +1099,9 @@ export class Renderer {
         this.sampleCount = 1;
         this._hardReset = false;
         this._encodeTidalIfNeeded(encoder, state, activeBin, fieldHalfSize, simTime, 0.0, true);
-        this._encodeBinaryAndTaa(encoder, state, camData, simTime, activeBin, fieldHalfSize, 0.0, 0.0, 1.0, Boolean(state.paused));
+        this._encodeBinaryAndTaa(encoder, state, camData, simTime, activeBin, fieldHalfSize, 0.0, 0.0, 1.0, Boolean(state.paused), {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(
@@ -1095,6 +1170,7 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.tidalTexA?.destroy();

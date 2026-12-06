@@ -48,8 +48,14 @@ async function bootstrap() {
     },
     buildTelemetry: ({ state, renderer, fpsSmoothed }) => {
       const physicsTel = computeWarpTelemetry(state);
+      const integral = renderer?.getEnergyIntegral?.() || null;
       return {
         ...physicsTel,
+        peakEnergyDensity:
+          integral && Number.isFinite(integral.peakAbsT00) && integral.peakAbsT00 > 1e-6
+            ? (integral.negEnergy < -integral.posEnergy ? -integral.peakAbsT00 : integral.peakAbsT00)
+            : physicsTel.peakEnergyDensity,
+        energyIntegral: integral,
         fps: fpsSmoothed,
         samples: renderer ? renderer.sampleCount : 0,
         cameraMode: state.cameraMode,

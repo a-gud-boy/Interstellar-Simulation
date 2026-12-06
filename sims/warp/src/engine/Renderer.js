@@ -11,6 +11,9 @@
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { WARP_WGSL } from '../shaders/warp.wgsl.js';
+import { WARP_METRIC_BAKE_WGSL } from '../shaders/warp_metric_bake.wgsl.js';
+import { WARP_ENERGY_REDUCE_WGSL } from '../shaders/warp_energy_reduce.wgsl.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import {
   SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
@@ -18,6 +21,7 @@ import {
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
 import {
@@ -27,6 +31,8 @@ import {
 import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
 
 const VOLUME_SIZE = 128;
+const METRIC_GRID_SIZE = 96;
+const REDUCE_PARTIALS_COUNT = 216;
 const MAX_DPR = 1.5;
 
 function extractCamVectors(camMatrices) {
@@ -88,10 +94,19 @@ export class Renderer {
 
     this.warpBindGroup = null;
     this.post = null;
+    this.cursorProbe = null;
+    this._lastMetricSig = null;
+    this._lastVolExtent = 7.5;
+    this._lastSliceOverlay = -1;
+    this._energyIntegral = null;
+    this._reduceStaging = [];
+    this._reduceWriteIdx = 0;
 
     // Locked 144 bytes = 9 vec4<f32> slots for WarpUniforms
     this._warpBufData = new ArrayBuffer(144);
     this._warpF32 = new Float32Array(this._warpBufData);
+    this._bakeBufData = new Float32Array(8);
+    this._volMetaData = new Float32Array(8);
   }
 
   static async create(canvas, options = {}) {
@@ -117,17 +132,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -229,11 +234,17 @@ export class Renderer {
       modNoise,
       modMipmap,
       modWarp,
+      modMetricBake,
+      modEnergyReduce,
     ] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
       this._compileModule('warp', WARP_WGSL, true),
+      this._compileModule('warpMetricBake', WARP_METRIC_BAKE_WGSL, true),
+      this._compileModule('warpEnergyReduce', WARP_ENERGY_REDUCE_WGSL, true),
     ]);
+
+    this.cursorProbe = createCursorProbe(device);
 
     if (modNoise) {
       this.noiseBgl = device.createBindGroupLayout({
@@ -289,9 +300,20 @@ export class Renderer {
           { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         ],
       });
+      this.warpVolBgl = device.createBindGroupLayout({
+        label: 'warp-vol-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        ],
+      });
       this.warpPipeline = device.createRenderPipeline({
         label: 'warp-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.warpBgl] }),
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [this.warpBgl, this.warpVolBgl, this.cursorProbe.bindGroupLayout],
+        }),
         vertex: { module: modWarp, entryPoint: 'vs_main' },
         fragment: {
           module: modWarp,
@@ -299,6 +321,54 @@ export class Renderer {
           targets: [{ format: this.hdrFormat }],
         },
         primitive: { topology: 'triangle-list' },
+      });
+    }
+
+    if (modMetricBake) {
+      this.warpBakeBgl = device.createBindGroupLayout({
+        label: 'warp-bake-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          {
+            binding: 1,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+          {
+            binding: 2,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+        ],
+      });
+      this.warpBakePipeline = device.createComputePipeline({
+        label: 'warp-bake-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.warpBakeBgl] }),
+        compute: { module: modMetricBake, entryPoint: 'cs_bake' },
+      });
+    }
+
+    if (modEnergyReduce) {
+      this.warpReduceBgl = device.createBindGroupLayout({
+        label: 'warp-reduce-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      const reduceLayout = device.createPipelineLayout({ bindGroupLayouts: [this.warpReduceBgl] });
+      this.warpReduceTilesPipeline = device.createComputePipeline({
+        label: 'warp-reduce-tiles-pipe',
+        layout: reduceLayout,
+        compute: { module: modEnergyReduce, entryPoint: 'cs_reduce_tiles' },
+      });
+      this.warpReduceFinalPipeline = device.createComputePipeline({
+        label: 'warp-reduce-final-pipe',
+        layout: reduceLayout,
+        compute: { module: modEnergyReduce, entryPoint: 'cs_reduce_final' },
       });
     }
 
@@ -329,6 +399,83 @@ export class Renderer {
       });
 
     this.warpUniformBuf = makeUbo('warp-ubo', 144);
+    this._bakeUbo = makeUbo('warp-bake-ubo', 32);
+    this._volMetaBuf = makeUbo('warp-vol-meta-ubo', 32);
+
+    this.shiftVolTex = device.createTexture({
+      label: 'warp-shift-vol-3d',
+      size: [METRIC_GRID_SIZE, METRIC_GRID_SIZE, METRIC_GRID_SIZE],
+      dimension: '3d',
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shiftVolView = this.shiftVolTex.createView();
+
+    this.energyVolTex = device.createTexture({
+      label: 'warp-energy-vol-3d',
+      size: [METRIC_GRID_SIZE, METRIC_GRID_SIZE, METRIC_GRID_SIZE],
+      dimension: '3d',
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.energyVolView = this.energyVolTex.createView();
+
+    this._reducePartialsBuf = device.createBuffer({
+      label: 'warp-reduce-partials',
+      size: REDUCE_PARTIALS_COUNT * 16,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this._reduceResultBuf = device.createBuffer({
+      label: 'warp-reduce-result',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    this._reduceStaging = [0, 1].map((idx) => ({
+      buf: device.createBuffer({
+        label: `warp-reduce-staging-${idx}`,
+        size: 16,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      }),
+      mapping: false,
+      pendingCopy: false,
+    }));
+
+    if (this.warpVolBgl) {
+      this.warpVolBg = device.createBindGroup({
+        label: 'warp-vol-bg',
+        layout: this.warpVolBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this._volMetaBuf } },
+          { binding: 1, resource: this.shiftVolView },
+          { binding: 2, resource: this.energyVolView },
+          { binding: 3, resource: this.sLinearClamp },
+        ],
+      });
+    }
+    if (this.warpBakeBgl) {
+      this.warpBakeBg = device.createBindGroup({
+        label: 'warp-bake-bg',
+        layout: this.warpBakeBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this._bakeUbo } },
+          { binding: 1, resource: this.shiftVolView },
+          { binding: 2, resource: this.energyVolView },
+        ],
+      });
+    }
+    if (this.warpReduceBgl) {
+      this.warpReduceBg = device.createBindGroup({
+        label: 'warp-reduce-bg',
+        layout: this.warpReduceBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this._bakeUbo } },
+          { binding: 1, resource: this.shiftVolView },
+          { binding: 2, resource: this.energyVolView },
+          { binding: 3, resource: { buffer: this._reducePartialsBuf } },
+          { binding: 4, resource: { buffer: this._reduceResultBuf } },
+        ],
+      });
+    }
 
     const blackbodyRes = createBlackbodyLUT(device, 512);
     this.blackbodyTex = blackbodyRes.texture;
@@ -558,6 +705,99 @@ export class Renderer {
     return this.profiler ? this.profiler.getMetrics() : null;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe?.getReading() || null;
+  }
+
+  getEnergyIntegral() {
+    return this._energyIntegral;
+  }
+
+  _encodeMetricBakeIfNeeded(encoder, state) {
+    if (!this.warpBakePipeline || !this.warpBakeBg) return;
+
+    const metricType = Math.max(0, Math.min(3, Math.round(Number(state?.metricType ?? 0))));
+    const R = Math.max(0.5, Number(state?.bubbleRadius ?? 3.0));
+    const sigma = Math.max(0.3, Number(state?.wallThickness ?? 2.3));
+    const v_s = Math.max(0.0, Number(state?.warpVelocity ?? 2.5));
+    const sliceOn = Number(state?.energySliceOverlay) > 0.5 ? 1 : 0;
+
+    const metricSig = [metricType, R, sigma, v_s];
+    let metricChanged = !this._lastMetricSig;
+    if (!metricChanged) {
+      for (let i = 0; i < 4; i++) {
+        if (Math.abs(metricSig[i] - this._lastMetricSig[i]) > 1e-5) {
+          metricChanged = true;
+          break;
+        }
+      }
+    }
+
+    const extent = Math.max(R * 1.9 + 4.0 / Math.max(sigma, 0.35), 6.6);
+    if (metricChanged || sliceOn !== this._lastSliceOverlay) {
+      this._volMetaData[0] = extent;
+      this._volMetaData[1] = R;
+      this._volMetaData[2] = sigma;
+      this._volMetaData[3] = v_s;
+      this._volMetaData[4] = sliceOn;
+      this._volMetaData[5] = metricType;
+      this._volMetaData[6] = METRIC_GRID_SIZE;
+      this._volMetaData[7] = 0.0;
+      this.device.queue.writeBuffer(this._volMetaBuf, 0, this._volMetaData);
+      this._lastSliceOverlay = sliceOn;
+      this._lastVolExtent = extent;
+    }
+
+    if (!metricChanged) return;
+    this._lastMetricSig = metricSig;
+
+    this._bakeBufData[0] = extent;
+    this._bakeBufData[1] = R;
+    this._bakeBufData[2] = sigma;
+    this._bakeBufData[3] = v_s;
+    this._bakeBufData[4] = METRIC_GRID_SIZE;
+    this._bakeBufData[5] = metricType;
+    this._bakeBufData[6] = 0.0;
+    this._bakeBufData[7] = 0.0;
+    this.device.queue.writeBuffer(this._bakeUbo, 0, this._bakeBufData);
+
+    const bakePass = encoder.beginComputePass({ label: 'warp-metric-bake' });
+    bakePass.setPipeline(this.warpBakePipeline);
+    bakePass.setBindGroup(0, this.warpBakeBg);
+    const wg = METRIC_GRID_SIZE / 4;
+    bakePass.dispatchWorkgroups(wg, wg, wg);
+    bakePass.end();
+
+    if (this.warpReduceTilesPipeline && this.warpReduceFinalPipeline && this.warpReduceBg) {
+      const redPass1 = encoder.beginComputePass({ label: 'warp-energy-reduce-tiles' });
+      redPass1.setPipeline(this.warpReduceTilesPipeline);
+      redPass1.setBindGroup(0, this.warpReduceBg);
+      redPass1.dispatchWorkgroups(6, 6, 6);
+      redPass1.end();
+
+      const redPass2 = encoder.beginComputePass({ label: 'warp-energy-reduce-final' });
+      redPass2.setPipeline(this.warpReduceFinalPipeline);
+      redPass2.setBindGroup(0, this.warpReduceBg);
+      redPass2.dispatchWorkgroups(1, 1, 1);
+      redPass2.end();
+
+      const slot = this._reduceStaging[this._reduceWriteIdx];
+      if (slot && !slot.mapping) {
+        encoder.copyBufferToBuffer(this._reduceResultBuf, 0, slot.buf, 0, 16);
+        slot.pendingCopy = true;
+        this._reduceWriteIdx = 1 - this._reduceWriteIdx;
+      }
+    }
+  }
+
   getAllShadersCompiled() {
     const entries = Object.values(this.shaderStatus);
     return entries.length > 0 && entries.every((s) => s.ok);
@@ -641,14 +881,18 @@ export class Renderer {
     this.device.queue.writeBuffer(this.warpUniformBuf, 0, this._warpBufData);
   }
 
-  _encodeWarpAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+  _encodeWarpAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive, opts = {}) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
+    this._encodeMetricBakeIfNeeded(encoder, state);
     this._writeWarpUniforms(state, cam, simTime, jitterX, jitterY);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(opts.disableProbe),
+    });
 
     const sceneView = this.post.getSceneView();
-    if (this.warpPipeline && this.warpBindGroup && sceneView) {
+    if (this.warpPipeline && this.warpBindGroup && this.warpVolBg && this.cursorProbe && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -663,8 +907,14 @@ export class Renderer {
       });
       pass.setPipeline(this.warpPipeline);
       pass.setBindGroup(0, this.warpBindGroup);
+      pass.setBindGroup(1, this.warpVolBg);
+      pass.setBindGroup(2, this.cursorProbe.bindGroup);
       pass.draw(3);
       pass.end();
+    }
+
+    if (!opts.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
     }
 
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
@@ -673,6 +923,31 @@ export class Renderer {
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
+    for (const slot of this._reduceStaging) {
+      if (slot.pendingCopy && !slot.mapping) {
+        slot.pendingCopy = false;
+        slot.mapping = true;
+        slot.buf.mapAsync(GPUMapMode.READ).then(
+          () => {
+            if (!this._disposed) {
+              const arr = new Float32Array(slot.buf.getMappedRange());
+              this._energyIntegral = {
+                negEnergy: arr[0],
+                posEnergy: arr[1],
+                peakAbsT00: arr[2],
+                peakHazard: arr[3],
+              };
+            }
+            slot.buf.unmap();
+            slot.mapping = false;
+          },
+          () => {
+            slot.mapping = false;
+          }
+        );
+      }
+    }
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -747,6 +1022,13 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (this.cursorProbe?.hasActiveTarget() && this.cursorProbe?.isDirty()) {
+        this.profiler?.beginFrame();
+        const encoder = this.device.createCommandEncoder({ label: 'frame-probe' });
+        this._encodeWarpAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 0.0, true);
+        this.profiler?.endFrame(encoder);
+        this._submitFrame(encoder.finish());
+        return false;
       }
       return false;
     }
@@ -810,7 +1092,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeWarpAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state.paused));
+        this._encodeWarpAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state.paused), {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(
@@ -879,9 +1163,12 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
+    this.shiftVolTex?.destroy();
+    this.energyVolTex?.destroy();
     this.blackbodyTex?.destroy();
     this.blueNoiseTex?.destroy();
     if (this.skyTex && this.skyTex !== this.procSkyTex) {
@@ -889,6 +1176,13 @@ export class Renderer {
     }
     this.procSkyTex?.destroy();
     this.warpUniformBuf?.destroy();
+    this._bakeUbo?.destroy();
+    this._volMetaBuf?.destroy();
+    this._reducePartialsBuf?.destroy();
+    this._reduceResultBuf?.destroy();
+    for (const slot of this._reduceStaging) {
+      slot.buf?.destroy();
+    }
     try {
       this.context?.unconfigure?.();
     } catch {

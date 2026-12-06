@@ -8,6 +8,12 @@
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { LENS_CLUSTER_WGSL } from '../shaders/lens-cluster.wgsl.js';
+import { LENS_FIELD_BAKE_WGSL } from '../shaders/lens_field_bake.wgsl.js';
+import {
+  LENS_CONSTANTS,
+  packSubhalosBuffer,
+  packSourceGalaxiesBuffer,
+} from './Physics.js';
 import {
   SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
@@ -15,8 +21,10 @@ import {
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import {
   createProceduralSkyTexture,
   createPlaceholderSkyTexture,
@@ -24,9 +32,39 @@ import {
 import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
 
 const VOLUME_SIZE = 128;
+const FIELD_GRID_SIZE = LENS_CONSTANTS.FIELD_GRID_SIZE || 512;
 const MAX_DPR = 1.5;
 const DEG2RAD = Math.PI / 180;
-const STATE_SIG_LEN = 18;
+const STATE_SIG_LEN = 20;
+
+function computeLensPlaneBasis(ro) {
+  const rx = ro[0], ry = ro[1], rz = ro[2];
+  const rLen = Math.max(Math.hypot(rx, ry, rz), 1e-4);
+  const fx = rx / rLen, fy = ry / rLen, fz = rz / rLen;
+  const rawLen = Math.hypot(fz, 0, -fx);
+  const cRight = rawLen > 1e-4 ? [fz / rawLen, 0, -fx / rawLen] : [1, 0, 0];
+  const cUp = [
+    fy * cRight[2] - fz * cRight[1],
+    fz * cRight[0] - fx * cRight[2],
+    fx * cRight[1] - fy * cRight[0],
+  ];
+  return { cRight, cUp };
+}
+
+function computeCustomClumpsSig(clumps) {
+  if (!Array.isArray(clumps) || clumps.length === 0) return 0.0;
+  let acc = clumps.length * 131.0;
+  const n = Math.min(clumps.length, LENS_CONSTANTS.MAX_CUSTOM_CLUMPS);
+  for (let i = 0; i < n; i++) {
+    const c = clumps[i];
+    acc += (i + 1) * (
+      (Number(c?.x) || 0) * 17.3 +
+      (Number(c?.y) || 0) * 31.7 +
+      (Number(c?.bFrac) || 0.28) * 53.1
+    );
+  }
+  return acc;
+}
 
 function extractCamVectors(camMatrices) {
   const pos = camMatrices?.pos || [0, 0, 16.5];
@@ -66,6 +104,8 @@ function fillPhysicsStateSignature(state, out) {
   out[15] = Number.isFinite(Number(state?.skyMode)) ? (Number(state.skyMode) | 0) : 0;
   out[16] = skyRot && Number.isFinite(Number(skyRot[0])) ? Number(skyRot[0]) : 0.48;
   out[17] = Number.isFinite(Number(state?.quality)) ? (Number(state.quality) | 0) : 1;
+  out[18] = Number.isFinite(Number(state?.subhaloCount)) ? (Number(state.subhaloCount) | 0) : 64;
+  out[19] = computeCustomClumpsSig(state?.customClumps);
 }
 
 export class Renderer {
@@ -81,6 +121,8 @@ export class Renderer {
     this.errors = [];
     this.shaderStatus = {};
     this.volumeBaked = false;
+    this.lensFieldBaked = false;
+    this.lensFieldBakeCount = 0;
     this.skyMapLoaded = false;
     this.skyDimensions = [2048, 1024];
     this.hdrFormat = hdrFormat || 'rgba16float';
@@ -107,12 +149,28 @@ export class Renderer {
     this._prevSourceX = null;
     this._prevSourceY = null;
 
+    this.cursorProbe = null;
     this.lensBindGroup = null;
+    this.lensExtraBindGroup = null;
     this.post = null;
 
     // Locked 176 bytes = 11 vec4<f32> slots for LensClusterUniforms
     this._lensBufData = new ArrayBuffer(176);
     this._lensF32 = new Float32Array(this._lensBufData);
+
+    // 80 bytes (5 vec4<f32>) for LensBakeUniforms + 32 bytes (2 vec4<f32>) for LensFieldMeta
+    this._bakeBufData = new ArrayBuffer(80);
+    this._bakeF32 = new Float32Array(this._bakeBufData);
+    this._metaBufData = new ArrayBuffer(32);
+    this._metaF32 = new Float32Array(this._metaBufData);
+
+    this._subhaloF32 = new Float32Array(
+      (LENS_CONSTANTS.MAX_CUSTOM_CLUMPS + LENS_CONSTANTS.MAX_SUBHALOS) * 8
+    );
+    this._sourceCatalog = packSourceGalaxiesBuffer();
+    this._sourceGalaxyCount = 24;
+    this._prevFieldBakeSig = null;
+    this._prevSubhaloUploadSig = null;
   }
 
   static async create(canvas, options = {}) {
@@ -138,17 +196,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -262,10 +310,12 @@ export class Renderer {
       modNoise,
       modMipmap,
       modLens,
+      modLensBake,
     ] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
       this._compileModule('lensCluster', LENS_CLUSTER_WGSL, true),
+      this._compileModule('lensFieldBake', LENS_FIELD_BAKE_WGSL, true),
     ]);
 
     if (modNoise) {
@@ -307,7 +357,78 @@ export class Renderer {
       });
     }
 
+    if (modLensBake) {
+      this.bakeFieldBgl = device.createBindGroupLayout({
+        label: 'lens-bake-field-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          {
+            binding: 2,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba32float', viewDimension: '2d' },
+          },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba32float', viewDimension: '2d' },
+          },
+        ],
+      });
+      this.bakeFieldPipeline = device.createComputePipeline({
+        label: 'lens-bake-field-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.bakeFieldBgl] }),
+        compute: { module: modLensBake, entryPoint: 'cs_bake_field' },
+      });
+
+      this.splatCausticsBgl = device.createBindGroupLayout({
+        label: 'lens-splat-caustics-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      this.splatCausticsPipeline = device.createComputePipeline({
+        label: 'lens-splat-caustics-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.splatCausticsBgl] }),
+        compute: { module: modLensBake, entryPoint: 'cs_splat_caustics' },
+      });
+
+      this.resolveCausticsBgl = device.createBindGroupLayout({
+        label: 'lens-resolve-caustics-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          {
+            binding: 7,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+          },
+        ],
+      });
+      this.resolveCausticsPipeline = device.createComputePipeline({
+        label: 'lens-resolve-caustics-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.resolveCausticsBgl] }),
+        compute: { module: modLensBake, entryPoint: 'cs_resolve_caustics' },
+      });
+    }
+
+    this.lensExtraBgl = device.createBindGroupLayout({
+      label: 'lens-cluster-extra-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
     if (modLens) {
+      this.cursorProbe = createCursorProbe(device);
       this.lensBgl = device.createBindGroupLayout({
         label: 'lens-cluster-bgl',
         entries: [
@@ -324,7 +445,9 @@ export class Renderer {
       });
       this.lensPipeline = device.createRenderPipeline({
         label: 'lens-cluster-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.lensBgl] }),
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [this.lensBgl, this.lensExtraBgl, this.cursorProbe.bindGroupLayout],
+        }),
         vertex: { module: modLens, entryPoint: 'vs_main' },
         fragment: {
           module: modLens,
@@ -360,6 +483,108 @@ export class Renderer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
+    this.lensBakeUniformBuf = device.createBuffer({
+      label: 'lens-bake-ubo',
+      size: 80,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.lensFieldMetaBuf = device.createBuffer({
+      label: 'lens-field-meta-ubo',
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.subhaloStorageBuf = device.createBuffer({
+      label: 'lens-subhalos-storage',
+      size: this._subhaloF32.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.sourceGalaxyStorageBuf = device.createBuffer({
+      label: 'lens-source-galaxies-storage',
+      size: this._sourceCatalog.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.sourceGalaxyStorageBuf, 0, this._sourceCatalog);
+
+    this.causticAccumBuf = device.createBuffer({
+      label: 'lens-caustic-accum',
+      size: FIELD_GRID_SIZE * FIELD_GRID_SIZE * 2 * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    this.fieldMapTex = device.createTexture({
+      label: 'lens-field-map',
+      size: [FIELD_GRID_SIZE, FIELD_GRID_SIZE, 1],
+      format: 'rgba32float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.fieldMapView = this.fieldMapTex.createView();
+
+    this.auxMapTex = device.createTexture({
+      label: 'lens-aux-map',
+      size: [FIELD_GRID_SIZE, FIELD_GRID_SIZE, 1],
+      format: 'rgba32float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.auxMapView = this.auxMapTex.createView();
+
+    this.causticMapTex = device.createTexture({
+      label: 'lens-caustic-map',
+      size: [FIELD_GRID_SIZE, FIELD_GRID_SIZE, 1],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.causticMapView = this.causticMapTex.createView();
+
+    if (this.bakeFieldBgl) {
+      this.bakeFieldBg = device.createBindGroup({
+        label: 'lens-bake-field-bg',
+        layout: this.bakeFieldBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.lensBakeUniformBuf } },
+          { binding: 1, resource: { buffer: this.subhaloStorageBuf } },
+          { binding: 2, resource: this.fieldMapView },
+          { binding: 3, resource: this.auxMapView },
+        ],
+      });
+    }
+    if (this.splatCausticsBgl) {
+      this.splatCausticsBg = device.createBindGroup({
+        label: 'lens-splat-caustics-bg',
+        layout: this.splatCausticsBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.lensBakeUniformBuf } },
+          { binding: 4, resource: this.fieldMapView },
+          { binding: 5, resource: this.auxMapView },
+          { binding: 6, resource: { buffer: this.causticAccumBuf } },
+        ],
+      });
+    }
+    if (this.resolveCausticsBgl) {
+      this.resolveCausticsBg = device.createBindGroup({
+        label: 'lens-resolve-caustics-bg',
+        layout: this.resolveCausticsBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.lensBakeUniformBuf } },
+          { binding: 6, resource: { buffer: this.causticAccumBuf } },
+          { binding: 7, resource: this.causticMapView },
+        ],
+      });
+    }
+    if (this.lensExtraBgl) {
+      this.lensExtraBindGroup = device.createBindGroup({
+        label: 'lens-cluster-extra-bg',
+        layout: this.lensExtraBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.lensFieldMetaBuf } },
+          { binding: 1, resource: this.fieldMapView },
+          { binding: 2, resource: this.auxMapView },
+          { binding: 3, resource: this.causticMapView },
+          { binding: 4, resource: { buffer: this.subhaloStorageBuf } },
+          { binding: 5, resource: { buffer: this.sourceGalaxyStorageBuf } },
+        ],
+      });
+    }
+
     const blackbodyRes = createBlackbodyLUT(device, 512);
     this.blackbodyTex = blackbodyRes.texture;
     this.blackbodyView = blackbodyRes.view;
@@ -384,6 +609,21 @@ export class Renderer {
     this._useQueueBackpressure = performance.now() - syncStart < 20.0;
 
     this._rebuildLensBindGroup();
+    {
+      const initEnc = device.createCommandEncoder({ label: 'init-lens-field-bake' });
+      this._ensureLensFieldBaked(initEnc, {
+        lensModel: 2,
+        einsteinRadius: 2.55,
+        ellipticity: 0.28,
+        extShear: 0.06,
+        lensAngleDeg: -22.0,
+        shearAngleDeg: 34.0,
+        subhaloStrength: 1.15,
+        subhaloCount: 64,
+        customClumps: [],
+      }, { pos: [0, 0, 20.5] });
+      device.queue.submit([initEnc.finish()]);
+    }
     this.resize(1.0);
   }
 
@@ -587,6 +827,18 @@ export class Renderer {
     this._postDirty = true;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe?.getReading() || null;
+  }
+
   setProfilerEnabled(enabled) {
     this.profiler?.setEnabled(enabled);
   }
@@ -609,6 +861,8 @@ export class Renderer {
       canvasFormat: this.canvasFormat,
       hdrFormat: this.hdrFormat,
       volumeBaked: this.volumeBaked,
+      lensFieldBaked: this.lensFieldBaked,
+      lensFieldBakeCount: this.lensFieldBakeCount,
       skyMapLoaded: this.skyMapLoaded,
       skyDimensions: [...this.skyDimensions],
       resolution: [this.width, this.height],
@@ -770,14 +1024,154 @@ export class Renderer {
     this.device.queue.writeBuffer(this.lensUniformBuf, 0, this._lensBufData);
   }
 
-  _encodeLensAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+  _ensureLensFieldBaked(encoder, state, cam) {
+    if (
+      !this.bakeFieldPipeline ||
+      !this.splatCausticsPipeline ||
+      !this.resolveCausticsPipeline
+    ) {
+      return;
+    }
+
+    const lensModel = Number.isFinite(Number(state?.lensModel)) ? (Number(state.lensModel) | 0) : 2;
+    const thetaE = Math.max(Number.isFinite(Number(state?.einsteinRadius)) ? Number(state.einsteinRadius) : 2.55, 0.25);
+    const ellip = Math.max(0.0, Math.min(0.72, Number.isFinite(Number(state?.ellipticity)) ? Number(state.ellipticity) : 0.28));
+    const extShear = Math.max(0.0, Math.min(0.40, Number.isFinite(Number(state?.extShear)) ? Number(state.extShear) : 0.06));
+    const lensAngleRad = (Number.isFinite(Number(state?.lensAngleDeg)) ? Number(state.lensAngleDeg) : -22.0) * DEG2RAD;
+    const shearAngleRad = (Number.isFinite(Number(state?.shearAngleDeg)) ? Number(state.shearAngleDeg) : 34.0) * DEG2RAD;
+    const subhaloStrength = Math.max(0.0, Math.min(3.0, Number.isFinite(Number(state?.subhaloStrength)) ? Number(state.subhaloStrength) : 1.15));
+    const catalogCount = Math.max(
+      0,
+      Math.min(
+        LENS_CONSTANTS.MAX_SUBHALOS,
+        Number.isFinite(Number(state?.subhaloCount)) ? Math.round(Number(state.subhaloCount)) : 64
+      )
+    );
+    const clumps = Array.isArray(state?.customClumps)
+      ? state.customClumps.slice(0, LENS_CONSTANTS.MAX_CUSTOM_CLUMPS)
+      : [];
+    const customCount = clumps.length;
+    const clumpSig = computeCustomClumpsSig(clumps);
+
+    const { cRight, cUp } = computeLensPlaneBasis(cam?.pos || [0, 0, 20.5]);
+    const needsCamBasis =
+      customCount > 0 || (lensModel === 2 && subhaloStrength > 1e-4 && catalogCount > 0);
+    const fieldHalfExtent = Math.max(5.8 * thetaE, 10.0);
+
+    const uploadKey = `${catalogCount}|${clumpSig.toFixed(5)}`;
+    if (uploadKey !== this._prevSubhaloUploadSig) {
+      packSubhalosBuffer(catalogCount, clumps, this._subhaloF32);
+      const activeBytes = (customCount + catalogCount) * 8 * 4;
+      if (activeBytes > 0) {
+        this.device.queue.writeBuffer(this.subhaloStorageBuf, 0, this._subhaloF32.subarray(0, (customCount + catalogCount) * 8));
+      }
+      this._prevSubhaloUploadSig = uploadKey;
+    }
+
+    const sig = [
+      lensModel,
+      thetaE,
+      ellip,
+      extShear,
+      lensAngleRad,
+      shearAngleRad,
+      subhaloStrength,
+      catalogCount,
+      clumpSig,
+      needsCamBasis ? cRight[0] : 1.0,
+      needsCamBasis ? cRight[1] : 0.0,
+      needsCamBasis ? cRight[2] : 0.0,
+      needsCamBasis ? cUp[0] : 0.0,
+      needsCamBasis ? cUp[1] : 1.0,
+      needsCamBasis ? cUp[2] : 0.0,
+    ];
+
+    let changed = !this._prevFieldBakeSig;
+    if (!changed) {
+      for (let i = 0; i < sig.length; i++) {
+        if (Math.abs(sig[i] - this._prevFieldBakeSig[i]) > 1e-5) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) {
+      return;
+    }
+    this._prevFieldBakeSig = sig;
+
+    const bf = this._bakeF32;
+    bf[0] = FIELD_GRID_SIZE;
+    bf[1] = fieldHalfExtent;
+    bf[2] = lensModel;
+    bf[3] = thetaE;
+    bf[4] = ellip;
+    bf[5] = extShear;
+    bf[6] = lensAngleRad;
+    bf[7] = shearAngleRad;
+    bf[8] = subhaloStrength;
+    bf[9] = customCount;
+    bf[10] = catalogCount;
+    bf[11] = 0.0;
+    bf[12] = cRight[0];
+    bf[13] = cRight[1];
+    bf[14] = cRight[2];
+    bf[15] = 0.0;
+    bf[16] = cUp[0];
+    bf[17] = cUp[1];
+    bf[18] = cUp[2];
+    bf[19] = 0.0;
+    this.device.queue.writeBuffer(this.lensBakeUniformBuf, 0, this._bakeBufData);
+
+    const mf = this._metaF32;
+    mf[0] = fieldHalfExtent;
+    mf[1] = FIELD_GRID_SIZE;
+    mf[2] = customCount;
+    mf[3] = Math.min(catalogCount, LENS_CONSTANTS.LUMINOUS_CATALOG_CAP);
+    mf[4] = this._sourceGalaxyCount;
+    mf[5] = catalogCount;
+    mf[6] = subhaloStrength;
+    mf[7] = 0.0;
+    this.device.queue.writeBuffer(this.lensFieldMetaBuf, 0, this._metaBufData);
+
+    const wg = Math.ceil(FIELD_GRID_SIZE / 8);
+
+    const bakePass = encoder.beginComputePass({ label: 'lens-bake-field-pass' });
+    bakePass.setPipeline(this.bakeFieldPipeline);
+    bakePass.setBindGroup(0, this.bakeFieldBg);
+    bakePass.dispatchWorkgroups(wg, wg, 1);
+    bakePass.end();
+
+    encoder.clearBuffer(this.causticAccumBuf, 0, this.causticAccumBuf.size);
+
+    const splatPass = encoder.beginComputePass({ label: 'lens-splat-caustics-pass' });
+    splatPass.setPipeline(this.splatCausticsPipeline);
+    splatPass.setBindGroup(0, this.splatCausticsBg);
+    splatPass.dispatchWorkgroups(wg, wg, 1);
+    splatPass.end();
+
+    const resolvePass = encoder.beginComputePass({ label: 'lens-resolve-caustics-pass' });
+    resolvePass.setPipeline(this.resolveCausticsPipeline);
+    resolvePass.setBindGroup(0, this.resolveCausticsBg);
+    resolvePass.dispatchWorkgroups(wg, wg, 1);
+    resolvePass.end();
+
+    this.lensFieldBaked = true;
+    this.lensFieldBakeCount++;
+  }
+
+  _encodeLensAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive, opts = {}) {
     if ((state?.skyMode | 0) === 1 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
+    this._ensureLensFieldBaked(encoder, state, cam);
     this._writeLensUniforms(state, cam, simTime, jitterX, jitterY, isProgressive);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(opts.disableProbe),
+    });
 
     const sceneView = this.post.getSceneView();
-    if (this.lensPipeline && this.lensBindGroup && sceneView) {
+    if (this.lensPipeline && this.lensBindGroup && this.lensExtraBindGroup && this.cursorProbe && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -792,8 +1186,14 @@ export class Renderer {
       });
       pass.setPipeline(this.lensPipeline);
       pass.setBindGroup(0, this.lensBindGroup);
+      pass.setBindGroup(1, this.lensExtraBindGroup);
+      pass.setBindGroup(2, this.cursorProbe.bindGroup);
       pass.draw(3);
       pass.end();
+    }
+
+    if (!opts.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
     }
 
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
@@ -802,6 +1202,7 @@ export class Renderer {
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -880,6 +1281,13 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (this.cursorProbe?.hasActiveTarget() && this.cursorProbe?.isDirty()) {
+        this.profiler?.beginFrame();
+        const encoder = this.device.createCommandEncoder({ label: 'frame-probe' });
+        this._encodeLensAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 0.0, true);
+        this.profiler?.endFrame(encoder);
+        this._submitFrame(encoder.finish());
+        return false;
       }
       return false;
     }
@@ -946,7 +1354,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeLensAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state?.paused));
+        this._encodeLensAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state?.paused), {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(
@@ -1015,6 +1425,7 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
@@ -1024,6 +1435,14 @@ export class Renderer {
       this.skyTex.destroy();
     }
     this.procSkyTex?.destroy();
+    this.fieldMapTex?.destroy();
+    this.auxMapTex?.destroy();
+    this.causticMapTex?.destroy();
+    this.causticAccumBuf?.destroy();
+    this.subhaloStorageBuf?.destroy();
+    this.sourceGalaxyStorageBuf?.destroy();
+    this.lensBakeUniformBuf?.destroy();
+    this.lensFieldMetaBuf?.destroy();
     this.lensUniformBuf?.destroy();
     try {
       this.context?.unconfigure?.();

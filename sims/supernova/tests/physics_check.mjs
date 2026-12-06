@@ -439,5 +439,29 @@ console.log('\n=== 5. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
   );
 }
 
+console.log('\n=== 6. Phase 9 Compute-Baked 3D Density & Shadow-Transmittance LUT Contracts ===');
+{
+  const { SUPERNOVA_WGSL } = await import(path.join(ROOT, 'src/shaders/supernova.wgsl.js'));
+  const { SUPERNOVA_BAKE_WGSL } = await import(path.join(ROOT, 'src/shaders/supernova_bake.wgsl.js'));
+  const rawBakeWgsl = fs.readFileSync(path.join(ROOT, 'src/shaders/supernova_bake.wgsl'), 'utf8');
+
+  const bakeContractOk =
+    rawBakeWgsl.trim() === SUPERNOVA_BAKE_WGSL.trim() &&
+    SUPERNOVA_BAKE_WGSL.includes('@compute') &&
+    SUPERNOVA_BAKE_WGSL.includes('texture_storage_3d<rgba16float, write>') &&
+    !/\btextureSample\s*\(/.test(SUPERNOVA_BAKE_WGSL);
+
+  const renderLutOk =
+    SUPERNOVA_WGSL.includes('@group(1) @binding(0) var uRemnantLut: texture_3d<f32>;') &&
+    SUPERNOVA_WGSL.includes('@group(1) @binding(1) var sRemnantClamp: sampler;') &&
+    SUPERNOVA_WGSL.includes('textureSampleLevel(uRemnantLut') &&
+    !SUPERNOVA_WGSL.includes('evalShadowExtinction');
+
+  assert(
+    bakeContractOk && renderLutOk,
+    'supernova_bake.wgsl & supernova.wgsl @group(1) 3D shadow-transmittance LUT contracts verified'
+  );
+}
+
 console.log(`\nSUMMARY: ${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);

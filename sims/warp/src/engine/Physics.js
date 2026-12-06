@@ -87,7 +87,7 @@ function sanitizeParams(state = {}) {
     R: clamp(Number.isFinite(rawR) ? rawR : 3.0, 0.2, 20.0),
     sigma: clamp(Number.isFinite(rawSigma) ? rawSigma : 2.3, 0.1, 20.0),
     vs: clamp(Number.isFinite(rawVs) ? rawVs : 2.5, 0.0, 10.0),
-    metricType: metricType === 1 ? 1 : metricType === 2 ? 2 : 0,
+    metricType: metricType >= 0 && metricType <= 3 ? metricType : 0,
   };
 }
 
@@ -338,7 +338,7 @@ export function computeWarpTelemetry(state = {}) {
         peakEnergyDensity = m.t00;
       }
     }
-  } else {
+  } else if (metricType === 2) {
     metricLabel = 'Lentz';
     const samples = [
       [R, 0.0, 0.0],
@@ -357,6 +357,11 @@ export function computeWarpTelemetry(state = {}) {
         peakEnergyDensity = m.t00;
       }
     }
+  } else {
+    metricLabel = 'Twin';
+    const wall = evalShape(0.68 * R, 0.68 * R, sigma * 1.15);
+    peakYork = vs * Math.abs(wall.df) * 0.85;
+    peakEnergyDensity = -vs * vs * wall.df * wall.df * INV_32_PI * 0.72;
   }
 
   const gForward = 1.0 + vs;

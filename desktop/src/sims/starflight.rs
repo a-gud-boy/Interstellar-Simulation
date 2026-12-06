@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::assets::star_catalog;
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::{SharedGpuAssets, StarflightPipelines};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
     SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
@@ -336,15 +334,13 @@ pub struct StarflightTelemetry {
     pub true_doppler_aft: f64,
     pub cmb_peak_temp_k: f64,
     pub coord_time_yr: f64,
+    pub distance_ly: f64,
     pub visual_pace: f64,
     pub phase_label: &'static str,
     pub aberration_strength: f64,
 }
 
-pub fn compute_brachistochrone_rapidity_and_coord_time(
-    proper_time_yr: f64,
-    accel_g: f64,
-) -> (f64, f64, &'static str) {
+fn compute_brachistochrone_full(proper_time_yr: f64, accel_g: f64) -> (f64, f64, f64, &'static str) {
     let tau = proper_time_yr.max(0.0);
     let safe_accel = accel_g.max(0.05);
     let half_tau = (BRACHISTOCHRONE_HALF_TAU_BASE_YR / safe_accel).max(0.25);
@@ -365,28 +361,38 @@ pub fn compute_brachistochrone_rapidity_and_coord_time(
         }
     };
 
-    let (full_half_t, _) = integrate_half_leg(half_tau);
+    let (full_half_t, full_half_x) = integrate_half_leg(half_tau);
     if tau <= 0.0 {
-        return (0.0, 0.0, "accel");
+        return (0.0, 0.0, 0.0, "accel");
     }
 
     let n_full_half = (tau / half_tau).floor() as i64;
     let tau_in_half = (tau - (n_full_half as f64) * half_tau).max(0.0);
     let is_odd_half = (n_full_half % 2) == 1;
 
-    let (phase, tau_leg, partial_t) = if tau_in_half == 0.0 && is_odd_half {
-        ("accel", half_tau, 0.0)
+    let (phase, tau_leg, partial_t, partial_x) = if tau_in_half == 0.0 && is_odd_half {
+        ("accel", half_tau, 0.0, 0.0)
     } else if is_odd_half {
         let rem_tau = (half_tau - tau_in_half).max(0.0);
-        let (rem_t, _) = integrate_half_leg(rem_tau);
-        ("decel", rem_tau, full_half_t - rem_t)
+        let (rem_t, rem_x) = integrate_half_leg(rem_tau);
+        ("decel", rem_tau, full_half_t - rem_t, full_half_x - rem_x)
     } else {
-        let (prog_t, _) = integrate_half_leg(tau_in_half);
-        ("accel", tau_in_half, prog_t)
+        let (prog_t, prog_x) = integrate_half_leg(tau_in_half);
+        ("accel", tau_in_half, prog_t, prog_x)
     };
 
     let rapidity = (alpha * tau_leg).min(MAX_RAPIDITY);
     let coord_time_yr = (n_full_half as f64) * full_half_t + partial_t;
+    let distance_ly = (n_full_half as f64) * full_half_x + partial_x;
+    (rapidity, coord_time_yr, distance_ly, phase)
+}
+
+pub fn compute_brachistochrone_rapidity_and_coord_time(
+    proper_time_yr: f64,
+    accel_g: f64,
+) -> (f64, f64, &'static str) {
+    let (rapidity, coord_time_yr, _, phase) =
+        compute_brachistochrone_full(proper_time_yr, accel_g);
     (rapidity, coord_time_yr, phase)
 }
 
@@ -401,11 +407,11 @@ pub fn compute_starflight_telemetry(
 ) -> StarflightTelemetry {
     let safe_accel = proper_accel_g.clamp(0.05, 20.0);
     let tau = proper_time_yr.max(0.0);
-    let (rapidity, coord_time_yr, phase_label) = if flight_mode == 1 {
-        compute_brachistochrone_rapidity_and_coord_time(tau, safe_accel)
+    let (rapidity, coord_time_yr, distance_ly, phase_label) = if flight_mode == 1 {
+        compute_brachistochrone_full(tau, safe_accel)
     } else {
         let eta = rapidity_state.clamp(0.0, MAX_RAPIDITY);
-        (eta, tau * eta.cosh(), "cruise")
+        (eta, tau * eta.cosh(), tau * eta.sinh(), "cruise")
     };
 
     let aberration_strength = if aberration_mode == 0 { 0.0 } else { 1.0 };
@@ -427,6 +433,7 @@ pub fn compute_starflight_telemetry(
         true_doppler_aft: true_kin.doppler_aft,
         cmb_peak_temp_k: T_CMB_K * scale * eff_kin.doppler_fwd,
         coord_time_yr,
+        distance_ly,
         visual_pace,
         phase_label,
         aberration_strength,
@@ -898,6 +905,7 @@ pub struct StarflightSim {
     doppler_strength: f32,
     cmb_visibility: f32,
     star_density: f32,
+    catalog_mode: i32,
     uv_ir_gain: f32,
     geometry_visibility: f32,
     dust_density: f32,
@@ -919,20 +927,26 @@ pub struct StarflightSim {
     sim_time: f32,
     camera: StarflightCamera,
 
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipes: StarflightPipelines,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+
+    catalog_count: u32,
+    _catalog_buf: wgpu::Buffer,
+    _visible_buf: wgpu::Buffer,
+    indirect_buf: wgpu::Buffer,
+    cull_bg: wgpu::BindGroup,
+    quad_bg: wgpu::BindGroup,
+    catalog_tex_size: (u32, u32),
+    catalog_tex: wgpu::Texture,
+    catalog_view: wgpu::TextureView,
+    extra_bg: wgpu::BindGroup,
 }
 
 impl StarflightSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[1]; // Default preset is headlight_90
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::Starflight,
-            "starflight",
-            SimBglKind::Standard,
-            shaders::STARFLIGHT,
-        );
+        let pipes = assets.get_or_create_starflight_pipelines();
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("starflight-ubo"),
             size: std::mem::size_of::<StarflightUniforms>() as u64,
@@ -940,6 +954,82 @@ impl StarflightSim {
             mapped_at_creation: false,
         });
         let bind_group = assets.build_standard_bind_group("starflight-bg", &ubo, None);
+
+        let (catalog_count, catalog_payload) = star_catalog::parse_star_catalog();
+        let catalog_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("star-catalog-storage"),
+            size: catalog_payload.len().max(16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        assets.queue.write_buffer(&catalog_buf, 0, catalog_payload);
+
+        let visible_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("star-visible-storage"),
+            size: (catalog_count.max(1) as u64) * 32,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let indirect_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("star-draw-indirect"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let init_indirect: [u32; 4] = [6, 0, 0, 0];
+        assets
+            .queue
+            .write_buffer(&indirect_buf, 0, bytemuck::cast_slice(&init_indirect));
+
+        let cull_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("star-catalog-cull-bg"),
+            layout: &pipes.cull_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: catalog_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: visible_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: indirect_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&assets.blackbody_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+                },
+            ],
+        });
+        let quad_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("star-catalog-quad-bg"),
+            layout: &pipes.quad_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: visible_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let (catalog_tex, catalog_view, extra_bg) =
+            create_catalog_target(&assets.device, &pipes.extra_bgl, 64, 64);
 
         Self {
             active_preset: Some(1),
@@ -953,6 +1043,7 @@ impl StarflightSim {
             doppler_strength: p.doppler_strength,
             cmb_visibility: p.cmb_visibility,
             star_density: p.star_density,
+            catalog_mode: 1,
             uv_ir_gain: p.uv_ir_gain,
             geometry_visibility: p.geometry_visibility,
             dust_density: p.dust_density,
@@ -971,9 +1062,19 @@ impl StarflightSim {
             auto_orbit: p.auto_orbit,
             sim_time: 0.0,
             camera: StarflightCamera::from_preset(p),
-            pipeline,
+            pipes,
             ubo,
             bind_group,
+            catalog_count,
+            _catalog_buf: catalog_buf,
+            _visible_buf: visible_buf,
+            indirect_buf,
+            cull_bg,
+            quad_bg,
+            catalog_tex_size: (64, 64),
+            catalog_tex,
+            catalog_view,
+            extra_bg,
         }
     }
 
@@ -1002,6 +1103,13 @@ impl StarflightSim {
         } else {
             -1.0_f32
         };
+        let ship_pos_pc = if self.proper_time_yr > 0.0 {
+            ((tel.distance_ly / 3.26156) as f32) % 600.0
+        } else {
+            (self.sim_time.max(0.0) * (tel.visual_pace as f32) * 0.045) % 600.0
+        };
+        let catalog_mode_f = if self.catalog_mode != 0 { 1.0 } else { 0.0 };
+
         StarflightUniforms {
             resolution_time_frame: [
                 render_width as f32,
@@ -1063,9 +1171,43 @@ impl StarflightSim {
                 tel.coord_time_yr as f32,
                 tel.visual_pace as f32,
             ],
-            extra_params: [self.beaming_gain, self.cmb_temp_scale, 0.0, 0.0],
+            extra_params: [self.beaming_gain, self.cmb_temp_scale, catalog_mode_f, ship_pos_pc],
         }
     }
+}
+
+fn create_catalog_target(
+    device: &wgpu::Device,
+    extra_bgl: &wgpu::BindGroupLayout,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("star-catalog-hdr"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("starflight-extra-bg"),
+        layout: extra_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    });
+    (tex, view, bg)
 }
 
 fn format_beta(beta: f64) -> String {
@@ -1111,6 +1253,15 @@ impl Simulation for StarflightSim {
 
     fn post_tuning(&self) -> PostTuning {
         PostTuning::starflight()
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::rotation_only(
+            self.camera.pose.right,
+            self.camera.pose.up,
+            self.camera.pose.forward,
+            self.camera.fov,
+        ))
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1239,6 +1390,13 @@ impl Simulation for StarflightSim {
                             max: 2.5,
                             step: 0.05,
                             hints: None,
+                        },
+                    },
+                    ControlItem {
+                        key: "catalogMode",
+                        label: "Starfield Source",
+                        kind: ControlKind::Segmented {
+                            options: &[(1, "Real Catalog"), (0, "Procedural")],
                         },
                     },
                     ControlItem {
@@ -1418,6 +1576,7 @@ impl Simulation for StarflightSim {
             "flightMode" => self.flight_mode,
             "flightDir" => self.flight_dir,
             "aberrationMode" => self.aberration_mode,
+            "catalogMode" => self.catalog_mode,
             "skyMode" => self.sky_mode,
             "quality" => self.quality,
             "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
@@ -1441,6 +1600,9 @@ impl Simulation for StarflightSim {
             "aberrationMode" => {
                 self.aberration_mode = if val == 0 { 0 } else { 1 };
                 self.active_preset = None;
+            }
+            "catalogMode" => {
+                self.catalog_mode = if val == 0 { 0 } else { 1 };
             }
             "skyMode" => self.sky_mode = val,
             "quality" => self.quality = val,
@@ -1642,6 +1804,10 @@ impl Simulation for StarflightSim {
         self.bind_group = assets.build_standard_bind_group("starflight-bg", &self.ubo, None);
     }
 
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1655,6 +1821,17 @@ impl Simulation for StarflightSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        let w = render_width.max(1);
+        let h = render_height.max(1);
+        if self.catalog_tex_size != (w, h) {
+            let (tex, view, bg) =
+                create_catalog_target(&assets.device, &self.pipes.extra_bgl, w, h);
+            self.catalog_tex = tex;
+            self.catalog_view = view;
+            self.extra_bg = bg;
+            self.catalog_tex_size = (w, h);
+        }
+
         let is_progressive = self.paused && !self.camera.moved;
         let ubo_data = self.build_uniforms(
             render_width,
@@ -1666,13 +1843,66 @@ impl Simulation for StarflightSim {
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "starflight-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bind_group,
-            timestamp_writes,
-        );
+
+        if self.catalog_mode != 0 {
+            let reset_args: [u32; 4] = [6, 0, 0, 0];
+            assets
+                .queue
+                .write_buffer(&self.indirect_buf, 0, bytemuck::cast_slice(&reset_args));
+            {
+                let mut cull_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("star-catalog-cull"),
+                    timestamp_writes: None,
+                });
+                cull_pass.set_pipeline(&self.pipes.cull_pipeline);
+                cull_pass.set_bind_group(0, &self.cull_bg, &[]);
+                cull_pass.dispatch_workgroups(self.catalog_count.div_ceil(128), 1, 1);
+            }
+            {
+                let mut cat_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("star-catalog-quads"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.catalog_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                cat_pass.set_pipeline(&self.pipes.quad_pipeline);
+                cat_pass.set_bind_group(0, &self.quad_bg, &[]);
+                cat_pass.draw_indirect(&self.indirect_buf, 0);
+            }
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("starflight-raytrace"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipes.render_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &self.extra_bg, &[]);
+            pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }

@@ -28,7 +28,14 @@ fn sanitizeVec3Zero(v: vec3f) -> vec3f {
 struct CompositeUniforms {
   res_exposure_bloom : vec4f, // xy=resolution, z=exposure, w=bloomIntensity
   ana_time_frame_pad : vec4f, // x=anamorphicIntensity, y=time, z=f32(frameIndex & 255)
-  weights_pad        : vec4f, // x=bloomWeight, y=anamorphicWeight, zw=0
+  weights_pad        : vec4f, // x=bloomWeight, y=anamorphicWeight, z=autoExposureFlag (0/1), w=evBiasScale
+};
+
+struct ExposureState {
+  adaptedExposure : f32,
+  adaptedLuma     : f32,
+  targetExposure  : f32,
+  flags           : f32,
 };
 
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
@@ -36,6 +43,7 @@ struct CompositeUniforms {
 @group(0) @binding(2) var uBloomTex: texture_2d<f32>;
 @group(0) @binding(3) var uAnamorphicTex: texture_2d<f32>;
 @group(0) @binding(4) var sLinear: sampler;
+@group(0) @binding(5) var<storage, read> uExposure: ExposureState;
 
 // Troy Sobotka AgX Rec.709 Inset & Outset matrices (WGSL column-major)
 const AGX_INSET_MATRIX = mat3x3f(
@@ -130,13 +138,18 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   let bloomIntensity = u.res_exposure_bloom.w;
   let anamorphicIntensity = u.ana_time_frame_pad.x;
-  let exposure = u.res_exposure_bloom.z;
+  var exposure = max(u.res_exposure_bloom.z, 0.01);
+  if (u.weights_pad.z > 0.5) {
+    let autoGain = select(1.0, uExposure.adaptedExposure, !isBadFloat(uExposure.adaptedExposure) && uExposure.adaptedExposure > 0.0);
+    let evScale = select(1.0, u.weights_pad.w, !isBadFloat(u.weights_pad.w) && u.weights_pad.w > 0.0);
+    exposure = clamp(autoGain * evScale, 0.05, 16.0);
+  }
 
   var hdr = scene
           + bloom * (bloomIntensity * u.weights_pad.x)
           + anamorphic * (anamorphicIntensity * u.weights_pad.y);
 
-  hdr *= max(exposure, 0.01);
+  hdr *= exposure;
 
   let res = max(u.res_exposure_bloom.xy, vec2f(1.0));
   let aspect = res.x / res.y;

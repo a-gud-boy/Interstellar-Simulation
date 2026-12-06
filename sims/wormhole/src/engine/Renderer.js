@@ -17,8 +17,11 @@ import {
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
+import { createAdaptiveTilePass } from '../../../../shared/engine/adaptiveTilePass.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import {
   createPlaceholderSkyTexture,
   createProceduralSkyTextureA,
@@ -79,6 +82,9 @@ export class Renderer {
     this._useQueueBackpressure = true;
 
     this.whBindGroup = null;
+    this.whOutBindGroup = null;
+    this.adaptiveTiles = null;
+    this.cursorProbe = null;
     this.post = null;
 
     // CPU-side uniform scratch views (192 bytes = 12 vec4 slots for WormholeUniforms)
@@ -117,17 +123,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -274,30 +270,45 @@ export class Renderer {
     }
 
     if (modWormhole) {
-      // Exact bindings 0..7 contract matching WORMHOLE_WGSL
+      this.cursorProbe = createCursorProbe(device);
+      // Exact bindings 0..7 contract matching WORMHOLE_WGSL compute passes + group(1) output/worklist + group(2) cursorProbe
       this.whBgl = device.createBindGroupLayout({
         label: 'wormhole-bgl',
         entries: [
-          { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
-          { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
         ],
       });
-      this.whPipeline = device.createRenderPipeline({
-        label: 'wormhole-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.whBgl] }),
-        vertex: { module: modWormhole, entryPoint: 'vs_main' },
-        fragment: {
-          module: modWormhole,
-          entryPoint: 'fs_main',
-          targets: [{ format: this.hdrFormat }],
-        },
-        primitive: { topology: 'triangle-list' },
+      this.whOutBgl = device.createBindGroupLayout({
+        label: 'wormhole-out-bgl',
+        entries: [
+          {
+            binding: 0,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+          },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        ],
+      });
+      const whPipeLayout = device.createPipelineLayout({
+        label: 'wormhole-pipe-layout',
+        bindGroupLayouts: [this.whBgl, this.whOutBgl, this.cursorProbe.bindGroupLayout],
+      });
+      this.whPrimaryPipeline = device.createComputePipeline({
+        label: 'wormhole-primary-pipe',
+        layout: whPipeLayout,
+        compute: { module: modWormhole, entryPoint: 'cs_primary' },
+      });
+      this.whRefinePipeline = device.createComputePipeline({
+        label: 'wormhole-refine-pipe',
+        layout: whPipeLayout,
+        compute: { module: modWormhole, entryPoint: 'cs_refine' },
       });
     }
 
@@ -308,10 +319,14 @@ export class Renderer {
       context: this.context,
       canvasFormat: this.canvasFormat,
       hdrFormat: this.hdrFormat,
+      sceneStorage: true,
       sLinearClamp: this.sLinearClamp,
       opticsProfile: 'default',
     });
     await this.post.init((name, code, record) => this._compileModule(name, code, record));
+
+    this.adaptiveTiles = createAdaptiveTilePass(device);
+    await this.adaptiveTiles.init((name, code, record) => this._compileModule(name, code, record));
 
     const validationErr = await device.popErrorScope();
     if (validationErr) {
@@ -448,6 +463,23 @@ export class Renderer {
     });
   }
 
+  _rebuildWormholeOutputBindGroup() {
+    const sceneView = this.post?.getSceneView();
+    const worklistBuf = this.adaptiveTiles?.tileWorklistBuffer;
+    if (!this.whOutBgl || !sceneView || !worklistBuf) {
+      this.whOutBindGroup = null;
+      return;
+    }
+    this.whOutBindGroup = this.device.createBindGroup({
+      label: 'wormhole-out-bg',
+      layout: this.whOutBgl,
+      entries: [
+        { binding: 0, resource: sceneView },
+        { binding: 1, resource: { buffer: worklistBuf } },
+      ],
+    });
+  }
+
   resize(resolutionScale = this.resolutionScale, maxDpr = this.maxDpr) {
     const scale = Math.max(0.25, Math.min(1.0, Number(resolutionScale) || 1.0));
     const dprCap = Math.max(0.5, Math.min(3.0, Number(maxDpr) || MAX_DPR));
@@ -480,6 +512,8 @@ export class Renderer {
     }
 
     this.post?.resize(nextW, nextH);
+    this.adaptiveTiles?.resize(nextW, nextH, this.post?.getSceneView());
+    this._rebuildWormholeOutputBindGroup();
     this.resetAccumulation(true);
     return true;
   }
@@ -543,9 +577,34 @@ export class Renderer {
     return this.profiler ? this.profiler.getMetrics() : null;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe?.getReading() || null;
+  }
+
   getAllShadersCompiled() {
     const entries = Object.values(this.shaderStatus);
     return entries.length > 0 && entries.every((s) => s.ok);
+  }
+
+  getDiagnostics() {
+    return {
+      computeRaymarch: true,
+      sceneFormat: this.post?.sceneFormat || 'rgba16float',
+      adaptiveTiles: this.adaptiveTiles?.getMetrics() || null,
+    };
+  }
+
+  async readAdaptiveTileStats() {
+    if (!this.adaptiveTiles) return null;
+    return await this.adaptiveTiles.readFlaggedTileCount();
   }
 
   _writeWormholeUniforms(state, camData, simTime, jitterX, jitterY) {
@@ -655,27 +714,55 @@ export class Renderer {
     this.device.queue.writeBuffer(this.whUniformBuf, 0, this._whBufData);
   }
 
-  _encodeWormholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+  _encodeWormholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive, opts = {}) {
     this._writeWormholeUniforms(state, camData, simTime, jitterX, jitterY);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(opts.disableProbe),
+    });
 
-    const sceneView = this.post?.getSceneView();
-    if (this.whPipeline && this.whBindGroup && sceneView) {
-      const ts = this.profiler?.timestampWritesFor('raymarch');
-      const pass = encoder.beginRenderPass({
-        ...(ts ? { timestampWrites: ts } : {}),
-        colorAttachments: [
-          {
-            view: sceneView,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-          },
-        ],
+    const w = Math.max(1, this.width | 0);
+    const h = Math.max(1, this.height | 0);
+    if (
+      this.whPrimaryPipeline &&
+      this.whRefinePipeline &&
+      this.whBindGroup &&
+      this.whOutBindGroup &&
+      this.cursorProbe &&
+      this.adaptiveTiles?.dispatchArgsBuffer
+    ) {
+      const wgX = Math.ceil(w / 8);
+      const wgY = Math.ceil(h / 8);
+
+      const tsPrimary = this.profiler?.timestampWritesFor('raymarch');
+      const primaryPass = encoder.beginComputePass({
+        label: 'wormhole-primary',
+        ...(tsPrimary ? { timestampWrites: tsPrimary } : {}),
       });
-      pass.setPipeline(this.whPipeline);
-      pass.setBindGroup(0, this.whBindGroup);
-      pass.draw(3);
-      pass.end();
+      primaryPass.setPipeline(this.whPrimaryPipeline);
+      primaryPass.setBindGroup(0, this.whBindGroup);
+      primaryPass.setBindGroup(1, this.whOutBindGroup);
+      primaryPass.setBindGroup(2, this.cursorProbe.bindGroup);
+      primaryPass.dispatchWorkgroups(wgX, wgY, 1);
+      primaryPass.end();
+
+      const tsClassify = this.profiler?.timestampWritesFor('raymarch');
+      this.adaptiveTiles.encodeClassify(encoder, { timestampWrites: tsClassify });
+
+      const tsRefine = this.profiler?.timestampWritesFor('raymarch');
+      const refinePass = encoder.beginComputePass({
+        label: 'wormhole-refine',
+        ...(tsRefine ? { timestampWrites: tsRefine } : {}),
+      });
+      refinePass.setPipeline(this.whRefinePipeline);
+      refinePass.setBindGroup(0, this.whBindGroup);
+      refinePass.setBindGroup(1, this.whOutBindGroup);
+      refinePass.setBindGroup(2, this.cursorProbe.bindGroup);
+      refinePass.dispatchWorkgroupsIndirect(this.adaptiveTiles.dispatchArgsBuffer, 0);
+      refinePass.end();
+
+      if (!opts.disableProbe) {
+        this.cursorProbe.encodeReadback(encoder);
+      }
     }
 
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
@@ -684,6 +771,7 @@ export class Renderer {
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -760,6 +848,13 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (this.cursorProbe?.hasActiveTarget() && this.cursorProbe?.isDirty()) {
+        this.profiler?.beginFrame();
+        const encoder = this.device.createCommandEncoder({ label: 'frame-probe' });
+        this._encodeWormholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 0.0, true);
+        this.profiler?.endFrame(encoder);
+        this._submitFrame(encoder.finish());
+        return false;
       }
       return false;
     }
@@ -828,7 +923,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeWormholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 1.0, Boolean(state.paused));
+        this._encodeWormholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 1.0, Boolean(state.paused), {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(encoder, state, w, h, simTime, this.frameIndex, offscreenTex.createView());
@@ -889,7 +986,9 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
+    this.adaptiveTiles?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
     this.blueNoiseTex?.destroy();

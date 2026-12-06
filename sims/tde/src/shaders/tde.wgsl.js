@@ -48,6 +48,19 @@ struct TdeUniforms {
 @group(0) @binding(6) var uBlackbodyLut: texture_2d<f32>;
 @group(0) @binding(7) var sLut: sampler;
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
+@group(1) @binding(0) var uDebrisDensityTemp: texture_3d<f32>;
+@group(1) @binding(1) var uDebrisVel: texture_3d<f32>;
+@group(1) @binding(2) var sDebrisClamp: sampler;
+
+struct CursorProbeData {
+  metrics0   : vec4f, // (gEff, tempK, streamDensity, tau)
+  metrics1   : vec4f, // (rMin, deflectionDeg, rPlus, flux)
+  world_hit  : vec4f, // (pos.xyz, hitCode: 0=sky, 1=debris stream, 2=BH horizon, 3=stellar core)
+  probe_meta : vec4f, // (px, py, valid, frameIdx)
+};
+
+@group(2) @binding(0) var<uniform> uProbeReq             : vec4f;
+@group(2) @binding(1) var<storage, read_write> uProbeOut : CursorProbeData;
 
 const PI             : f32 = 3.14159265359;
 const TAU            : f32 = 6.28318530718;
@@ -276,76 +289,55 @@ fn evalTidalDebris(
     }
   }
 
-  // --- C. Precessing Elliptical Tidal Stream Arms & Unbound Escaping Tail ---
-  if (streamDens > 0.001 && rHoriz > rPlus * 1.04 && rHoriz < 36.0 && abs(q.y) < 3.6) {
-    let semiL = rpVis * (1.0 + ecc);
-    let phi = atan2(q.z, q.x); // (-PI, PI]
-    let pHalf = 0.5 * precess;
-
-    // 1) Bound returning + circularizing elliptical loop (two wraps around precessed apsides)
-    //    Wrap 1: incoming stellar arc phi in [-2.6, +pi - pHalf]
-    //    Wrap 2: post-pericenter apsidally precessed arc shifted by +precess
-    let denom1 = max(1.0 + ecc * cos(phi), 0.18);
-    let rOrbit1 = semiL / denom1;
-
-    let phiShifted = phi - precess;
-    let denom2 = max(1.0 + ecc * cos(phiShifted), 0.18);
-    let rOrbit2 = semiL / denom2;
-
-    // 3) Unbound hyperbola-like escaping tail flinging outward along -X/+Z
-    let phiTail = phi + 1.92;
-    let denomTail = max(1.0 + 1.12 * ecc * cos(phiTail * 0.55), 0.22);
-    let rTail = (rpVis * 1.15 * (1.0 + ecc)) / denomTail;
-
-    let d1 = abs(rHoriz - rOrbit1);
-    let d2 = abs(rHoriz - rOrbit2);
-    let d3 = abs(rHoriz - rTail);
-
-    // Stream cross-section widens gently with radius and phase
-    let w1 = 0.34 + 0.042 * rHoriz + 0.32 * phase;
-    let w2 = 0.38 + 0.048 * rHoriz + 0.42 * phase;
-    let w3 = 0.46 + 0.055 * rHoriz;
-
-    let hStream = 0.22 + 0.028 * rHoriz + 0.24 * phase;
-    let vProf = exp(-(q.y * q.y) / max(hStream * hStream, 0.02));
-
-    let arc1Mask = smoothstep(-2.9, -1.6, phi) * smoothstep(0.15, -0.55, phi - (PI - pHalf * 0.3));
-    let arc2Mask = smoothstep(-0.35, 0.55, phi) * (1.0 - 0.25 * swallowedF(swallowed)) * smoothstep(0.18, 0.45, phase);
-    let tailMask = smoothstep(0.12, 0.42, phase) * smoothstep(0.85, 2.5, rHoriz / max(rpVis, 1.0));
-
-    let env1 = exp(-(d1 * d1) / (w1 * w1)) * vProf * arc1Mask;
-    let env2 = exp(-(d2 * d2) / (w2 * w2)) * vProf * arc2Mask;
-    let env3 = exp(-(d3 * d3) / (w3 * w3)) * vProf * tailMask * 0.55;
-
-    let streamEnv = max(max(env1, env2), env3);
-    if (streamEnv > 0.015) {
+  // --- C. GPU Compute Kerr Particle Debris & Emergent Self-Intersection Shocks (3D Voxel Splatting) ---
+  let uvwDebris = vec3f(
+    pos.x / 68.0 + 0.5,
+    pos.y / 20.0 + 0.5,
+    pos.z / 68.0 + 0.5
+  );
+  if (streamDens > 0.001 && rKerr > rPlus * 1.04 && all(uvwDebris >= vec3f(0.01)) && all(uvwDebris <= vec3f(0.99))) {
+    let voxDT = textureSampleLevel(uDebrisDensityTemp, sDebrisClamp, uvwDebris, 0.0);
+    let splatDens = voxDT.r;
+    if (splatDens > 0.012) {
+      let voxVel = textureSampleLevel(uDebrisVel, sDebrisClamp, uvwDebris, 0.0);
       let sTime = t * 0.55;
+      let phi = atan2(q.z, q.x);
       let fUv = vec3f(phi * 0.55 - sTime * 0.45, log2(max(rHoriz, 0.8)) * 0.42, q.y * 0.55);
       let n0 = textureSampleLevel(uVolumeNoise, sVolume, fUv, 0.0);
-      var filament = mix(0.55, 1.45, n0.g * 0.65 + n0.r * 0.35);
+      var filament = mix(0.62, 1.48, n0.g * 0.65 + n0.r * 0.35);
       if (!lowDetail) {
         let n1 = textureSampleLevel(uVolumeNoise, sVolume, fUv * 2.15 + vec3f(0.31, -sTime * 0.22, 0.17), 0.0);
-        filament *= mix(0.75, 1.32, n1.b);
+        filament *= mix(0.78, 1.30, n1.b);
       }
 
-      // Tangential Keplerian velocity + radial tidal stretch component
-      let speed = clamp(inverseSqrt(max(rKerr, 1.35)), 0.05, 0.66);
-      let tanDirLocal = normalize(vec3f(-q.z, 0.0, q.x) + vec3f(0.12 * q.x, 0.0, 0.12 * q.z));
-      let velWorld = rotateTiltX(tanDirLocal, tilt) * speed;
+      // Authentic 3D Kerr velocity & velocity dispersion from splatted debris parcels
+      var velWorld = voxVel.xyz;
+      let v2 = dot(velWorld, velWorld);
+      if (v2 > 0.52) {
+        velWorld *= sqrt(0.52 / v2);
+      } else if (v2 < 1e-5) {
+        let speedFallback = clamp(inverseSqrt(max(rKerr, 1.35)), 0.05, 0.62);
+        velWorld = rotateTiltX(normalize(vec3f(-q.z, 0.0, q.x)), tilt) * speedFallback;
+      }
+
       let g = computeFrequencyShift(pos, velWorld, rayP, pt, a, a2, lensing);
       let gEff = mix(mix(1.0, g, 0.28), g, rel);
       let beaming = clamp(pow(gEff, mix(1.6, 2.8, rel)), 0.22, 3.6);
 
-      // Tidal heating hottest near pericenter & self-intersection, cooler orange along unbound tail
-      let proxHeat = clamp(rpVis / max(rHoriz, rpVis * 0.7), 0.25, 1.85);
-      let isTail = select(0.0, 1.0, env3 > max(env1, env2));
-      let baseT = mix(u.skyParams.w * (0.65 + 0.55 * proxHeat), 5400.0, isTail * 0.72);
-      let col = sampleBlackbody(baseT * mix(1.0, gEff, 0.65));
+      // Emergent shock temperature boost from overlapping particle velocity dispersion + Kerr proximity heating
+      let emergentShock = clamp(voxDT.b + voxVel.a * 1.65, 0.0, 2.4) * shockInt;
+      let shockGate = smoothstep(0.10, 0.42, phase);
+      let baseT = max(voxDT.g, 0.35) * 12000.0 * (0.68 + 0.38 * u.skyParams.w / 11200.0)
+                + emergentShock * 13500.0 * shockGate;
+      let tailCool = clamp(voxDT.a, 0.0, 1.0);
+      let tempShifted = mix(baseT, min(baseT, 6200.0), tailCool * 0.60) * mix(1.0, gEff, 0.68);
+      let col = sampleBlackbody(tempShifted);
 
-      let dens = streamEnv * filament * streamDens * select(1.0, 0.42, swallowed);
-      let emissiveGain = (0.95 + 1.85 * proxHeat * (0.5 + 0.5 * phase)) * beaming * camDistFade;
+      let dens = splatDens * filament * streamDens * select(1.0, 0.42, swallowed);
+      let proxBoost = 1.0 + 0.85 * clamp(rpVis / max(rKerr, rpVis * 0.7), 0.2, 1.6) + 1.45 * emergentShock * shockGate;
+      let emissiveGain = proxBoost * beaming * camDistFade * 1.15;
       outS.emission += col * (dens * emissiveGain);
-      outS.extinction += dens * (0.24 + 0.35 * filament);
+      outS.extinction += dens * (0.26 + 0.34 * filament);
     }
   }
 
@@ -601,10 +593,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var captured = false;
   var escaped = false;
   var finalVel = localRay;
+  var probeMinR : f32 = 1e6;
+  var probeBestPos : vec3f = pos;
+  var probeBestTau : f32 = 0.0;
+  var probePeakExt : f32 = 0.0;
 
   for (var step: i32 = 0; step < maxSteps; step++) {
     let k1 = evalGeodesicRHS(pos, p, pt, a, a2, lensing);
     let r = k1.f.r;
+    probeMinR = min(probeMinR, r);
     finalVel = k1.dpos;
 
     if (r <= captureR) {
@@ -666,6 +663,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         );
         radiance += transmittance * stepRad;
         transmittance *= stepT;
+        probeBestTau += tau;
+        if (tdeSamp.extinction > probePeakExt) {
+          probePeakExt = tdeSamp.extinction;
+          probeBestPos = midPos;
+        }
       }
 
       // Accumulate circularization accretion disk
@@ -682,6 +684,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
           );
           radiance += transmittance * stepRadD;
           transmittance *= stepTD;
+          probeBestTau += tauD;
+          if (diskSamp.extinction > probePeakExt) {
+            probePeakExt = diskSamp.extinction;
+            probeBestPos = midPos;
+          }
         }
       }
 
@@ -717,6 +724,26 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   if (escFlag > 0.5) {
     radiance += transmittance * skyColor;
+  }
+
+  if (uProbeReq.z > 0.5 &&
+      abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
+      abs(floor(in.pos.y) - uProbeReq.y) < 0.5) {
+    let rSafeMin = select(rOuter, probeMinR, probeMinR < 1e5);
+    let gApprox = select(sqrt(max(1.0 - rPlus / max(rSafeMin, rPlus + 0.05), 0.02)), 0.0, captured);
+    let nearCore = length(probeBestPos - u.starCoreConsts.xyz) < max(u.starCoreConsts.w * 2.5, 0.5);
+    let hitCode = select(
+      select(select(0.0, 1.0, probeBestTau > 0.015), 3.0, nearCore && probeBestTau > 0.05),
+      2.0,
+      captured
+    );
+    let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
+    let localTemp = clamp(u.skyParams.w * pow(max(probePeakExt, 0.05), 0.25), 1200.0, 45000.0);
+    let deflDeg = degrees(acos(clamp(dot(normalize(localRay), safeSkyDir), -1.0, 1.0)));
+    uProbeOut.metrics0 = vec4f(gApprox, select(0.0, localTemp, probeBestTau > 0.015), probePeakExt, probeBestTau);
+    uProbeOut.metrics1 = vec4f(rSafeMin, deflDeg, rPlus, flux);
+    uProbeOut.world_hit = vec4f(probeBestPos, hitCode);
+    uProbeOut.probe_meta = vec4f(floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w);
   }
 
   radiance = clamp(sanitizeVec3Zero(radiance), vec3f(0.0), vec3f(28.0));

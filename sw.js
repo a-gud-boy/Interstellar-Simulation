@@ -10,7 +10,7 @@
  *   fallback for offline launches.
  */
 
-const CACHE_VERSION = 'v5';
+const CACHE_VERSION = 'v6';
 const SHELL_CACHE = `interstellar-shell-${CACHE_VERSION}`;
 const ASSET_CACHE = `interstellar-assets-${CACHE_VERSION}`;
 
@@ -44,7 +44,8 @@ function isHeavyAssetUrl(url) {
     p.endsWith('/shared/assets/milkyway_4k.jpg') ||
     (p.includes('/home/previews/') && p.endsWith('.webp')) ||
     p.endsWith('/shared/assets/physicalLutsData.js') ||
-    p.endsWith('/shared/assets/app-icon-256.png')
+    p.endsWith('/shared/assets/app-icon-256.png') ||
+    p.endsWith('/sims/starflight/assets/star_catalog.bin')
   );
 }
 

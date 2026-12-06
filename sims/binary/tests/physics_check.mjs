@@ -306,10 +306,10 @@ console.log('\n=== 5. WebGPU Codebase & WGSL Contract Verification ===');
     { name: 'TIDAL_FIELD_COMPUTE_WGSL', code: tidalWgsl.TIDAL_FIELD_COMPUTE_WGSL, entry: '@compute' },
     { name: 'BINARY_BH_WGSL', code: binWgsl.BINARY_BH_WGSL, entry: '@fragment' },
     { name: 'TAA_WGSL', code: postWgsl.TAA_WGSL, entry: '@fragment' },
-    { name: 'BLOOM_PREFILTER_WGSL', code: postWgsl.BLOOM_PREFILTER_WGSL, entry: '@fragment' },
-    { name: 'BLOOM_DOWNSAMPLE_WGSL', code: postWgsl.BLOOM_DOWNSAMPLE_WGSL, entry: '@fragment' },
-    { name: 'BLOOM_UPSAMPLE_WGSL', code: postWgsl.BLOOM_UPSAMPLE_WGSL, entry: '@fragment' },
-    { name: 'ANAMORPHIC_WGSL', code: postWgsl.ANAMORPHIC_WGSL, entry: '@fragment' },
+    { name: 'BLOOM_PREFILTER_WGSL', code: postWgsl.BLOOM_PREFILTER_WGSL, entry: '@compute' },
+    { name: 'BLOOM_DOWNSAMPLE_WGSL', code: postWgsl.BLOOM_DOWNSAMPLE_WGSL, entry: '@compute' },
+    { name: 'BLOOM_UPSAMPLE_WGSL', code: postWgsl.BLOOM_UPSAMPLE_WGSL, entry: '@compute' },
+    { name: 'ANAMORPHIC_WGSL', code: postWgsl.ANAMORPHIC_WGSL, entry: '@compute' },
     { name: 'COMPOSITE_WGSL', code: postWgsl.COMPOSITE_WGSL, entry: '@fragment' },
   ];
 
@@ -349,6 +349,17 @@ console.log('\n=== 5. WebGPU Codebase & WGSL Contract Verification ===');
     tidalBindings.length === 4 && tidalBindings.every((b, idx) => b === idx),
     'TIDAL_FIELD_COMPUTE_WGSL declares contiguous bindings 0..3 matching Renderer.js',
     `bindings=[${tidalBindings.join(',')}]`
+  );
+
+  const tidalRaw = fs.readFileSync(path.join(ROOT, 'src/shaders/tidal.wgsl'), 'utf8');
+  assert(
+    tidalRaw.trim() === tidalWgsl.TIDAL_FIELD_COMPUTE_WGSL.trim() &&
+      tidalRaw.includes('fn cs_init(') &&
+      tidalRaw.includes('fn main(') &&
+      !tidalRaw.includes('evalBezierStream') &&
+      !tidalRaw.includes('evalEquilibrium') &&
+      !/\btextureSample\s*\(/.test(tidalRaw),
+    'tidal.wgsl uses 2D GPU fluid advection (cs_init + main), zero analytic Bezier evalEquilibrium, and zero bare textureSample'
   );
 
   const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');

@@ -1,15 +1,33 @@
 use std::f64::consts::{PI, TAU};
-use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::{PulsarPipelines, SharedGpuAssets};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
     StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped, wrap_angle_delta,
 };
+
+const MAG_VOL_SIZE: u32 = 96;
+const PWN_PARTICLE_COUNT: u32 = 32_768;
+const PWN_GRID_X: u32 = 96;
+const PWN_GRID_Y: u32 = 32;
+const PWN_GRID_Z: u32 = 96;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PulsarMagBakeUniforms {
+    obl_twist_lc_dens: [f32; 4],
+    mag_half_pad: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PwnSimUniforms {
+    time_dt_spin_pwn: [f32; 4],
+    jet_lc_reset_pad: [f32; 4],
+}
 
 const DEG2RAD: f32 = std::f32::consts::PI / 180.0;
 
@@ -998,20 +1016,27 @@ pub struct PulsarSim {
     sim_time: f32,
     camera: PulsarCamera,
 
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipelines: PulsarPipelines,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    mag_bake_ubo: wgpu::Buffer,
+    mag_meta_ubo: wgpu::Buffer,
+    pwn_sim_ubo: wgpu::Buffer,
+    _mag_vol_tex: wgpu::Texture,
+    _pwn_vol_tex: wgpu::Texture,
+    _pwn_particles_buf: wgpu::Buffer,
+    _pwn_splat_buf: wgpu::Buffer,
+    mag_bake_bg: wgpu::BindGroup,
+    pwn_bg: wgpu::BindGroup,
+    extra_bg: wgpu::BindGroup,
+    last_mag_sig: Option<[f32; 4]>,
+    pwn_ready: bool,
 }
 
 impl PulsarSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::Pulsar,
-            "pulsar",
-            SimBglKind::Standard,
-            shaders::PULSAR,
-        );
+        let pipelines = assets.get_or_create_pulsar_pipelines();
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pulsar-ubo"),
             size: std::mem::size_of::<PulsarUniforms>() as u64,
@@ -1020,7 +1045,140 @@ impl PulsarSim {
         });
         let bind_group = assets.build_standard_bind_group("pulsar-bg", &ubo, None);
 
-        Self {
+        let mag_bake_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pulsar-mag-bake-ubo"),
+            size: std::mem::size_of::<PulsarMagBakeUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mag_meta_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pulsar-mag-meta-ubo"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pwn_sim_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pulsar-pwn-sim-ubo"),
+            size: std::mem::size_of::<PwnSimUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mag_vol_tex = assets.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pulsar-mag-vol-3d"),
+            size: wgpu::Extent3d {
+                width: MAG_VOL_SIZE,
+                height: MAG_VOL_SIZE,
+                depth_or_array_layers: MAG_VOL_SIZE,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let mag_vol_view = mag_vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let pwn_vol_tex = assets.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pulsar-pwn-vol-3d"),
+            size: wgpu::Extent3d {
+                width: PWN_GRID_X,
+                height: PWN_GRID_Y,
+                depth_or_array_layers: PWN_GRID_Z,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let pwn_vol_view = pwn_vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let pwn_particles_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pulsar-pwn-particles"),
+            size: (PWN_PARTICLE_COUNT * 32) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let pwn_splat_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pulsar-pwn-splat"),
+            size: (PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z * 8) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let mag_bake_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pulsar-mag-bake-bg"),
+            layout: &pipelines.mag_bake_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: mag_bake_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&assets.volume_noise_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_volume_repeat),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&mag_vol_view),
+                },
+            ],
+        });
+
+        let pwn_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pulsar-pwn-bg"),
+            layout: &pipelines.pwn_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pwn_sim_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pwn_particles_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: pwn_splat_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&pwn_vol_view),
+                },
+            ],
+        });
+
+        let extra_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pulsar-extra-bg"),
+            layout: &pipelines.extra_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: mag_meta_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&mag_vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&pwn_vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.s_mag_clamp),
+                },
+            ],
+        });
+
+        let mut sim = Self {
             active_preset: Some(0),
             lensing_mode: p.lensing_mode,
             compactness: p.compactness,
@@ -1049,10 +1207,83 @@ impl PulsarSim {
             auto_orbit: p.auto_orbit,
             sim_time: 0.0,
             camera: PulsarCamera::from_preset(p),
-            pipeline,
+            pipelines,
             ubo,
             bind_group,
+            mag_bake_ubo,
+            mag_meta_ubo,
+            pwn_sim_ubo,
+            _mag_vol_tex: mag_vol_tex,
+            _pwn_vol_tex: pwn_vol_tex,
+            _pwn_particles_buf: pwn_particles_buf,
+            _pwn_splat_buf: pwn_splat_buf,
+            mag_bake_bg,
+            pwn_bg,
+            extra_bg,
+            last_mag_sig: None,
+            pwn_ready: false,
+        };
+        sim.bootstrap_pwn(assets);
+        sim
+    }
+
+    fn bootstrap_pwn(&mut self, assets: &SharedGpuAssets) {
+        let tel = self.telemetry();
+        let u = PwnSimUniforms {
+            time_dt_spin_pwn: [0.0, 0.025, self.spin_visual_speed, self.pwn_visibility],
+            jet_lc_reset_pad: [
+                self.pwn_jet_power,
+                tel.r_light_cyl_vis as f32,
+                0.0,
+                PWN_PARTICLE_COUNT as f32,
+            ],
+        };
+        assets
+            .queue
+            .write_buffer(&self.pwn_sim_ubo, 0, bytemuck::bytes_of(&u));
+        let mut enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pulsar-pwn-boot"),
+            });
+        let wg_p = PWN_PARTICLE_COUNT.div_ceil(128);
+        let wg_c = (PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z).div_ceil(128);
+        {
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            p.set_pipeline(&self.pipelines.pwn_init_pipeline);
+            p.set_bind_group(0, &self.pwn_bg, &[]);
+            p.dispatch_workgroups(wg_p, 1, 1);
         }
+        for _ in 0..16 {
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            p.set_pipeline(&self.pipelines.pwn_step_pipeline);
+            p.set_bind_group(0, &self.pwn_bg, &[]);
+            p.dispatch_workgroups(wg_p, 1, 1);
+        }
+        {
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            p.set_pipeline(&self.pipelines.pwn_clear_pipeline);
+            p.set_bind_group(0, &self.pwn_bg, &[]);
+            p.dispatch_workgroups(wg_c, 1, 1);
+        }
+        {
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            p.set_pipeline(&self.pipelines.pwn_splat_pipeline);
+            p.set_bind_group(0, &self.pwn_bg, &[]);
+            p.dispatch_workgroups(wg_p, 1, 1);
+        }
+        {
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            p.set_pipeline(&self.pipelines.pwn_resolve_pipeline);
+            p.set_bind_group(0, &self.pwn_bg, &[]);
+            p.dispatch_workgroups(
+                PWN_GRID_X.div_ceil(4),
+                PWN_GRID_Y.div_ceil(4),
+                PWN_GRID_Z.div_ceil(4),
+            );
+        }
+        assets.queue.submit([enc.finish()]);
+        self.pwn_ready = true;
     }
 
     fn telemetry(&self) -> PulsarTelemetry {
@@ -1150,8 +1381,22 @@ impl Simulation for PulsarSim {
         SimId::Pulsar
     }
 
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
     fn post_tuning(&self) -> PostTuning {
         PostTuning::pulsar()
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::from_axes(
+            self.camera.pose.right,
+            self.camera.pose.up,
+            self.camera.pose.forward,
+            self.camera.pose.pos,
+            self.camera.fov,
+        ))
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1642,6 +1887,90 @@ impl Simulation for PulsarSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        let tel = self.telemetry();
+        let obl_rad = tel.obliquity_rad as f32;
+        let twist = self.twist_shear.max(0.0);
+        let r_lc_vis = (tel.r_light_cyl_vis as f32).max(1.5);
+        let p_dens = self.plasma_density.max(0.0);
+        let mag_half = (r_lc_vis * 1.45).max(7.5);
+        let mag_sig = [obl_rad, twist, r_lc_vis, p_dens];
+        if self
+            .last_mag_sig
+            .is_none_or(|prev| (0..4).any(|k| (prev[k] - mag_sig[k]).abs() > 1e-4))
+        {
+            let bake_u = PulsarMagBakeUniforms {
+                obl_twist_lc_dens: mag_sig,
+                mag_half_pad: [mag_half, 0.0, 0.0, 0.0],
+            };
+            assets
+                .queue
+                .write_buffer(&self.mag_bake_ubo, 0, bytemuck::bytes_of(&bake_u));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pulsar-mag-bake"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.mag_bake_pipeline);
+            pass.set_bind_group(0, &self.mag_bake_bg, &[]);
+            let wg = MAG_VOL_SIZE.div_ceil(4);
+            pass.dispatch_workgroups(wg, wg, wg);
+            self.last_mag_sig = Some(mag_sig);
+        }
+
+        if !self.paused {
+            let pwn_u = PwnSimUniforms {
+                time_dt_spin_pwn: [
+                    self.sim_time,
+                    0.018,
+                    self.spin_visual_speed.max(0.0),
+                    self.pwn_visibility.max(0.0),
+                ],
+                jet_lc_reset_pad: [
+                    self.pwn_jet_power.max(0.0),
+                    r_lc_vis,
+                    0.0,
+                    PWN_PARTICLE_COUNT as f32,
+                ],
+            };
+            assets
+                .queue
+                .write_buffer(&self.pwn_sim_ubo, 0, bytemuck::bytes_of(&pwn_u));
+            let wg_p = PWN_PARTICLE_COUNT.div_ceil(128);
+            let wg_c = (PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z).div_ceil(128);
+            {
+                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                p.set_pipeline(&self.pipelines.pwn_step_pipeline);
+                p.set_bind_group(0, &self.pwn_bg, &[]);
+                p.dispatch_workgroups(wg_p, 1, 1);
+            }
+            {
+                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                p.set_pipeline(&self.pipelines.pwn_clear_pipeline);
+                p.set_bind_group(0, &self.pwn_bg, &[]);
+                p.dispatch_workgroups(wg_c, 1, 1);
+            }
+            {
+                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                p.set_pipeline(&self.pipelines.pwn_splat_pipeline);
+                p.set_bind_group(0, &self.pwn_bg, &[]);
+                p.dispatch_workgroups(wg_p, 1, 1);
+            }
+            {
+                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                p.set_pipeline(&self.pipelines.pwn_resolve_pipeline);
+                p.set_bind_group(0, &self.pwn_bg, &[]);
+                p.dispatch_workgroups(
+                    PWN_GRID_X.div_ceil(4),
+                    PWN_GRID_Y.div_ceil(4),
+                    PWN_GRID_Z.div_ceil(4),
+                );
+            }
+        }
+
+        let meta = [mag_half, 9.5_f32, 2.4_f32, if self.pwn_ready { 1.0 } else { 0.0 }];
+        assets
+            .queue
+            .write_buffer(&self.mag_meta_ubo, 0, bytemuck::cast_slice(&meta));
+
         let is_progressive = self.paused && !self.camera.moved;
         let ubo_data = self.build_uniforms(
             render_width,
@@ -1653,13 +1982,26 @@ impl Simulation for PulsarSim {
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "pulsar-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bind_group,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pulsar-raytrace"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
             timestamp_writes,
-        );
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipelines.render_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &self.extra_bg, &[]);
+        pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
     }
 }

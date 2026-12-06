@@ -19,6 +19,7 @@ const CONTROL_SECTIONS = [
           { value: 0, label: 'Alcubierre' },
           { value: 1, label: 'Natário' },
           { value: 2, label: 'Lentz' },
+          { value: 3, label: 'Twin' },
         ],
       },
       {
@@ -109,6 +110,15 @@ const CONTROL_SECTIONS = [
         max: 2.5,
         step: 0.05,
         format: (v) => `${v.toFixed(2)}×`,
+      },
+      {
+        type: 'segmented',
+        key: 'energySliceOverlay',
+        label: '3D T₀₀ Slice',
+        options: [
+          { value: 0, label: 'Off' },
+          { value: 1, label: 'Equatorial T₀₀' },
+        ],
       },
     ],
   },
@@ -587,6 +597,7 @@ export function createHUD({
     hasHorizon,
     horizonAngleDeg,
     peakEnergyDensity,
+    energyIntegral,
     metricLabel,
     cameraMode,
     rendererName,
@@ -634,7 +645,20 @@ export function createHUD({
           ? '0.00e+0'
           : peakEnergyDensity.toExponential(2)
         : '--';
-      setTextIfChanged(drawerMetricMeta, textCache, 'metricMeta', `${label} · T00 ${t00Str}`);
+      const intStr =
+        Number.isFinite(energyIntegral?.negEnergy) && Math.abs(energyIntegral.negEnergy) > 1e-4
+          ? ` · ∫T₀₀⁻ ${energyIntegral.negEnergy.toFixed(1)}`
+          : '';
+      const hazStr =
+        Number.isFinite(energyIntegral?.peakHazard) && energyIntegral.peakHazard > 1e-3
+          ? ` · Blueshift ${energyIntegral.peakHazard.toFixed(2)}`
+          : '';
+      setTextIfChanged(
+        drawerMetricMeta,
+        textCache,
+        'metricMeta',
+        `${label} · T00 ${t00Str}${intStr}${hazStr}`
+      );
     }
 
     if (rendererName) {

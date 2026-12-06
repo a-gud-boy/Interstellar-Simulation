@@ -1,15 +1,27 @@
 use std::f32::consts::{PI, TAU};
-use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::renderer::adaptive_tiles::{ADAPTIVE_TILE_SIZE, AdaptiveTilePass};
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
+use crate::renderer::{BlackholePipelines, SharedGpuAssets};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
     StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped, wrap_angle_delta,
 };
+
+const MRI_RAD_SIZE: u32 = 96;
+const MRI_VERT_SIZE: u32 = 24;
+const MRI_PHI_SIZE: u32 = 96;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DiskSimUniforms {
+    spin_rplus_risco_router: [f32; 4],
+    turb_orbit_dt_time: [f32; 4],
+    dens_reset_pad: [f32; 4],
+}
 
 const DEG2RAD: f32 = PI / 180.0;
 
@@ -727,6 +739,7 @@ pub struct BlackholeSim {
     turbulence: f32,
     orbit_speed: f32,
     jet_intensity: f32,
+    polarization_mode: i32,
 
     exposure: f32,
     bloom_intensity: f32,
@@ -743,20 +756,25 @@ pub struct BlackholeSim {
 
     camera: OrbitCamera,
 
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipelines: BlackholePipelines,
+    adaptive_tiles: AdaptiveTilePass,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    disk_sim_ubo: wgpu::Buffer,
+    _mri_disk_tex: [wgpu::Texture; 2],
+    mri_disk_views: [wgpu::TextureView; 2],
+    disk_sim_bgs: [wgpu::BindGroup; 2],
+    mri_read_idx: usize,
+    mri_needs_init: bool,
+    last_mri_spin: f32,
+    last_mri_outer: f32,
 }
 
 impl BlackholeSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::Blackhole,
-            "blackhole",
-            SimBglKind::Standard,
-            shaders::BLACKHOLE,
-        );
+        let pipelines = assets.get_or_create_blackhole_pipelines();
+        let adaptive_tiles = AdaptiveTilePass::new(&assets.device, &assets.queue);
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blackhole-ubo"),
             size: std::mem::size_of::<BlackholeUniforms>() as u64,
@@ -765,7 +783,94 @@ impl BlackholeSim {
         });
         let bind_group = assets.build_standard_bind_group("blackhole-bg", &ubo, None);
 
-        Self {
+        let disk_sim_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bh-disk-sim-ubo"),
+            size: std::mem::size_of::<DiskSimUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let make_mri_tex = |label: &str| {
+            assets.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: MRI_RAD_SIZE,
+                    height: MRI_VERT_SIZE,
+                    depth_or_array_layers: MRI_PHI_SIZE,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let tex_a = make_mri_tex("bh-mri-disk-a");
+        let tex_b = make_mri_tex("bh-mri-disk-b");
+        let view_a = tex_a.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_b = tex_b.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg_a = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bh-disk-sim-bg-0"),
+            layout: &pipelines.disk_sim_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: disk_sim_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.s_disk_wrap),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&assets.volume_noise_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_volume_repeat),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&view_b),
+                },
+            ],
+        });
+        let bg_b = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bh-disk-sim-bg-1"),
+            layout: &pipelines.disk_sim_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: disk_sim_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view_b),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.s_disk_wrap),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&assets.volume_noise_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_volume_repeat),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&view_a),
+                },
+            ],
+        });
+
+        let mut sim = Self {
             active_preset: Some(0),
             spin: p.spin,
             rel_mode: p.rel_mode,
@@ -777,6 +882,7 @@ impl BlackholeSim {
             turbulence: p.turbulence,
             orbit_speed: p.orbit_speed,
             jet_intensity: p.jet_intensity,
+            polarization_mode: 0,
             exposure: p.exposure,
             bloom_intensity: p.bloom,
             anamorphic_intensity: p.anamorphic,
@@ -789,10 +895,72 @@ impl BlackholeSim {
             auto_orbit: true,
             sim_time: 0.0,
             camera: OrbitCamera::from_preset(p),
-            pipeline,
+            pipelines,
+            adaptive_tiles,
             ubo,
             bind_group,
+            disk_sim_ubo,
+            _mri_disk_tex: [tex_a, tex_b],
+            mri_disk_views: [view_a, view_b],
+            disk_sim_bgs: [bg_a, bg_b],
+            mri_read_idx: 0,
+            mri_needs_init: true,
+            last_mri_spin: p.spin,
+            last_mri_outer: p.disk_outer_radius,
+        };
+        sim.bootstrap_mri_disk(assets);
+        sim
+    }
+
+    fn build_disk_sim_uniforms(&self, dt: f32, reset: bool) -> DiskSimUniforms {
+        let a = self.spin.clamp(0.0, 0.998);
+        let a2 = a * a;
+        let r_plus = 1.0 + (1.0 - a2).max(1e-6).sqrt();
+        let c1 = (1.0 - a2).max(1e-7).cbrt();
+        let c2 = (1.0 + a).cbrt() + (1.0 - a).max(1e-7).cbrt();
+        let z1 = 1.0 + c1 * c2;
+        let z2 = (3.0 * a2 + z1 * z1).sqrt();
+        let r_isco = 3.0 + z2 - ((3.0 - z1) * (3.0 + z1 + 2.0 * z2)).max(0.0).sqrt();
+        let r_outer = self.disk_outer_radius.max(r_plus + 4.0);
+        DiskSimUniforms {
+            spin_rplus_risco_router: [a, r_plus, r_isco, r_outer],
+            turb_orbit_dt_time: [self.turbulence, self.orbit_speed, dt, self.sim_time],
+            dens_reset_pad: [self.disk_density, if reset { 1.0 } else { 0.0 }, 0.0, 0.0],
         }
+    }
+
+    fn bootstrap_mri_disk(&mut self, assets: &SharedGpuAssets) {
+        let init_u = self.build_disk_sim_uniforms(0.016, true);
+        assets
+            .queue
+            .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&init_u));
+        let mut enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bh-mri-init-enc"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bh-mri-init"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.disk_init_pipeline);
+            pass.set_bind_group(0, &self.disk_sim_bgs[0], &[]);
+            pass.dispatch_workgroups(
+                MRI_RAD_SIZE.div_ceil(4),
+                MRI_VERT_SIZE.div_ceil(4),
+                MRI_PHI_SIZE.div_ceil(4),
+            );
+        }
+        assets.queue.submit([enc.finish()]);
+        self.mri_read_idx = 1;
+        self.mri_needs_init = false;
+        self.last_mri_spin = self.spin;
+        self.last_mri_outer = self.disk_outer_radius;
+    }
+
+    pub fn adaptive_tiles(&self) -> &AdaptiveTilePass {
+        &self.adaptive_tiles
     }
 
     fn build_uniforms(
@@ -928,7 +1096,12 @@ impl BlackholeSim {
                 self.sky_rot[0],
                 self.sky_rot[1],
             ],
-            modes_pad: [frame_index as i32, self.sky_mode, self.quality, 0],
+            modes_pad: [
+                frame_index as i32,
+                self.sky_mode,
+                self.quality,
+                self.polarization_mode,
+            ],
             zamo_e0: e0,
             zamo_e1: e1,
             zamo_e2: e2,
@@ -956,6 +1129,22 @@ impl BlackholeSim {
 impl Simulation for BlackholeSim {
     fn id(&self) -> SimId {
         SimId::Blackhole
+    }
+
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
+    fn requires_scene_storage(&self) -> bool {
+        true
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::from_basis9(
+            self.camera.basis,
+            self.camera.pos,
+            self.camera.fov,
+        ))
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1124,6 +1313,17 @@ impl Simulation for BlackholeSim {
                             hints: None,
                         },
                     },
+                    ControlItem {
+                        key: "polarizationMode",
+                        label: "Synchrotron Polarization (EHT)",
+                        kind: ControlKind::Select {
+                            options: &[
+                                (0, "Off (Thermal Continuum)"),
+                                (1, "B-Field Ticks Overlay"),
+                                (2, "Stokes EVPA + B-Ticks"),
+                            ],
+                        },
+                    },
                 ],
             },
             ControlSection {
@@ -1258,6 +1458,7 @@ impl Simulation for BlackholeSim {
 
     fn get_i32(&self, key: &str) -> i32 {
         match key {
+            "polarizationMode" => self.polarization_mode,
             "skyMode" => self.sky_mode,
             "quality" => self.quality,
             "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
@@ -1267,6 +1468,7 @@ impl Simulation for BlackholeSim {
 
     fn set_i32(&mut self, key: &str, val: i32) -> bool {
         match key {
+            "polarizationMode" => self.polarization_mode = val.clamp(0, 2),
             "skyMode" => self.sky_mode = val,
             "quality" => self.quality = val,
             "resolutionScale" => self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0),
@@ -1403,6 +1605,31 @@ impl Simulation for BlackholeSim {
         self.bind_group = assets.build_standard_bind_group("blackhole-bg", &self.ubo, None);
     }
 
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        _dt: f32,
+        _hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.encode_blackhole_compute(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            profiler,
+        );
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1414,20 +1641,144 @@ impl Simulation for BlackholeSim {
         jitter: [f32; 2],
         _dt: f32,
         _hard_reset: bool,
-        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        _timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        self.encode_blackhole_compute(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            None,
+        );
+    }
+}
+
+impl BlackholeSim {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_blackhole_compute(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        mut profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.adaptive_tiles
+            .ensure_size(&assets.device, &assets.queue, render_width, render_height);
+
+        let param_changed = self.mri_needs_init
+            || (self.spin - self.last_mri_spin).abs() > 0.02
+            || (self.disk_outer_radius - self.last_mri_outer).abs() > 0.25;
+        if param_changed {
+            let init_u = self.build_disk_sim_uniforms(0.016, true);
+            assets
+                .queue
+                .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&init_u));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bh-mri-reinit"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.disk_init_pipeline);
+            pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
+            pass.dispatch_workgroups(
+                MRI_RAD_SIZE.div_ceil(4),
+                MRI_VERT_SIZE.div_ceil(4),
+                MRI_PHI_SIZE.div_ceil(4),
+            );
+            self.mri_read_idx ^= 1;
+            self.mri_needs_init = false;
+            self.last_mri_spin = self.spin;
+            self.last_mri_outer = self.disk_outer_radius;
+        } else if !self.paused {
+            let step_u = self.build_disk_sim_uniforms(0.016, false);
+            assets
+                .queue
+                .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&step_u));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bh-mri-step"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.disk_step_pipeline);
+            pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
+            pass.dispatch_workgroups(
+                MRI_RAD_SIZE.div_ceil(4),
+                MRI_VERT_SIZE.div_ceil(4),
+                MRI_PHI_SIZE.div_ceil(4),
+            );
+            self.mri_read_idx ^= 1;
+        }
+
         let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "blackhole-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bind_group,
-            timestamp_writes,
-        );
+
+        let g2_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blackhole-g2-bg"),
+            layout: &self.pipelines.group2_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.adaptive_tiles.tile_worklist_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.mri_disk_views[self.mri_read_idx]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.pipelines.s_disk_wrap),
+                },
+            ],
+        });
+
+        let wg_x = render_width.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
+        let wg_y = render_height.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
+
+        {
+            let ts = profiler
+                .as_deref_mut()
+                .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("blackhole-primary"),
+                timestamp_writes: ts,
+            });
+            pass.set_pipeline(&self.pipelines.primary_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
+            pass.set_bind_group(2, &g2_bg, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        let ts_classify = profiler
+            .as_deref_mut()
+            .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+        self.adaptive_tiles
+            .encode_classify(&assets.device, encoder, scene_view, ts_classify);
+
+        {
+            let ts_refine =
+                profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("blackhole-refine"),
+                timestamp_writes: ts_refine,
+            });
+            pass.set_pipeline(&self.pipelines.refine_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
+            pass.set_bind_group(2, &g2_bg, &[]);
+            pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
+        }
     }
 }
 

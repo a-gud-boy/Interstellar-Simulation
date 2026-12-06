@@ -558,3 +558,95 @@ pub(crate) fn draw_recording_pill(
             );
         });
 }
+
+pub(crate) fn draw_cinema_capture_pill(
+    ctx: &Context,
+    hud: &HudState,
+    theme: &SimTheme,
+    screen_size: Vec2,
+    glass_tex_id: Option<TextureId>,
+    actions: &mut Vec<HudAction>,
+) {
+    if !hud.cinema_capture_active {
+        return;
+    }
+    Area::new(Id::unique("hud_cinema_capture_pill"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, HUD_PAD + 4.0))
+        .order(Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = ui.scope(|ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                4.0,
+                                theme.accent_bright,
+                            );
+                            let txt = format!(
+                                "CINEMA {}/{} · rgba32float",
+                                hud.cinema_capture_samples, hud.cinema_capture_target
+                            );
+                            ui.label(tracked_job(
+                                &txt,
+                                FontId::monospace(11.2),
+                                theme.accent_bright,
+                                0.0,
+                            ));
+                            ui.add_space(6.0);
+                            let cancel_g = ui.painter().layout_job(tracked_job(
+                                "Cancel",
+                                FontId::new(10.5, semibold_family()),
+                                theme.accent_bright,
+                                0.0,
+                            ));
+                            let (c_rect, c_resp) = ui.allocate_exact_size(
+                                Vec2::new(cancel_g.size().x + 14.0, 20.0),
+                                Sense::click(),
+                            );
+                            if c_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect(
+                                c_rect,
+                                CornerRadius::same(2),
+                                theme.accent_soft,
+                                Stroke::new(1.0, theme.accent_border),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    c_rect.center().x - cancel_g.size().x * 0.5,
+                                    c_rect.center().y - cancel_g.size().y * 0.5,
+                                ),
+                                cancel_g,
+                                theme.accent_bright,
+                            );
+                            if c_resp.clicked() {
+                                actions.push(HudAction::ToggleCinemaCapture);
+                            }
+                        });
+                        ui.add_space(5.0);
+                    });
+                    ui.add_space(10.0);
+                });
+            });
+            ui.painter().set(
+                bg_slot,
+                build_glass_shapes(
+                    inner.response.rect,
+                    3.0,
+                    screen_size,
+                    glass_tex_id,
+                    theme.glass_bg_elevated,
+                    theme.accent_border,
+                ),
+            );
+        });
+}

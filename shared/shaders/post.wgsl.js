@@ -2,6 +2,18 @@
 
 import { resolvePostOpticsProfile } from './postConfig.js';
 
+const SHADER_F16_ALIAS_BLOCK_F32 =
+  '// @shader-f16-aliases\nalias Half = f32;\nalias Half3 = vec3<f32>;\nalias Half4 = vec4<f32>;';
+const SHADER_F16_ALIAS_BLOCK_F16 =
+  'enable f16;\n// @shader-f16-aliases (f16)\nalias Half = f16;\nalias Half3 = vec3<f16>;\nalias Half4 = vec4<f16>;';
+
+export const SHADER_F16_POST_KEYS = Object.freeze([
+  'BLOOM_PREFILTER_WGSL',
+  'BLOOM_DOWNSAMPLE_WGSL',
+  'BLOOM_UPSAMPLE_WGSL',
+  'ANAMORPHIC_WGSL',
+]);
+
 export const TAA_WGSL = /* wgsl */ `
 struct VSOut {
   @builtin(position) pos: vec4f,
@@ -30,8 +42,19 @@ fn sanitizeVec3Zero(v: vec3f) -> vec3f {
   );
 }
 
-// x=texelX, y=texelY, z=blendFactor, w=progressiveFlag (0.0 or 1.0)
-@group(0) @binding(0) var<uniform> u: vec4f;
+// 80-byte (5 * vec4f) uniform buffer for motion-vector reprojected TAA
+struct TaaUniforms {
+  // x=texelX, y=texelY, z=blendFactor, w=progressiveFlag (0.0 or 1.0)
+  texel_blend_prog : vec4f,
+  // x=aspect (w/h), y=tanHalfFovCur, z=invTanHalfFovPrev, w=reprojEnabled (0.0 or 1.0)
+  reproj_params    : vec4f,
+  // Columns 0..2 of M = B_prev^T * B_cur; .w stores u_delta = (B_prev^T * (P_cur - P_prev)) / focusDist
+  reproj_col0_dx   : vec4f,
+  reproj_col1_dy   : vec4f,
+  reproj_col2_dz   : vec4f,
+};
+
+@group(0) @binding(0) var<uniform> u: TaaUniforms;
 @group(0) @binding(1) var uCurrentTex: texture_2d<f32>;
 @group(0) @binding(2) var uHistoryTex: texture_2d<f32>;
 @group(0) @binding(3) var sLinear: sampler;
@@ -77,11 +100,69 @@ fn clipToAabb(history: vec3f, boxMin: vec3f, boxMax: vec3f) -> vec3f {
   return history;
 }
 
+fn projectPrevRay(v: vec3f, invAspect: f32, invTanHalfFovPrev: f32) -> vec3f {
+  if (v.z <= 1e-4) {
+    return vec3f(-1.0, -1.0, 0.0);
+  }
+  let invZ = 1.0 / v.z;
+  let prevNdcX = (v.x * invZ) * invTanHalfFovPrev * invAspect;
+  let prevNdcY = (v.y * invZ) * invTanHalfFovPrev;
+  let prevUv = vec2f(prevNdcX * 0.5 + 0.5, 0.5 - prevNdcY * 0.5);
+  let inBounds =
+    !isBadFloat(prevUv.x) &&
+    !isBadFloat(prevUv.y) &&
+    prevUv.x >= 0.0 &&
+    prevUv.x <= 1.0 &&
+    prevUv.y >= 0.0 &&
+    prevUv.y <= 1.0;
+  return vec3f(prevUv, select(0.0, 1.0, inBounds));
+}
+
+fn sampleHistoryComp(uv: vec2f) -> vec3f {
+  return compressHdr(sanitizeHdr(textureSampleLevel(uHistoryTex, sLinear, uv, 0.0).rgb));
+}
+
+fn sampleHistoryCatmullRomComp(uv: vec2f, texelSize: vec2f) -> vec3f {
+  let texSize = 1.0 / max(texelSize, vec2f(1e-6));
+  let samplePos = uv * texSize;
+  let tc1 = floor(samplePos - 0.5) + 0.5;
+  let f = samplePos - tc1;
+  let f2 = f * f;
+  let f3 = f2 * f;
+
+  let w0 = f2 - 0.5 * (f3 + f);
+  let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+  let w3 = 0.5 * (f3 - f2);
+  let w2 = 1.0 - w0 - w1 - w3;
+
+  let w12 = w1 + w2;
+  let offset12 = w2 / max(w12, vec2f(1e-5));
+
+  let tc0 = clamp((tc1 - 1.0) * texelSize, vec2f(0.0), vec2f(1.0));
+  let tc3 = clamp((tc1 + 2.0) * texelSize, vec2f(0.0), vec2f(1.0));
+  let tc12 = clamp((tc1 + offset12) * texelSize, vec2f(0.0), vec2f(1.0));
+
+  let wt0 = w12.x * w0.y;
+  let wt1 = w0.x * w12.y;
+  let wt2 = w12.x * w12.y;
+  let wt3 = w3.x * w12.y;
+  let wt4 = w12.x * w3.y;
+
+  let accum =
+    sampleHistoryComp(vec2f(tc12.x, tc0.y)) * wt0 +
+    sampleHistoryComp(vec2f(tc0.x, tc12.y)) * wt1 +
+    sampleHistoryComp(tc12) * wt2 +
+    sampleHistoryComp(vec2f(tc3.x, tc12.y)) * wt3 +
+    sampleHistoryComp(vec2f(tc12.x, tc3.y)) * wt4;
+  let wtSum = max(wt0 + wt1 + wt2 + wt3 + wt4, 1e-5);
+  return clamp(accum / wtSum, vec3f(0.0), vec3f(0.99995));
+}
+
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4f {
-  let texelSize = u.xy;
-  let blendFactor = u.z;
-  let progressive = u.w > 0.5;
+  let texelSize = u.texel_blend_prog.xy;
+  let blendFactor = u.texel_blend_prog.z;
+  let progressive = u.texel_blend_prog.w > 0.5;
 
   let current = sanitizeHdr(textureSampleLevel(uCurrentTex, sLinear, in.uv, 0.0).rgb);
 
@@ -89,9 +170,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     return vec4f(current, 1.0);
   }
 
-  let history = sanitizeHdr(textureSampleLevel(uHistoryTex, sLinear, in.uv, 0.0).rgb);
-
   if (progressive) {
+    let history = sanitizeHdr(textureSampleLevel(uHistoryTex, sLinear, in.uv, 0.0).rgb);
     let accum = mix(history, current, clamp(blendFactor, 0.0, 1.0));
     return vec4f(sanitizeHdr(accum), 1.0);
   }
@@ -99,6 +179,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var m1 = vec3f(0.0);
   var m2 = vec3f(0.0);
   let curComp = compressHdr(current);
+  let curYcc = rgbToYCoCg(curComp);
 
   for (var dy: i32 = -1; dy <= 1; dy++) {
     for (var dx: i32 = -1; dx <= 1; dx++) {
@@ -120,35 +201,102 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let variance = max(vec3f(0.0), m2 / 9.0 - mean * mean);
   let stddev = sqrt(variance);
 
-  const GAMMA : f32 = 1.25;
-  let boxMin = mean - GAMMA * stddev;
-  let boxMax = mean + GAMMA * stddev;
+  var velPx : f32 = 0.0;
+  var histComp : vec3f;
 
-  let histYcc = rgbToYCoCg(compressHdr(history));
+  if (u.reproj_params.w > 0.5) {
+    let aspect = max(u.reproj_params.x, 1e-5);
+    let invAspect = 1.0 / aspect;
+    let tanHalfFovCur = u.reproj_params.y;
+    let invTanHalfFovPrev = u.reproj_params.z;
+
+    let ndc = vec2f(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    let localRay = vec3f(ndc.x * aspect * tanHalfFovCur, ndc.y * tanHalfFovCur, 1.0);
+    let vInf =
+      u.reproj_col0_dx.xyz * localRay.x +
+      u.reproj_col1_dy.xyz * localRay.y +
+      u.reproj_col2_dz.xyz * localRay.z;
+    let uDelta = vec3f(u.reproj_col0_dx.w, u.reproj_col1_dy.w, u.reproj_col2_dz.w);
+    let hasTranslation = dot(uDelta, uDelta) > 1e-10;
+
+    let projInf = projectPrevRay(vInf, invAspect, invTanHalfFovPrev);
+    var chosenUv : vec2f;
+    var reusedBilinear = false;
+    var quickHist = vec3f(0.0);
+
+    if (!hasTranslation) {
+      if (projInf.z < 0.5) {
+        return vec4f(current, 1.0);
+      }
+      chosenUv = projInf.xy;
+    } else {
+      let projFocus = projectPrevRay(vInf + uDelta, invAspect, invTanHalfFovPrev);
+      let validInf = projInf.z >= 0.5;
+      let validFoc = projFocus.z >= 0.5;
+      if (!validInf && !validFoc) {
+        return vec4f(current, 1.0);
+      } else if (validInf && !validFoc) {
+        chosenUv = projInf.xy;
+      } else if (!validInf && validFoc) {
+        chosenUv = projFocus.xy;
+      } else {
+        let hInfComp = sampleHistoryComp(projInf.xy);
+        let hFocComp = sampleHistoryComp(projFocus.xy);
+        let dInf = length(rgbToYCoCg(hInfComp) - curYcc);
+        let dFoc = length(rgbToYCoCg(hFocComp) - curYcc);
+        if (dInf + 0.002 < dFoc) {
+          chosenUv = projInf.xy;
+          quickHist = hInfComp;
+        } else {
+          chosenUv = projFocus.xy;
+          quickHist = hFocComp;
+        }
+        reusedBilinear = true;
+      }
+    }
+
+    velPx = length((in.uv - chosenUv) / max(texelSize, vec2f(1e-6)));
+    if (velPx < 0.01) {
+      if (reusedBilinear) {
+        histComp = quickHist;
+      } else {
+        histComp = sampleHistoryComp(chosenUv);
+      }
+    } else {
+      histComp = sampleHistoryCatmullRomComp(chosenUv, texelSize);
+    }
+  } else {
+    histComp = sampleHistoryComp(in.uv);
+  }
+
+  let velNorm = clamp(velPx / 12.0, 0.0, 1.0);
+  let gamma = mix(1.25, 0.75, velNorm);
+  let boxMin = mean - gamma * stddev;
+  let boxMax = mean + gamma * stddev;
+
+  let histYcc = rgbToYCoCg(histComp);
   let clippedHistYcc = clipToAabb(histYcc, boxMin, boxMax);
   let clippedHistComp = yCoCgToRgb(clippedHistYcc);
 
-  let blendedComp = mix(clippedHistComp, curComp, clamp(blendFactor, 0.02, 1.0));
+  let extents = max(gamma * stddev, vec3f(0.012));
+  let clipDist = length((histYcc - clippedHistYcc) / extents);
+  let disocc = smoothstep(0.35, 2.5, clipDist) * smoothstep(0.25, 2.0, velPx);
+
+  let baseBlend = clamp(blendFactor, 0.02, 1.0);
+  let velBlend = mix(baseBlend, max(baseBlend, 0.42), velNorm * 0.65);
+  let effBlend = mix(velBlend, 0.92, disocc);
+
+  let blendedComp = mix(clippedHistComp, curComp, clamp(effBlend, 0.02, 1.0));
   let result = sanitizeHdr(expandHdr(blendedComp));
   return vec4f(result, 1.0);
 }
 `;
 export const BLOOM_PREFILTER_WGSL = /* wgsl */ `
-struct VSOut {
-  @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
-};
+// @shader-f16-aliases
+alias Half = f32;
+alias Half3 = vec3<f32>;
+alias Half4 = vec4<f32>;
 
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
-  // Single oversized triangle covering NDC [-1, 1]^2 with uv in [0, 1]^2 (top-left origin)
-  let x = f32((vid & 1u) << 2u) - 1.0;
-  let y = f32((vid & 2u) << 1u) - 1.0;
-  var out: VSOut;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
-  return out;
-}
 fn isBadFloat(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
 }
@@ -169,185 +317,238 @@ struct BloomPrefilterUniforms {
 @group(0) @binding(0) var<uniform> u: BloomPrefilterUniforms;
 @group(0) @binding(1) var uSrcTex: texture_2d<f32>;
 @group(0) @binding(2) var sLinear: sampler;
+@group(0) @binding(3) var uDstTex: texture_storage_2d<rgba16float, write>;
 
-fn sanitizeSample(c: vec3f) -> vec3f {
-  return clamp(sanitizeVec3Zero(c), vec3f(0.0), vec3f(u.clampMax_pad.x));
+var<workgroup> sTile: array<Half4, 256>;
+
+fn sanitizeSample(c: vec3f) -> Half3 {
+  return Half3(clamp(sanitizeVec3Zero(c), vec3f(0.0), vec3f(u.clampMax_pad.x)));
 }
 
-fn luminance(c: vec3f) -> f32 {
-  return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+fn luminance(c: Half3) -> Half {
+  return dot(c, Half3(0.2126, 0.7152, 0.0722));
 }
 
-fn softKneeThreshold(color: vec3f) -> vec3f {
-  let thresh = u.texelSize_thresh_knee.z;
-  let kneeFrac = u.texelSize_thresh_knee.w;
+fn softKneeThreshold(color: Half3) -> Half3 {
+  let thresh = Half(u.texelSize_thresh_knee.z);
+  let kneeFrac = Half(u.texelSize_thresh_knee.w);
   let br = max(color.r, max(color.g, color.b));
-  let knee = max(thresh * kneeFrac, 1e-4);
-  let soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
-  let softTerm = (soft * soft) / (4.0 * knee + 1e-5);
-  let contrib = max(softTerm, br - thresh) / max(br, 1e-5);
-  return color * max(contrib, 0.0);
+  let knee = max(thresh * kneeFrac, Half(1e-4));
+  let soft = clamp(br - thresh + knee, Half(0.0), Half(2.0) * knee);
+  let softTerm = (soft * soft) / (Half(4.0) * knee + Half(1e-4));
+  let contrib = max(softTerm, br - thresh) / max(br, Half(1e-4));
+  return color * max(contrib, Half(0.0));
 }
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4f {
-  let o = 0.5 * u.texelSize_thresh_knee.xy;
-  let c0 = softKneeThreshold(sanitizeSample(textureSampleLevel(uSrcTex, sLinear, in.uv + vec2f(-o.x, -o.y), 0.0).rgb));
-  let c1 = softKneeThreshold(sanitizeSample(textureSampleLevel(uSrcTex, sLinear, in.uv + vec2f( o.x, -o.y), 0.0).rgb));
-  let c2 = softKneeThreshold(sanitizeSample(textureSampleLevel(uSrcTex, sLinear, in.uv + vec2f(-o.x,  o.y), 0.0).rgb));
-  let c3 = softKneeThreshold(sanitizeSample(textureSampleLevel(uSrcTex, sLinear, in.uv + vec2f( o.x,  o.y), 0.0).rgb));
+@compute @workgroup_size(16, 16, 1)
+fn cs_main(
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
+  let dstDims = textureDimensions(uDstTex);
+  let outCoord = wid.xy * vec2u(8u) + (lid.xy >> vec2u(1u));
+  let baseUv = (vec2f(outCoord) + vec2f(0.5)) / vec2f(dstDims);
+  let offset = (vec2f(f32(lid.x & 1u), f32(lid.y & 1u)) - vec2f(0.5)) * u.texelSize_thresh_knee.xy;
+  let sampleUv = clamp(baseUv + offset, vec2f(0.0), vec2f(1.0));
 
-  let w0 = 1.0 / (1.0 + luminance(c0));
-  let w1 = 1.0 / (1.0 + luminance(c1));
-  let w2 = 1.0 / (1.0 + luminance(c2));
-  let w3 = 1.0 / (1.0 + luminance(c3));
+  let c = softKneeThreshold(sanitizeSample(textureSampleLevel(uSrcTex, sLinear, sampleUv, 0.0).rgb));
+  let w = Half(1.0) / (Half(1.0) + luminance(c));
+  sTile[lid.y * 16u + lid.x] = Half4(c * w, w);
 
-  let result = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
-  return vec4f(max(result, vec3f(0.0)), 1.0);
+  workgroupBarrier();
+
+  if ((lid.x & 1u) == 0u && (lid.y & 1u) == 0u && outCoord.x < dstDims.x && outCoord.y < dstDims.y) {
+    let idx = lid.y * 16u + lid.x;
+    let sum = sTile[idx] + sTile[idx + 1u] + sTile[idx + 16u] + sTile[idx + 17u];
+    let result = sum.rgb / max(sum.a, Half(1e-4));
+    textureStore(uDstTex, outCoord, vec4f(vec3f(max(result, Half3(0.0))), 1.0));
+  }
 }
 `;
 export const BLOOM_DOWNSAMPLE_WGSL = /* wgsl */ `
-struct VSOut {
-  @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
-  // Single oversized triangle covering NDC [-1, 1]^2 with uv in [0, 1]^2 (top-left origin)
-  let x = f32((vid & 1u) << 2u) - 1.0;
-  let y = f32((vid & 2u) << 1u) - 1.0;
-  var out: VSOut;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
-  return out;
-}
+// @shader-f16-aliases
+alias Half = f32;
+alias Half3 = vec3<f32>;
+alias Half4 = vec4<f32>;
 
 // xy=texelSize, z=useKaris (0.0 or 1.0), w=0.0
 @group(0) @binding(0) var<uniform> u: vec4f;
 @group(0) @binding(1) var uSrcTex: texture_2d<f32>;
 @group(0) @binding(2) var sLinear: sampler;
+@group(0) @binding(3) var uDstTex: texture_storage_2d<rgba16float, write>;
 
-fn luminance(c: vec3f) -> f32 {
-  return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+var<workgroup> sEven: array<Half3, 100>;
+var<workgroup> sOdd: array<Half3, 81>;
+
+fn luminance(c: Half3) -> Half {
+  return dot(c, Half3(0.2126, 0.7152, 0.0722));
 }
 
-fn karisWeight(c: vec3f) -> f32 {
-  return 1.0 / (1.0 + luminance(max(c, vec3f(0.0))));
+fn karisWeight(c: Half3) -> Half {
+  return Half(1.0) / (Half(1.0) + luminance(max(c, Half3(0.0))));
 }
 
-fn sampleSafe(baseUv: vec2f, offset: vec2f, texelSize: vec2f) -> vec3f {
-  let uv = clamp(baseUv + offset * texelSize, vec2f(0.0), vec2f(1.0));
-  return textureSampleLevel(uSrcTex, sLinear, uv, 0.0).rgb;
-}
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(global_invocation_id) gid: vec3u
+) {
+  let dstDims = textureDimensions(uDstTex);
+  let invDst = 1.0 / vec2f(dstDims);
+  let wgOrigin = vec2f(wid.xy * vec2u(8u));
+  let flatIdx = lid.y * 8u + lid.x;
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4f {
-  let ts = u.xy;
-
-  let a = sampleSafe(in.uv, vec2f(-2.0,  2.0), ts);
-  let b = sampleSafe(in.uv, vec2f( 0.0,  2.0), ts);
-  let c = sampleSafe(in.uv, vec2f( 2.0,  2.0), ts);
-
-  let d = sampleSafe(in.uv, vec2f(-2.0,  0.0), ts);
-  let e = sampleSafe(in.uv, vec2f( 0.0,  0.0), ts);
-  let f = sampleSafe(in.uv, vec2f( 2.0,  0.0), ts);
-
-  let g = sampleSafe(in.uv, vec2f(-2.0, -2.0), ts);
-  let h = sampleSafe(in.uv, vec2f( 0.0, -2.0), ts);
-  let i = sampleSafe(in.uv, vec2f( 2.0, -2.0), ts);
-
-  let j = sampleSafe(in.uv, vec2f(-1.0,  1.0), ts);
-  let k = sampleSafe(in.uv, vec2f( 1.0,  1.0), ts);
-  let l = sampleSafe(in.uv, vec2f(-1.0, -1.0), ts);
-  let m = sampleSafe(in.uv, vec2f( 1.0, -1.0), ts);
-
-  let g0 = 0.25 * (j + k + l + m);
-  let g1 = 0.25 * (a + b + d + e);
-  let g2 = 0.25 * (b + c + e + f);
-  let g3 = 0.25 * (d + e + g + h);
-  let g4 = 0.25 * (e + f + h + i);
-
-  var color: vec3f;
-  if (u.z > 0.5) {
-    let w0 = 0.500 * karisWeight(g0);
-    let w1 = 0.125 * karisWeight(g1);
-    let w2 = 0.125 * karisWeight(g2);
-    let w3 = 0.125 * karisWeight(g3);
-    let w4 = 0.125 * karisWeight(g4);
-    color = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
-  } else {
-    color = g0 * 0.500 + (g1 + g2 + g3 + g4) * 0.125;
+  for (var idx = flatIdx; idx < 100u; idx += 64u) {
+    let ex = idx % 10u;
+    let ey = idx / 10u;
+    let uv = clamp((wgOrigin + vec2f(f32(ex) - 0.5, f32(ey) - 0.5)) * invDst, vec2f(0.0), vec2f(1.0));
+    sEven[idx] = Half3(textureSampleLevel(uSrcTex, sLinear, uv, 0.0).rgb);
   }
 
-  return vec4f(max(color, vec3f(0.0)), 1.0);
+  for (var idx = flatIdx; idx < 81u; idx += 64u) {
+    let ox = idx % 9u;
+    let oy = idx / 9u;
+    let uv = clamp((wgOrigin + vec2f(f32(ox), f32(oy))) * invDst, vec2f(0.0), vec2f(1.0));
+    sOdd[idx] = Half3(textureSampleLevel(uSrcTex, sLinear, uv, 0.0).rgb);
+  }
+
+  workgroupBarrier();
+
+  if (gid.x < dstDims.x && gid.y < dstDims.y) {
+    let r0 = lid.y * 10u + lid.x;
+    let r1 = (lid.y + 1u) * 10u + lid.x;
+    let r2 = (lid.y + 2u) * 10u + lid.x;
+
+    let g = sEven[r0];
+    let h = sEven[r0 + 1u];
+    let i = sEven[r0 + 2u];
+
+    let d = sEven[r1];
+    let e = sEven[r1 + 1u];
+    let f = sEven[r1 + 2u];
+
+    let a = sEven[r2];
+    let b = sEven[r2 + 1u];
+    let c = sEven[r2 + 2u];
+
+    let o0 = lid.y * 9u + lid.x;
+    let o1 = (lid.y + 1u) * 9u + lid.x;
+    let l = sOdd[o0];
+    let m = sOdd[o0 + 1u];
+    let j = sOdd[o1];
+    let k = sOdd[o1 + 1u];
+
+    let g0 = Half(0.25) * (j + k + l + m);
+    let g1 = Half(0.25) * (a + b + d + e);
+    let g2 = Half(0.25) * (b + c + e + f);
+    let g3 = Half(0.25) * (d + e + g + h);
+    let g4 = Half(0.25) * (e + f + h + i);
+
+    var color: Half3;
+    if (u.z > 0.5) {
+      let w0 = Half(0.500) * karisWeight(g0);
+      let w1 = Half(0.125) * karisWeight(g1);
+      let w2 = Half(0.125) * karisWeight(g2);
+      let w3 = Half(0.125) * karisWeight(g3);
+      let w4 = Half(0.125) * karisWeight(g4);
+      color = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, Half(1e-4));
+    } else {
+      color = g0 * Half(0.500) + (g1 + g2 + g3 + g4) * Half(0.125);
+    }
+
+    textureStore(uDstTex, gid.xy, vec4f(vec3f(max(color, Half3(0.0))), 1.0));
+  }
 }
 `;
 export const BLOOM_UPSAMPLE_WGSL = /* wgsl */ `
-struct VSOut {
-  @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
-  // Single oversized triangle covering NDC [-1, 1]^2 with uv in [0, 1]^2 (top-left origin)
-  let x = f32((vid & 1u) << 2u) - 1.0;
-  let y = f32((vid & 2u) << 1u) - 1.0;
-  var out: VSOut;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
-  return out;
-}
+// @shader-f16-aliases
+alias Half = f32;
+alias Half3 = vec3<f32>;
+alias Half4 = vec4<f32>;
 
 // xy=texelSize, z=filterRadius, w=mipWeight
 @group(0) @binding(0) var<uniform> u: vec4f;
 @group(0) @binding(1) var uLowTex: texture_2d<f32>;
 @group(0) @binding(2) var uHighTex: texture_2d<f32>;
-@group(0) @binding(3) var sLinear: sampler;
+@group(0) @binding(3) var uDstTex: texture_storage_2d<rgba16float, write>;
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4f {
+var<workgroup> sLow: array<Half3, 196>;
+
+fn sampleSharedLow(uv: vec2f, lowDimsF: vec2f, lowMaxI: vec2i, lowOrigin: vec2i) -> Half3 {
+  let p = clamp(clamp(uv, vec2f(0.0), vec2f(1.0)) * lowDimsF - vec2f(0.5), vec2f(0.0), lowDimsF - vec2f(1.0));
+  let i0 = vec2i(floor(p));
+  let i1 = min(i0 + vec2i(1), lowMaxI);
+  let f = p - vec2f(i0);
+  let fx = Half(f.x);
+  let fy = Half(f.y);
+  let l0 = clamp(i0 - lowOrigin, vec2i(0), vec2i(13));
+  let l1 = clamp(i1 - lowOrigin, vec2i(0), vec2i(13));
+
+  let s00 = sLow[u32(l0.y * 14 + l0.x)];
+  let s10 = sLow[u32(l0.y * 14 + l1.x)];
+  let s01 = sLow[u32(l1.y * 14 + l0.x)];
+  let s11 = sLow[u32(l1.y * 14 + l1.x)];
+  return mix(mix(s00, s10, fx), mix(s01, s11, fx), fy);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_main(
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(global_invocation_id) gid: vec3u
+) {
+  let dstDims = textureDimensions(uDstTex);
+  let lowDims = textureDimensions(uLowTex);
+  let lowDimsF = vec2f(lowDims);
+  let lowMaxI = vec2i(lowDims) - vec2i(1);
   let d = u.xy * u.z;
+  let uvMin = (vec2f(wid.xy * vec2u(16u)) + vec2f(0.5)) / vec2f(dstDims) - d;
+  let lowOrigin = vec2i(floor(clamp(uvMin * lowDimsF - vec2f(0.5), vec2f(0.0), lowDimsF - vec2f(1.0))));
 
-  let a  = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f(-d.x,  d.y), 0.0).rgb;
-  let b  = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f( 0.0,  d.y), 0.0).rgb;
-  let c  = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f( d.x,  d.y), 0.0).rgb;
+  let flatIdx = lid.y * 16u + lid.x;
+  if (flatIdx < 196u) {
+    let sx = i32(flatIdx % 14u);
+    let sy = i32(flatIdx / 14u);
+    let tc = clamp(lowOrigin + vec2i(sx, sy), vec2i(0), lowMaxI);
+    sLow[flatIdx] = Half3(textureLoad(uLowTex, tc, 0).rgb);
+  }
 
-  let d1 = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f(-d.x,  0.0), 0.0).rgb;
-  let e  = textureSampleLevel(uLowTex, sLinear, in.uv, 0.0).rgb;
-  let f  = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f( d.x,  0.0), 0.0).rgb;
+  workgroupBarrier();
 
-  let g  = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f(-d.x, -d.y), 0.0).rgb;
-  let h  = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f( 0.0, -d.y), 0.0).rgb;
-  let i  = textureSampleLevel(uLowTex, sLinear, in.uv + vec2f( d.x, -d.y), 0.0).rgb;
+  if (gid.x < dstDims.x && gid.y < dstDims.y) {
+    let uv = (vec2f(gid.xy) + vec2f(0.5)) / vec2f(dstDims);
 
-  let upsampled = (
-    (a + c + g + i) +
-    (b + d1 + f + h) * 2.0 +
-    e * 4.0
-  ) * (1.0 / 16.0);
+    let a  = sampleSharedLow(uv + vec2f(-d.x,  d.y), lowDimsF, lowMaxI, lowOrigin);
+    let b  = sampleSharedLow(uv + vec2f( 0.0,  d.y), lowDimsF, lowMaxI, lowOrigin);
+    let c  = sampleSharedLow(uv + vec2f( d.x,  d.y), lowDimsF, lowMaxI, lowOrigin);
 
-  let higher = textureSampleLevel(uHighTex, sLinear, in.uv, 0.0).rgb;
-  return vec4f(max(higher + upsampled * u.w, vec3f(0.0)), 1.0);
+    let d1 = sampleSharedLow(uv + vec2f(-d.x,  0.0), lowDimsF, lowMaxI, lowOrigin);
+    let e  = sampleSharedLow(uv,                     lowDimsF, lowMaxI, lowOrigin);
+    let f  = sampleSharedLow(uv + vec2f( d.x,  0.0), lowDimsF, lowMaxI, lowOrigin);
+
+    let g  = sampleSharedLow(uv + vec2f(-d.x, -d.y), lowDimsF, lowMaxI, lowOrigin);
+    let h  = sampleSharedLow(uv + vec2f( 0.0, -d.y), lowDimsF, lowMaxI, lowOrigin);
+    let i  = sampleSharedLow(uv + vec2f( d.x, -d.y), lowDimsF, lowMaxI, lowOrigin);
+
+    let upsampled = (
+      (a + c + g + i) +
+      (b + d1 + f + h) * Half(2.0) +
+      e * Half(4.0)
+    ) * Half(1.0 / 16.0);
+
+    let higher = Half3(textureLoad(uHighTex, vec2i(gid.xy), 0).rgb);
+    let combined = max(higher + upsampled * Half(u.w), Half3(0.0));
+    textureStore(uDstTex, gid.xy, vec4f(vec3f(combined), 1.0));
+  }
 }
 `;
 export const ANAMORPHIC_WGSL = /* wgsl */ `
-struct VSOut {
-  @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
-};
+// @shader-f16-aliases
+alias Half = f32;
+alias Half3 = vec3<f32>;
+alias Half4 = vec4<f32>;
 
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
-  // Single oversized triangle covering NDC [-1, 1]^2 with uv in [0, 1]^2 (top-left origin)
-  let x = f32((vid & 1u) << 2u) - 1.0;
-  let y = f32((vid & 2u) << 1u) - 1.0;
-  var out: VSOut;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
-  return out;
-}
 fn isBadFloat(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
 }
@@ -369,136 +570,188 @@ struct AnamorphicUniforms {
 
 @group(0) @binding(0) var<uniform> u: AnamorphicUniforms;
 @group(0) @binding(1) var uSrcTex: texture_2d<f32>;
-@group(0) @binding(2) var sLinear: sampler;
+@group(0) @binding(2) var uDstTex: texture_storage_2d<rgba16float, write>;
 
-fn isolateHighlights(cIn: vec3f, threshold: f32) -> vec3f {
-  let c = clamp(sanitizeVec3Zero(cIn), vec3f(0.0), vec3f(12.0));
+var<workgroup> sRow: array<Half3, 192>;
+
+fn isolateHighlights(cIn: vec3f, threshold: Half) -> Half3 {
+  let c = Half3(clamp(sanitizeVec3Zero(cIn), vec3f(0.0), vec3f(12.0)));
   let br = max(c.r, max(c.g, c.b));
-  let knee = max(threshold * 0.40, 1e-4);
-  let soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
-  let softTerm = (soft * soft) / (4.0 * knee + 1e-5);
-  let contrib = max(softTerm, br - threshold) / max(br, 1e-5);
-  return c * max(contrib, 0.0);
+  let knee = max(threshold * Half(0.40), Half(1e-4));
+  let soft = clamp(br - threshold + knee, Half(0.0), Half(2.0) * knee);
+  let softTerm = (soft * soft) / (Half(4.0) * knee + Half(1e-4));
+  let contrib = max(softTerm, br - threshold) / max(br, Half(1e-4));
+  return c * max(contrib, Half(0.0));
 }
 
-fn samplePass0(uv: vec2f, texelY: f32, threshold: f32) -> vec3f {
-  let s0 = textureSampleLevel(uSrcTex, sLinear, uv, 0.0).rgb;
-  let s1 = textureSampleLevel(uSrcTex, sLinear, vec2f(uv.x, max(uv.y - texelY, 0.0)), 0.0).rgb;
-  let s2 = textureSampleLevel(uSrcTex, sLinear, vec2f(uv.x, min(uv.y + texelY, 1.0)), 0.0).rgb;
-  return 0.50 * isolateHighlights(s0, threshold)
-       + 0.25 * isolateHighlights(s1, threshold)
-       + 0.25 * isolateHighlights(s2, threshold);
+fn sampleSharedRow(uvX: f32, srcWF: f32, srcMaxX: i32, baseX: i32, maxIdx: i32) -> Half3 {
+  let px = clamp(clamp(uvX, 0.0, 1.0) * srcWF - 0.5, 0.0, srcWF - 1.0);
+  let i0 = i32(floor(px));
+  let i1 = min(i0 + 1, srcMaxX);
+  let f = px - f32(i0);
+  let l0 = clamp(i0 - baseX, 0, maxIdx);
+  let l1 = clamp(i1 - baseX, 0, maxIdx);
+  return mix(sRow[u32(l0)], sRow[u32(l1)], Half(f));
 }
 
 fn pass0SymPair(
-  baseUv: vec2f,
+  baseUvX: f32,
   dx: f32,
-  texelY: f32,
-  threshold: f32,
-  w: f32,
-  af: f32,
-  tintInner: vec3f,
-  edgeStart: f32,
-  tintOuter: vec3f,
-  mixWeight: f32,
-  sum: ptr<function, vec3f>,
-  weightSum: ptr<function, f32>
+  srcWF: f32,
+  srcMaxX: i32,
+  baseX: i32,
+  maxIdx: i32,
+  w: Half,
+  af: Half,
+  tintInner: Half3,
+  edgeStart: Half,
+  tintOuter: Half3,
+  mixWeight: Half,
+  sum: ptr<function, Half3>,
+  weightSum: ptr<function, Half>
 ) {
-  let uvR = vec2f(baseUv.x + dx, baseUv.y);
-  let uvL = vec2f(baseUv.x - dx, baseUv.y);
-  var tapSum = vec3f(0.0);
-  var tapW : f32 = 0.0;
-  if (uvR.x <= 1.0) {
-    tapSum += samplePass0(uvR, texelY, threshold);
+  let uvR = baseUvX + dx;
+  let uvL = baseUvX - dx;
+  var tapSum = Half3(0.0);
+  var tapW : Half = Half(0.0);
+  if (uvR <= 1.0) {
+    tapSum += sampleSharedRow(uvR, srcWF, srcMaxX, baseX, maxIdx);
     tapW += w;
   }
-  if (uvL.x >= 0.0) {
-    tapSum += samplePass0(uvL, texelY, threshold);
+  if (uvL >= 0.0) {
+    tapSum += sampleSharedRow(uvL, srcWF, srcMaxX, baseX, maxIdx);
     tapW += w;
   }
-  if (tapW > 0.0) {
-    let tint = mix(tintInner, tintOuter, smoothstep(edgeStart, 1.0, af) * mixWeight);
+  if (tapW > Half(0.0)) {
+    let tint = mix(tintInner, tintOuter, smoothstep(edgeStart, Half(1.0), af) * mixWeight);
     *sum += tapSum * (tint * w);
     *weightSum += tapW;
   }
 }
 
 fn pass1SymPair(
-  baseUv: vec2f,
+  baseUvX: f32,
   dx: f32,
-  w: f32,
-  sum: ptr<function, vec3f>,
-  weightSum: ptr<function, f32>
+  srcWF: f32,
+  srcMaxX: i32,
+  baseX: i32,
+  maxIdx: i32,
+  w: Half,
+  sum: ptr<function, Half3>,
+  weightSum: ptr<function, Half>
 ) {
-  let uvR = baseUv.x + dx;
-  let uvL = baseUv.x - dx;
+  let uvR = baseUvX + dx;
+  let uvL = baseUvX - dx;
   if (uvR <= 1.0) {
-    let sR = max(textureSampleLevel(uSrcTex, sLinear, vec2f(uvR, baseUv.y), 0.0).rgb, vec3f(0.0));
+    let sR = max(sampleSharedRow(uvR, srcWF, srcMaxX, baseX, maxIdx), Half3(0.0));
     *sum += sR * w;
     *weightSum += w;
   }
   if (uvL >= 0.0) {
-    let sL = max(textureSampleLevel(uSrcTex, sLinear, vec2f(uvL, baseUv.y), 0.0).rgb, vec3f(0.0));
+    let sL = max(sampleSharedRow(uvL, srcWF, srcMaxX, baseX, maxIdx), Half3(0.0));
     *sum += sL * w;
     *weightSum += w;
   }
 }
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4f {
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(global_invocation_id) gid: vec3u
+) {
+  let dstDims = textureDimensions(uDstTex);
+  let srcDims = textureDimensions(uSrcTex);
+  let srcWF = f32(srcDims.x);
+  let srcMaxX = i32(srcDims.x) - 1;
+  let srcMaxY = i32(srcDims.y) - 1;
+  let y = clamp(i32(gid.y), 0, srcMaxY);
+
   let texelSize = u.texelSize_thresh_spread.xy;
-  let threshold = u.texelSize_thresh_spread.z;
+  let threshold = Half(u.texelSize_thresh_spread.z);
   let spread    = u.texelSize_thresh_spread.w;
   let passIdx   = i32(round(u.pass_pad.x));
 
-  var sum = vec3f(0.0);
-  var weightSum : f32 = 0.0;
-
+  var baseX : i32 = 0;
+  var maxIdx : i32 = 127;
   if (passIdx == 0) {
-    let stride = texelSize.x * spread * 1.85;
-    let tintInner = u.tint_inner_edge.xyz;
-    let edgeStart = u.tint_inner_edge.w;
-    let tintOuter = u.tint_outer_mix.xyz;
-    let mixWeight = u.tint_outer_mix.w;
-
-    // Center tap (i = 0: w = 1.22, af = 0.0 -> pure tintInner)
-    sum = samplePass0(in.uv, texelSize.y, threshold) * (tintInner * 1.22);
-    weightSum = 1.22;
-
-    // Symmetric +/-i taps with precomputed Lorentzian + Gaussian optical weights
-    pass0SymPair(in.uv, stride *  1.0, texelSize.y, threshold, 0.979397, 1.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  2.0, texelSize.y, threshold, 0.772506, 2.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  3.0, texelSize.y, threshold, 0.601504, 3.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  4.0, texelSize.y, threshold, 0.465819, 4.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  5.0, texelSize.y, threshold, 0.360666, 5.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  6.0, texelSize.y, threshold, 0.279940, 6.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  7.0, texelSize.y, threshold, 0.218081, 7.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  8.0, texelSize.y, threshold, 0.170607, 8.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride *  9.0, texelSize.y, threshold, 0.134072, 9.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride * 10.0, texelSize.y, threshold, 0.105867, 10.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride * 11.0, texelSize.y, threshold, 0.084022, 11.0 / 12.0, tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-    pass0SymPair(in.uv, stride * 12.0, texelSize.y, threshold, 0.067049, 1.0,        tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+    baseX = i32(wid.x * 64u) - 32;
+    maxIdx = 127;
+    let yUp = max(y - 1, 0);
+    let yDn = min(y + 1, srcMaxY);
+    for (var k = 0u; k < 2u; k++) {
+      let idx = lid.x + k * 64u;
+      let sx = clamp(baseX + i32(idx), 0, srcMaxX);
+      let s0 = textureLoad(uSrcTex, vec2i(sx, y), 0).rgb;
+      let s1 = textureLoad(uSrcTex, vec2i(sx, yUp), 0).rgb;
+      let s2 = textureLoad(uSrcTex, vec2i(sx, yDn), 0).rgb;
+      sRow[idx] = Half(0.50) * isolateHighlights(s0, threshold)
+                + Half(0.25) * isolateHighlights(s1, threshold)
+                + Half(0.25) * isolateHighlights(s2, threshold);
+    }
   } else {
-    let stride = texelSize.x * spread * 5.2;
-
-    // Center tap (i = 0: w = 1.16)
-    sum = max(textureSampleLevel(uSrcTex, sLinear, in.uv, 0.0).rgb, vec3f(0.0)) * 1.16;
-    weightSum = 1.16;
-
-    // Symmetric +/-i taps with precomputed double-exponential weights
-    pass1SymPair(in.uv, stride *  1.0, 0.928934, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  2.0, 0.746270, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  3.0, 0.601646, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  4.0, 0.486939, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  5.0, 0.395778, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  6.0, 0.323165, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  7.0, 0.265178, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  8.0, 0.218739, &sum, &weightSum);
-    pass1SymPair(in.uv, stride *  9.0, 0.181428, &sum, &weightSum);
-    pass1SymPair(in.uv, stride * 10.0, 0.151345, &sum, &weightSum);
+    baseX = i32(wid.x * 64u) - 64;
+    maxIdx = 191;
+    for (var k = 0u; k < 3u; k++) {
+      let idx = lid.x + k * 64u;
+      let sx = clamp(baseX + i32(idx), 0, srcMaxX);
+      sRow[idx] = max(Half3(textureLoad(uSrcTex, vec2i(sx, y), 0).rgb), Half3(0.0));
+    }
   }
 
-  return vec4f(sum / max(weightSum, 1e-5), 1.0);
+  workgroupBarrier();
+
+  if (gid.x < dstDims.x && gid.y < dstDims.y) {
+    let baseUvX = (f32(gid.x) + 0.5) / f32(dstDims.x);
+    var sum = Half3(0.0);
+    var weightSum : Half = Half(0.0);
+
+    if (passIdx == 0) {
+      let stride = texelSize.x * spread * 1.85;
+      let tintInner = Half3(u.tint_inner_edge.xyz);
+      let edgeStart = Half(u.tint_inner_edge.w);
+      let tintOuter = Half3(u.tint_outer_mix.xyz);
+      let mixWeight = Half(u.tint_outer_mix.w);
+
+      // Center tap (i = 0: w = 1.22, af = 0.0 -> pure tintInner)
+      sum = sampleSharedRow(baseUvX, srcWF, srcMaxX, baseX, maxIdx) * (tintInner * Half(1.22));
+      weightSum = Half(1.22);
+
+      // Symmetric +/-i taps with precomputed Lorentzian + Gaussian optical weights
+      pass0SymPair(baseUvX, stride *  1.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.979397), Half(1.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  2.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.772506), Half(2.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  3.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.601504), Half(3.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  4.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.465819), Half(4.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  5.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.360666), Half(5.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  6.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.279940), Half(6.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  7.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.218081), Half(7.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  8.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.170607), Half(8.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  9.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.134072), Half(9.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride * 10.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.105867), Half(10.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride * 11.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.084022), Half(11.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      pass0SymPair(baseUvX, stride * 12.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.067049), Half(1.0),        tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+    } else {
+      let stride = texelSize.x * spread * 5.2;
+
+      // Center tap (i = 0: w = 1.16)
+      sum = max(sampleSharedRow(baseUvX, srcWF, srcMaxX, baseX, maxIdx), Half3(0.0)) * Half(1.16);
+      weightSum = Half(1.16);
+
+      // Symmetric +/-i taps with precomputed double-exponential weights
+      pass1SymPair(baseUvX, stride *  1.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.928934), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  2.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.746270), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  3.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.601646), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  4.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.486939), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  5.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.395778), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  6.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.323165), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  7.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.265178), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  8.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.218739), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride *  9.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.181428), &sum, &weightSum);
+      pass1SymPair(baseUvX, stride * 10.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.151345), &sum, &weightSum);
+    }
+
+    textureStore(uDstTex, gid.xy, vec4f(vec3f(sum / max(weightSum, Half(1e-4))), 1.0));
+  }
 }
 `;
 export const COMPOSITE_WGSL = /* wgsl */ `
@@ -532,7 +785,14 @@ fn sanitizeVec3Zero(v: vec3f) -> vec3f {
 struct CompositeUniforms {
   res_exposure_bloom : vec4f, // xy=resolution, z=exposure, w=bloomIntensity
   ana_time_frame_pad : vec4f, // x=anamorphicIntensity, y=time, z=f32(frameIndex & 255)
-  weights_pad        : vec4f, // x=bloomWeight, y=anamorphicWeight, zw=0
+  weights_pad        : vec4f, // x=bloomWeight, y=anamorphicWeight, z=autoExposureFlag (0/1), w=evBiasScale
+};
+
+struct ExposureState {
+  adaptedExposure : f32,
+  adaptedLuma     : f32,
+  targetExposure  : f32,
+  flags           : f32,
 };
 
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
@@ -540,6 +800,7 @@ struct CompositeUniforms {
 @group(0) @binding(2) var uBloomTex: texture_2d<f32>;
 @group(0) @binding(3) var uAnamorphicTex: texture_2d<f32>;
 @group(0) @binding(4) var sLinear: sampler;
+@group(0) @binding(5) var<storage, read> uExposure: ExposureState;
 
 // Troy Sobotka AgX Rec.709 Inset & Outset matrices (WGSL column-major)
 const AGX_INSET_MATRIX = mat3x3f(
@@ -634,13 +895,18 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   let bloomIntensity = u.res_exposure_bloom.w;
   let anamorphicIntensity = u.ana_time_frame_pad.x;
-  let exposure = u.res_exposure_bloom.z;
+  var exposure = max(u.res_exposure_bloom.z, 0.01);
+  if (u.weights_pad.z > 0.5) {
+    let autoGain = select(1.0, uExposure.adaptedExposure, !isBadFloat(uExposure.adaptedExposure) && uExposure.adaptedExposure > 0.0);
+    let evScale = select(1.0, u.weights_pad.w, !isBadFloat(u.weights_pad.w) && u.weights_pad.w > 0.0);
+    exposure = clamp(autoGain * evScale, 0.05, 16.0);
+  }
 
   var hdr = scene
           + bloom * (bloomIntensity * u.weights_pad.x)
           + anamorphic * (anamorphicIntensity * u.weights_pad.y);
 
-  hdr *= max(exposure, 0.01);
+  hdr *= exposure;
 
   let res = max(u.res_exposure_bloom.xy, vec2f(1.0));
   let aspect = res.x / res.y;
@@ -667,20 +933,274 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   return vec4f(srgb, 1.0);
 }
 `;
+export const HISTOGRAM_WGSL = /* wgsl */ `
+fn isBadFloat(x: f32) -> bool {
+  return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+fn sanitizeVec3Zero(v: vec3f) -> vec3f {
+  return vec3f(
+    select(v.x, 0.0, isBadFloat(v.x)),
+    select(v.y, 0.0, isBadFloat(v.y)),
+    select(v.z, 0.0, isBadFloat(v.z))
+  );
+}
+
+struct HistogramUniforms {
+  dims_logRange : vec4f, // x=width, y=height, z=minLogLum (-10.0), w=invLogLumRange (1.0/18.0)
+};
+
+@group(0) @binding(0) var<uniform> u: HistogramUniforms;
+@group(0) @binding(1) var uSceneTex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> histogram: array<atomic<u32>, 256>;
+
+var<workgroup> localHist: array<atomic<u32>, 256>;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_index) lidx: u32
+) {
+  atomicStore(&localHist[lidx], 0u);
+  workgroupBarrier();
+
+  let width = u32(max(u.dims_logRange.x, 1.0));
+  let height = u32(max(u.dims_logRange.y, 1.0));
+
+  if (gid.x < width && gid.y < height) {
+    let raw = textureLoad(uSceneTex, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+    let rgb = max(sanitizeVec3Zero(raw), vec3f(0.0));
+    let luma = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+
+    let minLogLum = u.dims_logRange.z;
+    let invRange = u.dims_logRange.w;
+
+    var bin : u32 = 0u;
+    if (luma >= exp2(minLogLum)) {
+      let t = clamp((log2(luma) - minLogLum) * invRange, 0.0, 1.0);
+      bin = 1u + min(u32(t * 255.0), 254u);
+    }
+
+    let uv = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5)) / vec2f(f32(width), f32(height));
+    let d = length(uv - vec2f(0.5));
+    let weight = 1u + u32(round(2.0 * (1.0 - smoothstep(0.15, 0.65, d))));
+
+    atomicAdd(&localHist[bin], weight);
+  }
+
+  workgroupBarrier();
+
+  let binCount = atomicLoad(&localHist[lidx]);
+  if (binCount > 0u) {
+    atomicAdd(&histogram[lidx], binCount);
+  }
+}
+`;
+export const EXPOSURE_WGSL = /* wgsl */ `
+fn isBadFloat(x: f32) -> bool {
+  return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+struct ExposureUniforms {
+  logRange_low_high  : vec4f, // x=minLogLum, y=logLumRange, z=lowPercentile, w=highPercentile
+  key_dt_tauUp_tauDn : vec4f, // x=keyValue, y=dt, z=speedBright, w=speedDark
+  min_max_reset_pad  : vec4f, // x=minExposure, y=maxExposure, z=resetFlag (0/1), w=0
+};
+
+struct ExposureState {
+  adaptedExposure : f32,
+  adaptedLuma     : f32,
+  targetExposure  : f32,
+  flags           : f32,
+};
+
+@group(0) @binding(0) var<uniform> u: ExposureUniforms;
+@group(0) @binding(1) var<storage, read_write> histogram: array<u32, 256>;
+@group(0) @binding(2) var<storage, read_write> exposureState: ExposureState;
+
+var<workgroup> sharedCdf: array<u32, 256>;
+var<workgroup> sharedWeightedLog: array<f32, 256>;
+var<workgroup> sharedTrimWeight: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_main(@builtin(local_invocation_index) idx: u32) {
+  let rawCount = histogram[idx];
+  histogram[idx] = 0u;
+
+  // Exclude bin 0 (pure black void / sub-threshold background) from percentile CDF
+  sharedCdf[idx] = select(rawCount, 0u, idx == 0u);
+  workgroupBarrier();
+
+  // Inclusive Hillis-Steele prefix sum across 256 bins
+  for (var offset : u32 = 1u; offset < 256u; offset = offset << 1u) {
+    var addVal : u32 = 0u;
+    if (idx >= offset) {
+      addVal = sharedCdf[idx - offset];
+    }
+    workgroupBarrier();
+    sharedCdf[idx] = sharedCdf[idx] + addVal;
+    workgroupBarrier();
+  }
+
+  let totalLit = sharedCdf[255u];
+  let currCdf = sharedCdf[idx];
+  let prevCdf = select(0u, sharedCdf[idx - 1u], idx > 0u);
+
+  var weightedLog : f32 = 0.0;
+  var trimW : f32 = 0.0;
+  if (idx > 0u && totalLit > 0u) {
+    let lowPct = clamp(u.logRange_low_high.z, 0.0, 0.99);
+    let highPct = clamp(u.logRange_low_high.w, lowPct + 0.01, 1.0);
+    let lowCount = f32(totalLit) * lowPct;
+    let highCount = f32(totalLit) * highPct;
+
+    let lo = max(f32(prevCdf), lowCount);
+    let hi = min(f32(currCdf), highCount);
+    let overlap = max(hi - lo, 0.0);
+
+    let binLogLum = u.logRange_low_high.x + ((f32(idx) - 0.5) / 255.0) * u.logRange_low_high.y;
+    weightedLog = overlap * binLogLum;
+    trimW = overlap;
+  }
+
+  sharedWeightedLog[idx] = weightedLog;
+  sharedTrimWeight[idx] = trimW;
+  workgroupBarrier();
+
+  for (var stride : u32 = 128u; stride > 0u; stride = stride >> 1u) {
+    if (idx < stride) {
+      sharedWeightedLog[idx] = sharedWeightedLog[idx] + sharedWeightedLog[idx + stride];
+      sharedTrimWeight[idx] = sharedTrimWeight[idx] + sharedTrimWeight[idx + stride];
+    }
+    workgroupBarrier();
+  }
+
+  if (idx == 0u) {
+    let minExp = max(u.min_max_reset_pad.x, 1e-3);
+    let maxExp = max(u.min_max_reset_pad.y, minExp);
+    let keyValue = max(u.key_dt_tauUp_tauDn.x, 1e-4);
+
+    var avgLuma : f32 = keyValue;
+    var targetExp : f32 = clamp(1.0, minExp, maxExp);
+    if (totalLit >= 16u && sharedTrimWeight[0u] > 1e-4) {
+      let avgLogLum = sharedWeightedLog[0u] / sharedTrimWeight[0u];
+      avgLuma = exp2(avgLogLum);
+      targetExp = clamp(keyValue / max(avgLuma, 1e-5), minExp, maxExp);
+    }
+
+    let prevExp = exposureState.adaptedExposure;
+    let prevLuma = exposureState.adaptedLuma;
+    let prevValid = exposureState.flags > 0.5 && !isBadFloat(prevExp) && prevExp > 1e-4;
+    let doSnap = (u.min_max_reset_pad.z > 0.5) || !prevValid;
+
+    var nextExp : f32 = targetExp;
+    var nextLuma : f32 = avgLuma;
+    if (!doSnap) {
+      let dt = clamp(u.key_dt_tauUp_tauDn.y, 0.0, 0.25);
+      let speed = select(u.key_dt_tauUp_tauDn.w, u.key_dt_tauUp_tauDn.z, targetExp < prevExp);
+      let alpha = 1.0 - exp(-dt * max(speed, 0.0));
+      let nextLogExp = mix(log2(prevExp), log2(targetExp), alpha);
+      nextExp = clamp(exp2(nextLogExp), minExp, maxExp);
+      let safePrevLuma = select(avgLuma, prevLuma, !isBadFloat(prevLuma) && prevLuma > 0.0);
+      nextLuma = mix(safePrevLuma, avgLuma, alpha);
+    }
+
+    exposureState.adaptedExposure = nextExp;
+    exposureState.adaptedLuma = nextLuma;
+    exposureState.targetExposure = targetExp;
+    exposureState.flags = 1.0;
+  }
+}
+`;
+export const CINEMA_ACCUM_WGSL = /* wgsl */ `
+const MAX_HDR_RADIANCE : f32 = 50000.0;
+
+fn isBadFloat(x: f32) -> bool {
+  return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+fn sanitizeVec3Zero(v: vec3f) -> vec3f {
+  return vec3f(
+    select(v.x, 0.0, isBadFloat(v.x)),
+    select(v.y, 0.0, isBadFloat(v.y)),
+    select(v.z, 0.0, isBadFloat(v.z))
+  );
+}
+
+fn sanitizeHdr(c: vec3f) -> vec3f {
+  return clamp(sanitizeVec3Zero(c), vec3f(0.0), vec3f(MAX_HDR_RADIANCE));
+}
+
+struct CinemaAccumUniforms {
+  width: u32,
+  height: u32,
+  reset_flag: u32,
+  _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: CinemaAccumUniforms;
+@group(0) @binding(1) var uSceneTex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> accumBuf: array<vec4f>;
+@group(0) @binding(3) var uOutTex: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.width || gid.y >= u.height) {
+    return;
+  }
+
+  let coord = vec2i(gid.xy);
+  let sampleRgb = sanitizeHdr(textureLoad(uSceneTex, coord, 0).rgb);
+  let idx = gid.y * u.width + gid.x;
+
+  var acc: vec4f;
+  if (u.reset_flag != 0u) {
+    acc = vec4f(sampleRgb, 1.0);
+  } else {
+    let prev = accumBuf[idx];
+    let prevRgb = max(sanitizeVec3Zero(prev.rgb), vec3f(0.0));
+    let prevCount = select(prev.a, 0.0, isBadFloat(prev.a) || prev.a < 0.0);
+    acc = vec4f(prevRgb + sampleRgb, prevCount + 1.0);
+  }
+
+  accumBuf[idx] = acc;
+
+  let resolved = clamp(acc.rgb / max(acc.a, 1.0), vec3f(0.0), vec3f(MAX_HDR_RADIANCE));
+  textureStore(uOutTex, coord, vec4f(resolved, 1.0));
+}
+`;
+
+/**
+ * Upgrades a post WGSL source carrying `// @shader-f16-aliases` to native `f16` (`enable f16;`)
+ * when `enableF16` is true, otherwise returning the `f32` source unchanged.
+ * @param {string} wgsl
+ * @param {boolean} [enableF16=false]
+ * @returns {string}
+ */
+export function applyShaderF16Variant(wgsl, enableF16 = false) {
+  if (!enableF16 || typeof wgsl !== 'string') return wgsl;
+  if (!wgsl.includes(SHADER_F16_ALIAS_BLOCK_F32)) return wgsl;
+  return wgsl.replace(SHADER_F16_ALIAS_BLOCK_F32, SHADER_F16_ALIAS_BLOCK_F16);
+}
 
 /**
  * Returns the complete set of WGSL post-processing shaders and validates the optics profile.
  * Optical constants are supplied via AnamorphicUniforms and CompositeUniforms at runtime.
  * @param {string | object} [profile='default']
+ * @param {{ shaderF16?: boolean }} [options]
  */
-export function createPostShadersWGSL(profile = 'default') {
+export function createPostShadersWGSL(profile = 'default', options = {}) {
   resolvePostOpticsProfile(profile);
+  const enableF16 = Boolean(options?.shaderF16);
   return {
     TAA_WGSL,
-    BLOOM_PREFILTER_WGSL,
-    BLOOM_DOWNSAMPLE_WGSL,
-    BLOOM_UPSAMPLE_WGSL,
-    ANAMORPHIC_WGSL,
+    BLOOM_PREFILTER_WGSL: applyShaderF16Variant(BLOOM_PREFILTER_WGSL, enableF16),
+    BLOOM_DOWNSAMPLE_WGSL: applyShaderF16Variant(BLOOM_DOWNSAMPLE_WGSL, enableF16),
+    BLOOM_UPSAMPLE_WGSL: applyShaderF16Variant(BLOOM_UPSAMPLE_WGSL, enableF16),
+    ANAMORPHIC_WGSL: applyShaderF16Variant(ANAMORPHIC_WGSL, enableF16),
     COMPOSITE_WGSL,
+    HISTOGRAM_WGSL,
+    EXPOSURE_WGSL,
+    CINEMA_ACCUM_WGSL,
   };
 }

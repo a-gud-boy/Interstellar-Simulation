@@ -16,7 +16,7 @@ use crate::ui::theme::{
     tracked_job, with_alpha,
 };
 use crate::ui::{HudAction, HudState};
-use widgets::{draw_custom_slider, draw_segmented_control, draw_select_control};
+use widgets::{draw_custom_slider, draw_segmented_control, draw_select_control, draw_value_slider};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_controls_drawer(
@@ -269,6 +269,61 @@ pub(crate) fn draw_controls_drawer(
                                                                 );
                                                             }
                                                         }
+                                                        ControlKind::Action { button_label } => {
+                                                            if widgets::draw_action_button(
+                                                                ui,
+                                                                item.label,
+                                                                button_label,
+                                                                theme,
+                                                            ) {
+                                                                let reset = sim.set_i32(item.key, 1);
+                                                                actions.push(
+                                                                    HudAction::ControlChanged {
+                                                                        reset_primary: reset,
+                                                                        resolution_changed: false,
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    if item.key == "exposure" {
+                                                        ui.add_space(3.0);
+                                                        if let Some(next_auto) =
+                                                            draw_segmented_control(
+                                                                ui,
+                                                                "Auto Exposure",
+                                                                &[(0, "Off"), (1, "On")],
+                                                                i32::from(hud.auto_exposure),
+                                                                theme,
+                                                            )
+                                                        {
+                                                            actions.push(
+                                                                HudAction::SetAutoExposure(
+                                                                    next_auto != 0,
+                                                                ),
+                                                            );
+                                                        }
+                                                        ui.add_space(3.0);
+                                                        if let Some(next_ev) = draw_value_slider(
+                                                            ui,
+                                                            "auto_ev_bias",
+                                                            "Auto EV Bias",
+                                                            hud.exposure_ev_bias,
+                                                            -3.0,
+                                                            3.0,
+                                                            0.05,
+                                                            &format!(
+                                                                "{:+.2} EV",
+                                                                hud.exposure_ev_bias
+                                                            ),
+                                                            theme,
+                                                        ) {
+                                                            actions.push(
+                                                                HudAction::SetExposureEvBias(
+                                                                    next_ev,
+                                                                ),
+                                                            );
+                                                        }
                                                     }
                                                     ui.add_space(3.0);
                                                 }
@@ -388,6 +443,18 @@ pub(crate) fn draw_controls_drawer(
                                         ) {
                                             actions.push(HudAction::ToggleProfiler);
                                         }
+                                        if sim.supports_cursor_probe() {
+                                            ui.add_space(3.0);
+                                            if let Some(_next_probe) = draw_segmented_control(
+                                                ui,
+                                                "Cursor Probe (X)",
+                                                &[(0, "Off"), (1, "On")],
+                                                i32::from(hud.cursor_probe_open),
+                                                theme,
+                                            ) {
+                                                actions.push(HudAction::ToggleCursorProbe);
+                                            }
+                                        }
                                     },
                                 );
 
@@ -497,6 +564,64 @@ pub(crate) fn draw_controls_drawer(
                                         );
                                         if b_resp.clicked() {
                                             actions.push(HudAction::ToggleRecording);
+                                        }
+                                        ui.add_space(5.0);
+
+                                        let cin_label = if hud.cinema_capture_active {
+                                            format!(
+                                                "Cancel Cinema Capture ({}/{})",
+                                                hud.cinema_capture_samples,
+                                                hud.cinema_capture_target
+                                            )
+                                        } else {
+                                            "Cinema Capture 128x PNG (Shift+P)".to_string()
+                                        };
+                                        let (cb_rect, cb_resp) = ui.allocate_exact_size(
+                                            Vec2::new(inner_w, 32.0),
+                                            Sense::click(),
+                                        );
+                                        if cb_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        let (cbg, cborder, cfg) =
+                                            if hud.cinema_capture_active || cb_resp.hovered() {
+                                                (
+                                                    theme.accent_soft,
+                                                    theme.accent_border,
+                                                    theme.accent_bright,
+                                                )
+                                            } else {
+                                                (
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 16,
+                                                    ),
+                                                    theme.glass_border_strong,
+                                                    theme.text_primary,
+                                                )
+                                            };
+                                        ui.painter().rect(
+                                            cb_rect,
+                                            CornerRadius::same(3),
+                                            cbg,
+                                            Stroke::new(1.0, cborder),
+                                            StrokeKind::Inside,
+                                        );
+                                        let cgal = ui.painter().layout_job(tracked_job(
+                                            &cin_label,
+                                            FontId::new(11.5, semibold_family()),
+                                            cfg,
+                                            0.1,
+                                        ));
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                cb_rect.center().x - cgal.size().x * 0.5,
+                                                cb_rect.center().y - cgal.size().y * 0.5,
+                                            ),
+                                            cgal,
+                                            cfg,
+                                        );
+                                        if cb_resp.clicked() {
+                                            actions.push(HudAction::ToggleCinemaCapture);
                                         }
                                     },
                                 );

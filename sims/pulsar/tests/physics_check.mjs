@@ -486,6 +486,8 @@ console.log('\n=== 4. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
     /textureSampleGrad\s*\(\s*uProcSkyMap\b/.test(wgslSrc);
 
   const commonWgsl = await import(path.resolve(ROOT, '../../shared/shaders/common.wgsl.js'));
+  const magBakeWgsl = await import(path.join(ROOT, 'src/shaders/pulsar_mag_bake.wgsl.js'));
+  const pwnWgsl = await import(path.join(ROOT, 'src/shaders/pulsar_pwn.wgsl.js'));
   const postWgslMod = await import(path.resolve(ROOT, '../../shared/shaders/post.wgsl.js'));
   const postWgsl = postWgslMod.createPostShadersWGSL('pulsar');
   const forbiddenGlsl = /\b(isnan|isinf|inversesqrt|dFdx|dFdy|gl_FragCoord|gl_VertexID|texelFetch|textureGrad)\s*\(/;
@@ -493,6 +495,8 @@ console.log('\n=== 4. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
     commonWgsl.NOISE_BAKE_COMPUTE_WGSL,
     commonWgsl.MIPMAP_WGSL,
     wgslSrc,
+    magBakeWgsl.PULSAR_MAG_BAKE_WGSL,
+    pwnWgsl.PULSAR_PWN_WGSL,
     postWgsl.TAA_WGSL,
     postWgsl.BLOOM_PREFILTER_WGSL,
     postWgsl.BLOOM_DOWNSAMPLE_WGSL,
@@ -505,6 +509,17 @@ console.log('\n=== 4. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
   assert(
     !hasAnyBareTextureSample && hasVolSampleLevel && hasLutSampleLevel && hasSkySampleGrad && noGlslIsms,
     'WGSL uniformity safeguard: zero bare textureSample() calls, zero GLSL-isms, explicit Level/Grad sampling'
+  );
+
+  assert(
+    wgslSrc.includes('uMagVol') &&
+      wgslSrc.includes('uPwnVol') &&
+      wgslSrc.includes('uProbeOut') &&
+      magBakeWgsl.PULSAR_MAG_BAKE_WGSL.includes('fn cs_bake') &&
+      pwnWgsl.PULSAR_PWN_WGSL.includes('fn cs_step_pwn') &&
+      gpuRendererSrc.includes('magBakePipe') &&
+      gpuRendererSrc.includes('pwnSplatPipe'),
+    'Phase 14 3D magnetosphere LUT, PWN particle splatting, and cursor probe contracts verified'
   );
 
   // Zero stale blackhole / supernova debug handles in pulsar-sim

@@ -10,7 +10,8 @@
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { BLACKHOLE_WGSL } from '../shaders/blackhole.wgsl.js';
-import { writeBlackholeFrameConstants } from './Physics.js';
+import { BLACKHOLE_DISK_SIM_WGSL } from '../shaders/blackhole_disk_sim.wgsl.js';
+import { writeBlackholeFrameConstants, computeKerrHorizon, computeKerrISCO } from './Physics.js';
 import {
   SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
@@ -18,8 +19,11 @@ import {
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
+import { createAdaptiveTilePass, ADAPTIVE_TILE_SIZE } from '../../../../shared/engine/adaptiveTilePass.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import {
   createProceduralSkyTexture,
   createPlaceholderSkyTexture,
@@ -27,6 +31,9 @@ import {
 import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
 
 const VOLUME_SIZE = 128;
+const MRI_RAD_SIZE = 96;
+const MRI_VERT_SIZE = 24;
+const MRI_PHI_SIZE = 96;
 const MAX_DPR = 1.5;
 
 export class Renderer {
@@ -63,12 +70,21 @@ export class Renderer {
     this._useQueueBackpressure = true;
 
     this.bhBindGroup = null;
+    this.bhGroup2BindGroups = [null, null];
+    this.mriReadIdx = 0;
+    this.mriReady = false;
+    this._mriNeedsInit = true;
+    this._mriSimTime = 0;
+    this._lastMriSpin = null;
+    this._lastMriOuter = null;
     this.post = null;
+    this.adaptiveTiles = null;
 
     // CPU-side uniform scratch views (304 bytes = 19 vec4 slots for BlackholeUniforms)
     this._bhBufData = new ArrayBuffer(304);
     this._bhF32 = new Float32Array(this._bhBufData);
     this._bhI32 = new Int32Array(this._bhBufData);
+    this._diskSimF32 = new Float32Array(12);
   }
 
   /**
@@ -101,17 +117,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -211,11 +217,21 @@ export class Renderer {
 
     // 2. Compile & validate all WGSL shader modules
     device.pushErrorScope('validation');
-    const [modNoise, modMipmap, modBlackhole] = await Promise.all([
+    const [modNoise, modMipmap, modBlackhole, modDiskSim] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
       this._compileModule('blackhole', BLACKHOLE_WGSL, true),
+      this._compileModule('blackholeDiskSim', BLACKHOLE_DISK_SIM_WGSL, true),
     ]);
+
+    this.sDiskWrap = device.createSampler({
+      label: 'mri-disk-wrap',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      addressModeW: 'repeat',
+    });
 
     // 3. Explicit Bind Group Layouts & Pipelines
     if (modNoise) {
@@ -257,31 +273,81 @@ export class Renderer {
       });
     }
 
+    this.cursorProbe = createCursorProbe(device);
+
     if (modBlackhole) {
       this.bhBgl = device.createBindGroupLayout({
         label: 'blackhole-bgl',
         entries: [
-          { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
-          { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
         ],
       });
-      this.bhPipeline = device.createRenderPipeline({
-        label: 'blackhole-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.bhBgl] }),
-        vertex: { module: modBlackhole, entryPoint: 'vs_main' },
-        fragment: {
-          module: modBlackhole,
-          entryPoint: 'fs_main',
-          targets: [{ format: this.hdrFormat }],
-        },
-        primitive: { topology: 'triangle-list' },
+      this.bhGroup2Bgl = device.createBindGroupLayout({
+        label: 'blackhole-group2-bgl',
+        entries: [
+          {
+            binding: 0,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+          },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          {
+            binding: 2,
+            visibility: GPUShaderStage.COMPUTE,
+            texture: { sampleType: 'float', viewDimension: '3d' },
+          },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        ],
+      });
+      const bhPipeLayout = device.createPipelineLayout({
+        bindGroupLayouts: [this.bhBgl, this.cursorProbe.bindGroupLayout, this.bhGroup2Bgl],
+      });
+      this.bhPrimaryPipe = device.createComputePipeline({
+        label: 'blackhole-primary-pipe',
+        layout: bhPipeLayout,
+        compute: { module: modBlackhole, entryPoint: 'cs_primary' },
+      });
+      this.bhRefinePipe = device.createComputePipeline({
+        label: 'blackhole-refine-pipe',
+        layout: bhPipeLayout,
+        compute: { module: modBlackhole, entryPoint: 'cs_refine' },
+      });
+    }
+
+    if (modDiskSim) {
+      this.diskSimBgl = device.createBindGroupLayout({
+        label: 'bh-disk-sim-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          {
+            binding: 5,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+        ],
+      });
+      const simLayout = device.createPipelineLayout({ bindGroupLayouts: [this.diskSimBgl] });
+      this.diskInitPipe = device.createComputePipeline({
+        label: 'bh-disk-init-pipe',
+        layout: simLayout,
+        compute: { module: modDiskSim, entryPoint: 'cs_init' },
+      });
+      this.diskStepPipe = device.createComputePipeline({
+        label: 'bh-disk-step-pipe',
+        layout: simLayout,
+        compute: { module: modDiskSim, entryPoint: 'cs_step' },
       });
     }
 
@@ -292,10 +358,14 @@ export class Renderer {
       context: this.context,
       canvasFormat: this.canvasFormat,
       hdrFormat: this.hdrFormat,
+      sceneStorage: true,
       sLinearClamp: this.sLinearClamp,
       opticsProfile: 'default',
     });
     await this.post.init((name, code, record) => this._compileModule(name, code, record));
+
+    this.adaptiveTiles = createAdaptiveTilePass(device);
+    await this.adaptiveTiles.init((name, code, record) => this._compileModule(name, code, record));
 
     const validationErr = await device.popErrorScope();
     if (validationErr) {
@@ -304,14 +374,19 @@ export class Renderer {
       this.errors.push(msg);
     }
 
-    // 4. Physics Uniform Buffer
+    // 4. Physics & MRI Disk Simulation Uniform Buffers
     this.bhUniformBuf = device.createBuffer({
       label: 'bh-ubo',
       size: 304,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.diskSimUbo = device.createBuffer({
+      label: 'bh-disk-sim-ubo',
+      size: 48,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
 
-    // 5. Static Physical LUTs + Procedural Sky + 3D Compute Volume Bake
+    // 5. Static Physical LUTs + Procedural Sky + 3D Compute Volume Bake + MRI Disk 3D Ping-Pong
     const blackbodyRes = createBlackbodyLUT(device, 512);
     this.blackbodyTex = blackbodyRes.texture;
     this.blackbodyView = blackbodyRes.view;
@@ -327,6 +402,9 @@ export class Renderer {
 
     this.volumeNoiseTex = this._bakeVolumeNoise();
     this.volumeNoiseView = this.volumeNoiseTex.createView();
+
+    this._initMriDiskTextures();
+    this._bootstrapMriDisk();
 
     // Flush startup compute/mipmap work, then benchmark empty onSubmittedWorkDone() latency.
     // Firefox wgpu polls queue completion on a 100ms timer (Bug 1870699); disable per-frame gating there.
@@ -460,8 +538,100 @@ export class Renderer {
     }
 
     this.post?.resize(nextW, nextH);
+    this.adaptiveTiles?.resize(nextW, nextH, this.post?.getSceneView());
+    this._rebuildBlackholeGroup2BindGroups();
     this.resetAccumulation(true);
     return true;
+  }
+
+  _initMriDiskTextures() {
+    const device = this.device;
+    const makeMriTex = (label) =>
+      device.createTexture({
+        label,
+        size: [MRI_RAD_SIZE, MRI_VERT_SIZE, MRI_PHI_SIZE],
+        dimension: '3d',
+        format: 'rgba16float',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+      });
+
+    this.mriDiskTex = [makeMriTex('mri-disk-a'), makeMriTex('mri-disk-b')];
+    this.mriDiskViews = [this.mriDiskTex[0].createView(), this.mriDiskTex[1].createView()];
+
+    if (this.diskSimBgl && this.volumeNoiseView) {
+      this.diskSimBgs = [0, 1].map((readIdx) =>
+        device.createBindGroup({
+          label: `bh-disk-sim-bg-${readIdx}`,
+          layout: this.diskSimBgl,
+          entries: [
+            { binding: 0, resource: { buffer: this.diskSimUbo } },
+            { binding: 1, resource: this.mriDiskViews[readIdx] },
+            { binding: 2, resource: this.sDiskWrap },
+            { binding: 3, resource: this.volumeNoiseView },
+            { binding: 4, resource: this.sVolumeRepeat },
+            { binding: 5, resource: this.mriDiskViews[readIdx ^ 1] },
+          ],
+        })
+      );
+    }
+  }
+
+  _writeMriSimUniforms(spin, rOuter, turbulence, orbitSpeed, diskDensity, dt, simTime, resetFlag) {
+    const f = this._diskSimF32;
+    const a = Math.max(0.0, Math.min(0.998, Number.isFinite(Number(spin)) ? Number(spin) : 0.998));
+    const rPlus = computeKerrHorizon(a);
+    const rIsco = computeKerrISCO(a);
+    f[0] = a;
+    f[1] = rPlus;
+    f[2] = rIsco;
+    f[3] = Math.max(rPlus + 4.0, Number(rOuter) || 19.5);
+    f[4] = Number(turbulence) || 1.1;
+    f[5] = Number(orbitSpeed) || 0.9;
+    f[6] = dt;
+    f[7] = simTime;
+    f[8] = Number(diskDensity) || 1.15;
+    f[9] = resetFlag ? 1.0 : 0.0;
+    f[10] = 0.0;
+    f[11] = 0.0;
+    this.device.queue.writeBuffer(this.diskSimUbo, 0, f);
+  }
+
+  _bootstrapMriDisk() {
+    if (!this.diskInitPipe || !this.diskSimBgs) return;
+    this._writeMriSimUniforms(0.998, 19.5, 1.1, 0.9, 1.15, 0.016, 0.0, true);
+    const encoder = this.device.createCommandEncoder({ label: 'bh-mri-init' });
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(this.diskInitPipe);
+    pass.setBindGroup(0, this.diskSimBgs[0]);
+    pass.dispatchWorkgroups(Math.ceil(MRI_RAD_SIZE / 4), Math.ceil(MRI_VERT_SIZE / 4), Math.ceil(MRI_PHI_SIZE / 4));
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+    this.mriReadIdx = 1;
+    this.mriReady = true;
+    this._mriNeedsInit = false;
+    this._lastMriSpin = 0.998;
+    this._lastMriOuter = 19.5;
+  }
+
+  _rebuildBlackholeGroup2BindGroups() {
+    const sceneView = this.post?.getSceneView();
+    const worklistBuf = this.adaptiveTiles?.tileWorklistBuffer;
+    if (!this.bhGroup2Bgl || !sceneView || !worklistBuf || !this.mriDiskViews) {
+      this.bhGroup2BindGroups = [null, null];
+      return;
+    }
+    this.bhGroup2BindGroups = [0, 1].map((idx) =>
+      this.device.createBindGroup({
+        label: `bh-group2-bg-${idx}`,
+        layout: this.bhGroup2Bgl,
+        entries: [
+          { binding: 0, resource: sceneView },
+          { binding: 1, resource: { buffer: worklistBuf } },
+          { binding: 2, resource: this.mriDiskViews[idx] },
+          { binding: 3, resource: this.sDiskWrap },
+        ],
+      })
+    );
   }
 
   /**
@@ -545,9 +715,35 @@ export class Renderer {
     return this.profiler ? this.profiler.getMetrics() : null;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe ? this.cursorProbe.getReading() : null;
+  }
+
   getAllShadersCompiled() {
     const entries = Object.values(this.shaderStatus);
     return entries.length > 0 && entries.every((s) => s.ok);
+  }
+
+  getDiagnostics() {
+    return {
+      computeRaymarch: true,
+      mriDiskReady: this.mriReady,
+      sceneFormat: this.post?.sceneFormat || 'rgba16float',
+      adaptiveTiles: this.adaptiveTiles?.getMetrics() || null,
+    };
+  }
+
+  async readAdaptiveTileStats() {
+    if (!this.adaptiveTiles) return null;
+    return await this.adaptiveTiles.readFlaggedTileCount();
   }
 
   _writeBlackholeUniforms(state, camData, simTime, jitterX, jitterY) {
@@ -599,7 +795,7 @@ export class Renderer {
     i[32] = this.frameIndex | 0;
     i[33] = state.skyMode | 0;
     i[34] = state.quality | 0;
-    i[35] = 0;
+    i[35] = Number(state.polarizationMode ?? 0) | 0;
 
     // Precompute frame-invariant ZAMO tetrad, Kerr constants & disk flow offsets once per frame on CPU
     writeBlackholeFrameConstants(f, 36, state, camData, simTime);
@@ -607,38 +803,100 @@ export class Renderer {
     this.device.queue.writeBuffer(this.bhUniformBuf, 0, this._bhBufData);
   }
 
-  _encodeBlackholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+  _stepMriDiskIfNeeded(encoder, state, simTime, options = {}) {
+    if (!this.diskInitPipe || !this.diskStepPipe || !this.diskSimBgs || options?.disableMriStep) return;
+    const spin = Number(state?.spin ?? 0.998);
+    const rOuter = Number(state?.diskOuterRadius ?? 19.5);
+    const paramChanged =
+      this._mriNeedsInit ||
+      this._lastMriSpin === null ||
+      Math.abs(spin - this._lastMriSpin) > 0.02 ||
+      Math.abs(rOuter - this._lastMriOuter) > 0.25;
+
+    if (paramChanged) {
+      this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, state?.diskDensity, 0.016, simTime, true);
+      const pass = encoder.beginComputePass({ label: 'bh-mri-reinit' });
+      pass.setPipeline(this.diskInitPipe);
+      pass.setBindGroup(0, this.diskSimBgs[this.mriReadIdx]);
+      pass.dispatchWorkgroups(Math.ceil(MRI_RAD_SIZE / 4), Math.ceil(MRI_VERT_SIZE / 4), Math.ceil(MRI_PHI_SIZE / 4));
+      pass.end();
+      this.mriReadIdx ^= 1;
+      this._mriNeedsInit = false;
+      this._lastMriSpin = spin;
+      this._lastMriOuter = rOuter;
+      return;
+    }
+
+    if (!state?.paused) {
+      this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, state?.diskDensity, 0.016, simTime, false);
+      const pass = encoder.beginComputePass({ label: 'bh-mri-step' });
+      pass.setPipeline(this.diskStepPipe);
+      pass.setBindGroup(0, this.diskSimBgs[this.mriReadIdx]);
+      pass.dispatchWorkgroups(Math.ceil(MRI_RAD_SIZE / 4), Math.ceil(MRI_VERT_SIZE / 4), Math.ceil(MRI_PHI_SIZE / 4));
+      pass.end();
+      this.mriReadIdx ^= 1;
+    }
+  }
+
+  _encodeBlackholePassOnly(encoder, state, camData, simTime, jitterX, jitterY, options = {}) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
+    this._stepMriDiskIfNeeded(encoder, state, simTime, options);
     this._writeBlackholeUniforms(state, camData, simTime, jitterX, jitterY);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(options?.disableProbe),
+    });
 
     const sceneView = this.post?.getSceneView();
-    if (this.bhPipeline && this.bhBindGroup && sceneView) {
-      const ts = this.profiler?.timestampWritesFor('raymarch');
-      const pass = encoder.beginRenderPass({
-        ...(ts ? { timestampWrites: ts } : {}),
-        colorAttachments: [
-          {
-            view: sceneView,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-          },
-        ],
-      });
-      pass.setPipeline(this.bhPipeline);
-      pass.setBindGroup(0, this.bhBindGroup);
-      pass.draw(3);
-      pass.end();
-    }
+    const g2Bg = this.bhGroup2BindGroups?.[this.mriReadIdx];
+    if (this.bhPrimaryPipe && this.bhRefinePipe && this.bhBindGroup && g2Bg && sceneView) {
+      const wgX = Math.max(1, Math.ceil(this.width / ADAPTIVE_TILE_SIZE));
+      const wgY = Math.max(1, Math.ceil(this.height / ADAPTIVE_TILE_SIZE));
 
+      const tsPrim = this.profiler?.computeTimestampWritesFor?.('raymarch');
+      const primPass = encoder.beginComputePass({
+        label: 'blackhole-primary',
+        ...(tsPrim ? { timestampWrites: tsPrim } : {}),
+      });
+      primPass.setPipeline(this.bhPrimaryPipe);
+      primPass.setBindGroup(0, this.bhBindGroup);
+      primPass.setBindGroup(1, this.cursorProbe.bindGroup);
+      primPass.setBindGroup(2, g2Bg);
+      primPass.dispatchWorkgroups(wgX, wgY, 1);
+      primPass.end();
+
+      const tsClassify = this.profiler?.computeTimestampWritesFor?.('raymarch');
+      this.adaptiveTiles?.encodeClassify(encoder, tsClassify ? { timestampWrites: tsClassify } : {});
+
+      if (this.adaptiveTiles?.dispatchArgsBuffer) {
+        const tsRef = this.profiler?.computeTimestampWritesFor?.('raymarch');
+        const refPass = encoder.beginComputePass({
+          label: 'blackhole-refine',
+          ...(tsRef ? { timestampWrites: tsRef } : {}),
+        });
+        refPass.setPipeline(this.bhRefinePipe);
+        refPass.setBindGroup(0, this.bhBindGroup);
+        refPass.setBindGroup(1, this.cursorProbe.bindGroup);
+        refPass.setBindGroup(2, g2Bg);
+        refPass.dispatchWorkgroupsIndirect(this.adaptiveTiles.dispatchArgsBuffer, 0);
+        refPass.end();
+      }
+    }
+  }
+
+  _encodeBlackholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive, options = {}) {
+    this._encodeBlackholePassOnly(encoder, state, camData, simTime, jitterX, jitterY, options);
+    if (!options?.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
+    }
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
   }
 
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -715,6 +973,16 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (
+        this.cursorProbe?.enabled &&
+        this.cursorProbe.hasActiveTarget() &&
+        this.cursorProbe.isDirty()
+      ) {
+        const encoder = this.device.createCommandEncoder({ label: 'frame-cursor-probe' });
+        this._encodeBlackholePassOnly(encoder, state, camData, simTime, 0.0, 0.0);
+        this.cursorProbe.encodeReadback(encoder);
+        this._submitFrame(encoder.finish());
+        return true;
       }
       return false;
     }
@@ -783,7 +1051,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeBlackholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 1.0, Boolean(state.paused));
+        this._encodeBlackholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 1.0, Boolean(state.paused), {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(encoder, state, w, h, simTime, this.frameIndex, offscreenTex.createView());
@@ -844,9 +1114,13 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
+    this.adaptiveTiles?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
+    this.mriDiskTex?.[0]?.destroy();
+    this.mriDiskTex?.[1]?.destroy();
     this.blackbodyTex?.destroy();
     this.blueNoiseTex?.destroy();
     if (this.skyTex && this.skyTex !== this.procSkyTex) {
@@ -854,6 +1128,7 @@ export class Renderer {
     }
     this.procSkyTex?.destroy();
     this.bhUniformBuf?.destroy();
+    this.diskSimUbo?.destroy();
     try {
       this.context?.unconfigure?.();
     } catch {

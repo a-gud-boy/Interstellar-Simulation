@@ -1,11 +1,11 @@
 use std::f32::consts::PI;
-use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::renderer::adaptive_tiles::{ADAPTIVE_TILE_SIZE, AdaptiveTilePass};
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
+use crate::renderer::{SharedGpuAssets, WormholeComputePipelines};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
     SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
@@ -835,7 +835,8 @@ pub struct WormholeSim {
     sim_time: f32,
 
     camera: WormholeCamera,
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipelines: WormholeComputePipelines,
+    adaptive_tiles: AdaptiveTilePass,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -844,12 +845,8 @@ impl WormholeSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
         assets.ensure_procedural_sky_a();
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::Wormhole,
-            "wormhole",
-            SimBglKind::Wormhole,
-            shaders::WORMHOLE,
-        );
+        let pipelines = assets.get_or_create_wormhole_compute_pipelines();
+        let adaptive_tiles = AdaptiveTilePass::new(&assets.device, &assets.queue);
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wormhole-ubo"),
             size: std::mem::size_of::<WormholeUniforms>() as u64,
@@ -881,9 +878,88 @@ impl WormholeSim {
             auto_orbit: p.auto_orbit,
             sim_time: 0.0,
             camera: WormholeCamera::from_preset(p),
-            pipeline,
+            pipelines,
+            adaptive_tiles,
             ubo,
             bind_group,
+        }
+    }
+
+    pub fn adaptive_tiles(&self) -> &AdaptiveTilePass {
+        &self.adaptive_tiles
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_wormhole_compute(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        mut profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.adaptive_tiles
+            .ensure_size(&assets.device, &assets.queue, render_width, render_height);
+
+        let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);
+        assets
+            .queue
+            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
+
+        let output_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wormhole-out-bg"),
+            layout: &self.pipelines.output_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.adaptive_tiles.tile_worklist_buffer().as_entire_binding(),
+                },
+            ],
+        });
+
+        let wg_x = render_width.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
+        let wg_y = render_height.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
+
+        {
+            let ts = profiler
+                .as_deref_mut()
+                .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wormhole-primary"),
+                timestamp_writes: ts,
+            });
+            pass.set_pipeline(&self.pipelines.primary);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &output_bg, &[]);
+            pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        let ts_classify = profiler
+            .as_deref_mut()
+            .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+        self.adaptive_tiles
+            .encode_classify(&assets.device, encoder, scene_view, ts_classify);
+
+        {
+            let ts_refine =
+                profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wormhole-refine"),
+                timestamp_writes: ts_refine,
+            });
+            pass.set_pipeline(&self.pipelines.refine);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &output_bg, &[]);
+            pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+            pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
         }
     }
 
@@ -961,6 +1037,26 @@ impl WormholeSim {
 impl Simulation for WormholeSim {
     fn id(&self) -> SimId {
         SimId::Wormhole
+    }
+
+    fn requires_scene_storage(&self) -> bool {
+        true
+    }
+
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        let l = self.camera.l;
+        let n0 = self.camera.n0;
+        let mut frame = TaaCameraFrame::from_basis9(
+            self.camera.basis,
+            [n0[0] * l, n0[1] * l, n0[2] * l],
+            self.camera.fov,
+        );
+        frame.has_pos = l.abs() > 0.5;
+        Some(frame)
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1389,6 +1485,31 @@ impl Simulation for WormholeSim {
         self.bind_group = assets.build_wormhole_bind_group(&self.ubo);
     }
 
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        _dt: f32,
+        _hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.encode_wormhole_compute(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            profiler,
+        );
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1400,19 +1521,17 @@ impl Simulation for WormholeSim {
         jitter: [f32; 2],
         _dt: f32,
         _hard_reset: bool,
-        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        _timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);
-        assets
-            .queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
+        self.encode_wormhole_compute(
+            assets,
             encoder,
-            "wormhole-raytrace",
             scene_view,
-            &self.pipeline,
-            &self.bind_group,
-            timestamp_writes,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            None,
         );
     }
 }

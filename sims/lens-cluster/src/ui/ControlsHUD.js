@@ -68,6 +68,25 @@ const CONTROL_SECTIONS = [
         step: 0.05,
         format: (v) => `${v.toFixed(2)}×`,
       },
+      {
+        type: 'segmented',
+        key: 'subhaloCount',
+        label: 'Subhalo Catalog Size',
+        options: [
+          { value: 6, label: '6' },
+          { value: 32, label: '32' },
+          { value: 64, label: '64' },
+          { value: 128, label: '128' },
+          { value: 256, label: '256' },
+        ],
+      },
+      {
+        type: 'action',
+        key: 'clearClumps',
+        action: 'clearClumps',
+        label: 'Interactive Mass Clumps (M)',
+        buttonLabel: 'Clear Clumps',
+      },
     ],
   },
   {
@@ -78,10 +97,11 @@ const CONTROL_SECTIONS = [
       {
         type: 'segmented',
         key: 'dragMode',
-        label: 'Pointer Mode (T)',
+        label: 'Pointer Mode (T / M)',
         options: [
           { value: 0, label: 'Orbit View' },
           { value: 1, label: 'Drag Source' },
+          { value: 2, label: 'Place Mass' },
         ],
       },
       {
@@ -549,6 +569,25 @@ export function createHUD({
               }
             },
           });
+        } else if (spec.type === 'action') {
+          const labelRow = document.createElement('div');
+          labelRow.className = 'control-label-row';
+
+          const label = document.createElement('span');
+          label.className = 'control-label';
+          label.textContent = spec.label;
+
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.id = controlId;
+          btn.className = 'segmented-btn';
+          btn.style.padding = '4px 12px';
+          btn.style.flex = '0 0 auto';
+          btn.textContent = spec.buttonLabel || spec.label;
+          btn.addEventListener('click', () => onAction(spec.action || spec.key));
+
+          labelRow.append(label, btn);
+          row.appendChild(labelRow);
         }
 
         body.appendChild(row);
@@ -610,16 +649,18 @@ export function createHUD({
     }
 
     if ('dragMode' in targetState && btnDragMode) {
-      const isDragSource = Boolean(targetState.dragMode);
-      btnDragMode.setAttribute('aria-pressed', isDragSource ? 'true' : 'false');
+      const dm = Number(targetState.dragMode) | 0;
+      const isDragSource = dm === 1;
+      const isPlaceMass = dm === 2;
+      btnDragMode.setAttribute('aria-pressed', dm !== 0 ? 'true' : 'false');
       if (labelDragMode) {
-        labelDragMode.textContent = isDragSource ? 'Dragging' : 'Drag Src';
+        labelDragMode.textContent = isPlaceMass ? 'Place Mass' : isDragSource ? 'Dragging' : 'Drag Src';
       }
       setTextIfChanged(
         modeBadge,
         textCache,
         'modeBadge',
-        isDragSource ? 'Drag Source (β)' : skyStatusLabel
+        isPlaceMass ? 'Place Mass (M)' : isDragSource ? 'Drag Source (β)' : skyStatusLabel
       );
     }
   }

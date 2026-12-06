@@ -8,6 +8,8 @@
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { TDE_WGSL } from '../shaders/tde.wgsl.js';
+import { TDE_PARTICLES_WGSL } from '../shaders/tde_particles.wgsl.js';
+import { TDE_SPLAT_WGSL } from '../shaders/tde_splat.wgsl.js';
 import { computeTdeTelemetry, writeTdeFrameConstants } from './Physics.js';
 import {
   SharedPostPipeline,
@@ -16,8 +18,10 @@ import {
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import {
   createProceduralSkyTexture,
   createPlaceholderSkyTexture,
@@ -29,6 +33,17 @@ import {
 
 const VOLUME_SIZE = 128;
 const MAX_DPR = 1.5;
+const TDE_PARTICLE_COUNT = 65536;
+const SPLAT_GRID_X = 128;
+const SPLAT_GRID_Y = 48;
+const SPLAT_GRID_Z = 128;
+const SPLAT_TOTAL_VOXELS = SPLAT_GRID_X * SPLAT_GRID_Y * SPLAT_GRID_Z;
+
+function rotateTiltVec(v, angleRad) {
+  const c = Math.cos(angleRad);
+  const s = Math.sin(angleRad);
+  return [v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c];
+}
 
 export class Renderer {
   constructor({ canvas, adapter, adapterInfo, device, context, canvasFormat, hdrFormat, onDeviceLost }) {
@@ -43,6 +58,8 @@ export class Renderer {
     this.errors = [];
     this.shaderStatus = {};
     this.volumeBaked = false;
+    this.particlesSimulated = false;
+    this.particleCount = TDE_PARTICLE_COUNT;
     this.skyMapLoaded = false;
     this.skyDimensions = [2048, 1024];
     this.hdrFormat = hdrFormat || 'rgba16float';
@@ -64,12 +81,18 @@ export class Renderer {
     this._useQueueBackpressure = true;
 
     this.tdeBindGroup = null;
+    this.tdeExtraBindGroup = null;
+    this.cursorProbe = null;
+    this._particlesReset = true;
+    this._lastParticleSig = null;
+    this._lastPhaseSeen = null;
     this.post = null;
 
-    // CPU-side uniform scratch views (320 bytes = 20 vec4 slots for TdeUniforms)
+    // CPU-side uniform scratch views (320 bytes = 20 vec4 slots for TdeUniforms; 96 bytes = 6 vec4 slots for TdeParticleUniforms)
     this._tdeBufData = new ArrayBuffer(320);
     this._tdeF32 = new Float32Array(this._tdeBufData);
     this._tdeI32 = new Int32Array(this._tdeBufData);
+    this._tdeParticleF32 = new Float32Array(24);
   }
 
   static async create(canvas, options = {}) {
@@ -95,17 +118,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -195,10 +208,12 @@ export class Renderer {
     });
 
     device.pushErrorScope('validation');
-    const [modNoise, modMipmap, modTde] = await Promise.all([
+    const [modNoise, modMipmap, modTde, modParticles, modSplat] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
       this._compileModule('tde', TDE_WGSL, true),
+      this._compileModule('tdeParticles', TDE_PARTICLES_WGSL, true),
+      this._compileModule('tdeSplat', TDE_SPLAT_WGSL, true),
     ]);
 
     if (modNoise) {
@@ -241,6 +256,7 @@ export class Renderer {
     }
 
     if (modTde) {
+      this.cursorProbe = createCursorProbe(device);
       this.tdeBgl = device.createBindGroupLayout({
         label: 'tde-bgl',
         entries: [
@@ -259,9 +275,19 @@ export class Renderer {
           { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         ],
       });
+      this.tdeExtraBgl = device.createBindGroupLayout({
+        label: 'tde-extra-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        ],
+      });
       this.tdePipeline = device.createRenderPipeline({
         label: 'tde-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.tdeBgl] }),
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [this.tdeBgl, this.tdeExtraBgl, this.cursorProbe.bindGroupLayout],
+        }),
         vertex: { module: modTde, entryPoint: 'vs_main' },
         fragment: {
           module: modTde,
@@ -269,6 +295,78 @@ export class Renderer {
           targets: [{ format: this.hdrFormat }],
         },
         primitive: { topology: 'triangle-list' },
+      });
+    }
+
+    if (modParticles) {
+      this.tdeParticlesBgl = device.createBindGroupLayout({
+        label: 'tde-particles-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        ],
+      });
+      const partLayout = device.createPipelineLayout({ bindGroupLayouts: [this.tdeParticlesBgl] });
+      this.tdeParticlesInitPipeline = device.createComputePipeline({
+        label: 'tde-particles-init-pipe',
+        layout: partLayout,
+        compute: { module: modParticles, entryPoint: 'cs_init' },
+      });
+      this.tdeParticlesStepPipeline = device.createComputePipeline({
+        label: 'tde-particles-step-pipe',
+        layout: partLayout,
+        compute: { module: modParticles, entryPoint: 'cs_step' },
+      });
+    }
+
+    if (modSplat) {
+      this.tdeSplatClearBgl = device.createBindGroupLayout({
+        label: 'tde-splat-clear-bgl',
+        entries: [
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      this.tdeSplatDepositBgl = device.createBindGroupLayout({
+        label: 'tde-splat-deposit-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      this.tdeSplatResolveBgl = device.createBindGroupLayout({
+        label: 'tde-splat-resolve-bgl',
+        entries: [
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+          {
+            binding: 4,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+        ],
+      });
+      this.tdeSplatClearPipeline = device.createComputePipeline({
+        label: 'tde-splat-clear-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.tdeSplatClearBgl] }),
+        compute: { module: modSplat, entryPoint: 'cs_clear_splat' },
+      });
+      this.tdeSplatDepositPipeline = device.createComputePipeline({
+        label: 'tde-splat-deposit-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.tdeSplatDepositBgl] }),
+        compute: { module: modSplat, entryPoint: 'cs_splat_particles' },
+      });
+      this.tdeSplatResolvePipeline = device.createComputePipeline({
+        label: 'tde-splat-resolve-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.tdeSplatResolveBgl] }),
+        compute: { module: modSplat, entryPoint: 'cs_resolve_voxels' },
       });
     }
 
@@ -312,6 +410,8 @@ export class Renderer {
 
     this.volumeNoiseTex = this._bakeVolumeNoise();
     this.volumeNoiseView = this.volumeNoiseTex.createView();
+
+    this._initTdeParticlesAndVoxels();
 
     await device.queue.onSubmittedWorkDone();
     const syncStart = performance.now();
@@ -406,6 +506,260 @@ export class Renderer {
         { binding: 8, resource: this.blueNoiseView },
       ],
     });
+  }
+
+  _initTdeParticlesAndVoxels() {
+    const device = this.device;
+    this.tdeParticleUniformBuf = device.createBuffer({
+      label: 'tde-particle-ubo',
+      size: 96,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.particleBuf = device.createBuffer({
+      label: 'tde-particles-storage',
+      size: TDE_PARTICLE_COUNT * 48,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.splatAccumBuf = device.createBuffer({
+      label: 'tde-splat-accum-storage',
+      size: SPLAT_TOTAL_VOXELS * 32,
+      usage: GPUBufferUsage.STORAGE,
+    });
+
+    const makeDebrisTex = (label) =>
+      device.createTexture({
+        label,
+        size: [SPLAT_GRID_X, SPLAT_GRID_Y, SPLAT_GRID_Z],
+        dimension: '3d',
+        format: 'rgba16float',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+
+    this.debrisDtTex = makeDebrisTex('tde-debris-dt-3d');
+    this.debrisVelTex = makeDebrisTex('tde-debris-vel-3d');
+    this.debrisDtView = this.debrisDtTex.createView();
+    this.debrisVelView = this.debrisVelTex.createView();
+
+    if (this.tdeExtraBgl) {
+      this.tdeExtraBindGroup = device.createBindGroup({
+        label: 'tde-extra-bg',
+        layout: this.tdeExtraBgl,
+        entries: [
+          { binding: 0, resource: this.debrisDtView },
+          { binding: 1, resource: this.debrisVelView },
+          { binding: 2, resource: this.sLinearClamp },
+        ],
+      });
+    }
+    if (this.tdeParticlesBgl) {
+      this.tdeParticlesBindGroup = device.createBindGroup({
+        label: 'tde-particles-bg',
+        layout: this.tdeParticlesBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.tdeParticleUniformBuf } },
+          { binding: 1, resource: { buffer: this.particleBuf } },
+          { binding: 2, resource: this.debrisDtView },
+          { binding: 3, resource: this.debrisVelView },
+          { binding: 4, resource: this.sLinearClamp },
+        ],
+      });
+    }
+    if (this.tdeSplatClearBgl) {
+      this.tdeSplatClearBg = device.createBindGroup({
+        label: 'tde-splat-clear-bg',
+        layout: this.tdeSplatClearBgl,
+        entries: [{ binding: 2, resource: { buffer: this.splatAccumBuf } }],
+      });
+    }
+    if (this.tdeSplatDepositBgl) {
+      this.tdeSplatDepositBg = device.createBindGroup({
+        label: 'tde-splat-deposit-bg',
+        layout: this.tdeSplatDepositBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.tdeParticleUniformBuf } },
+          { binding: 1, resource: { buffer: this.particleBuf } },
+          { binding: 2, resource: { buffer: this.splatAccumBuf } },
+        ],
+      });
+    }
+    if (this.tdeSplatResolveBgl) {
+      this.tdeSplatResolveBg = device.createBindGroup({
+        label: 'tde-splat-resolve-bg',
+        layout: this.tdeSplatResolveBgl,
+        entries: [
+          { binding: 2, resource: { buffer: this.splatAccumBuf } },
+          { binding: 3, resource: this.debrisDtView },
+          { binding: 4, resource: this.debrisVelView },
+        ],
+      });
+    }
+
+    // Seed initial particles + 3D voxel splat immediately on startup
+    if (this.tdeParticlesInitPipeline && this.tdeSplatResolvePipeline) {
+      const initEnc = device.createCommandEncoder({ label: 'init-tde-particles' });
+      this._encodeTdeParticlesAndSplat(initEnc, {
+        spin: 0.78,
+        bhMassM6: 3.2,
+        starMassSolar: 1.0,
+        beta: 1.85,
+        tdePhase: 0.54,
+        streamTiltDeg: 7.0,
+        streamDensity: 1.35,
+        shockIntensity: 1.45,
+        diskTemp: 11200.0,
+        flowSpeed: 1.15,
+      }, 0.0, 0.016, false);
+      device.queue.submit([initEnc.finish()]);
+    }
+  }
+
+  _writeTdeParticleUniforms(state, simTime, dtSim) {
+    const tel = computeTdeTelemetry(state);
+    const f = this._tdeParticleF32;
+    const coreWorld = rotateTiltVec(tel.corePosLocal, tel.streamTiltRad);
+    const shockWorld = rotateTiltVec(tel.shockPosLocal, tel.streamTiltRad);
+
+    f[0] = tel.spin;
+    f[1] = tel.horizonR;
+    f[2] = tel.rpVis;
+    f[3] = tel.tdePhase;
+
+    f[4] = tel.ecc;
+    f[5] = tel.streamTiltRad;
+    f[6] = dtSim;
+    f[7] = Number.isFinite(Number(state?.flowSpeed)) ? Number(state.flowSpeed) : 1.15;
+
+    f[8] = coreWorld[0];
+    f[9] = coreWorld[1];
+    f[10] = coreWorld[2];
+    f[11] = tel.coreRadiusVis;
+
+    f[12] = shockWorld[0];
+    f[13] = shockWorld[1];
+    f[14] = shockWorld[2];
+    f[15] = Number.isFinite(Number(state?.diskTemp)) ? Number(state.diskTemp) : 11200.0;
+
+    f[16] = 34.0;
+    f[17] = 10.0;
+    f[18] = TDE_PARTICLE_COUNT;
+    f[19] = tel.beta;
+
+    f[20] = tel.swallowedDirect ? 1.0 : 0.0;
+    f[21] = Number.isFinite(Number(state?.streamDensity)) ? Number(state.streamDensity) : 1.35;
+    f[22] = Number.isFinite(Number(state?.shockIntensity)) ? Number(state.shockIntensity) : 1.45;
+    f[23] = simTime;
+
+    this.device.queue.writeBuffer(this.tdeParticleUniformBuf, 0, f);
+  }
+
+  _encodeSplatSequence(encoder) {
+    const wgClear = Math.ceil(SPLAT_TOTAL_VOXELS / 256);
+    const wgPart = Math.ceil(TDE_PARTICLE_COUNT / 128);
+
+    const pClr = encoder.beginComputePass({ label: 'tde-splat-clear' });
+    pClr.setPipeline(this.tdeSplatClearPipeline);
+    pClr.setBindGroup(0, this.tdeSplatClearBg);
+    pClr.dispatchWorkgroups(wgClear, 1, 1);
+    pClr.end();
+
+    const pDep = encoder.beginComputePass({ label: 'tde-splat-deposit' });
+    pDep.setPipeline(this.tdeSplatDepositPipeline);
+    pDep.setBindGroup(0, this.tdeSplatDepositBg);
+    pDep.dispatchWorkgroups(wgPart, 1, 1);
+    pDep.end();
+
+    const pRes = encoder.beginComputePass({ label: 'tde-splat-resolve' });
+    pRes.setPipeline(this.tdeSplatResolvePipeline);
+    pRes.setBindGroup(0, this.tdeSplatResolveBg);
+    pRes.dispatchWorkgroups(SPLAT_GRID_X / 4, SPLAT_GRID_Y / 4, SPLAT_GRID_Z / 4);
+    pRes.end();
+  }
+
+  _encodeTdeParticlesAndSplat(encoder, state, simTime, dtSec, isProgressive) {
+    if (
+      !this.tdeParticlesInitPipeline ||
+      !this.tdeParticlesStepPipeline ||
+      !this.tdeSplatClearPipeline ||
+      !this.tdeSplatDepositPipeline ||
+      !this.tdeSplatResolvePipeline
+    ) {
+      return;
+    }
+
+    const spin = Number(state?.spin ?? 0.78);
+    const beta = Number(state?.beta ?? 1.85);
+    const m6 = Number(state?.bhMassM6 ?? 3.2);
+    const mStar = Number(state?.starMassSolar ?? 1.0);
+    const tilt = Number(state?.streamTiltDeg ?? 7.0);
+    const phase = Number(state?.tdePhase ?? 0.54);
+
+    let needReset = this._particlesReset || !this._lastParticleSig;
+    if (!needReset) {
+      const p = this._lastParticleSig;
+      const phaseJump = this._lastPhaseSeen !== null ? Math.abs(phase - this._lastPhaseSeen) > 0.05 : false;
+      if (
+        Math.abs(spin - p[0]) > 1e-3 ||
+        Math.abs(beta - p[1]) > 1e-2 ||
+        Math.abs(m6 - p[2]) > 5e-2 ||
+        Math.abs(mStar - p[3]) > 5e-2 ||
+        Math.abs(tilt - p[4]) > 0.25 ||
+        Math.abs(phase - p[5]) > 0.14 ||
+        phaseJump
+      ) {
+        needReset = true;
+      }
+    }
+    this._lastPhaseSeen = phase;
+
+    const wgPart = Math.ceil(TDE_PARTICLE_COUNT / 128);
+    if (needReset) {
+      this._writeTdeParticleUniforms(state, simTime, 0.045);
+
+      const pInit = encoder.beginComputePass({ label: 'tde-particles-init' });
+      pInit.setPipeline(this.tdeParticlesInitPipeline);
+      pInit.setBindGroup(0, this.tdeParticlesBindGroup);
+      pInit.dispatchWorkgroups(wgPart, 1, 1);
+      pInit.end();
+
+      // Seed voxel grid, run 6 Kerr steps, re-splat so velocity dispersion triggers shock heating, run 6 more steps, final splat
+      this._encodeSplatSequence(encoder);
+      for (let i = 0; i < 6; i++) {
+        const pStep = encoder.beginComputePass({ label: 'tde-particles-warmup' });
+        pStep.setPipeline(this.tdeParticlesStepPipeline);
+        pStep.setBindGroup(0, this.tdeParticlesBindGroup);
+        pStep.dispatchWorkgroups(wgPart, 1, 1);
+        pStep.end();
+      }
+      this._encodeSplatSequence(encoder);
+      for (let i = 0; i < 6; i++) {
+        const pStep = encoder.beginComputePass({ label: 'tde-particles-warmup2' });
+        pStep.setPipeline(this.tdeParticlesStepPipeline);
+        pStep.setBindGroup(0, this.tdeParticlesBindGroup);
+        pStep.dispatchWorkgroups(wgPart, 1, 1);
+        pStep.end();
+      }
+      this._encodeSplatSequence(encoder);
+
+      this._particlesReset = false;
+      this._lastParticleSig = [spin, beta, m6, mStar, tilt, phase];
+      this.particlesSimulated = true;
+      return;
+    }
+
+    const flow = Number(state?.flowSpeed ?? 1.15);
+    if (!isProgressive && dtSec > 0.0 && flow > 0.001) {
+      const dtSub = Math.min(Math.max(dtSec, 0.004), 0.033) * 0.45 * 0.5;
+      this._writeTdeParticleUniforms(state, simTime, dtSub);
+      for (let sub = 0; sub < 2; sub++) {
+        const pStep = encoder.beginComputePass({ label: 'tde-particles-step' });
+        pStep.setPipeline(this.tdeParticlesStepPipeline);
+        pStep.setBindGroup(0, this.tdeParticlesBindGroup);
+        pStep.dispatchWorkgroups(wgPart, 1, 1);
+        pStep.end();
+      }
+      this._encodeSplatSequence(encoder);
+      this.particlesSimulated = true;
+    }
   }
 
   resize(resolutionScale = this.resolutionScale, maxDpr = this.maxDpr) {
@@ -512,6 +866,18 @@ export class Renderer {
     this._postDirty = true;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe?.getReading() || null;
+  }
+
   setProfilerEnabled(enabled) {
     this.profiler?.setEnabled(enabled);
   }
@@ -586,14 +952,18 @@ export class Renderer {
     this.device.queue.writeBuffer(this.tdeUniformBuf, 0, this._tdeBufData);
   }
 
-  _encodeTdeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+  _encodeTdeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive, dtSec = 0.016, opts = {}) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
+    this._encodeTdeParticlesAndSplat(encoder, state, simTime, dtSec, isProgressive);
     this._writeTdeUniforms(state, camData, simTime, jitterX, jitterY);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(opts.disableProbe),
+    });
 
     const sceneView = this.post?.getSceneView();
-    if (this.tdePipeline && this.tdeBindGroup && sceneView) {
+    if (this.tdePipeline && this.tdeBindGroup && this.tdeExtraBindGroup && this.cursorProbe && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -608,8 +978,14 @@ export class Renderer {
       });
       pass.setPipeline(this.tdePipeline);
       pass.setBindGroup(0, this.tdeBindGroup);
+      pass.setBindGroup(1, this.tdeExtraBindGroup);
+      pass.setBindGroup(2, this.cursorProbe.bindGroup);
       pass.draw(3);
       pass.end();
+    }
+
+    if (!opts.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
     }
 
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
@@ -618,6 +994,7 @@ export class Renderer {
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -690,6 +1067,13 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (this.cursorProbe?.hasActiveTarget() && this.cursorProbe?.isDirty()) {
+        this.profiler?.beginFrame();
+        const encoder = this.device.createCommandEncoder({ label: 'frame-probe' });
+        this._encodeTdeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 0.0, true);
+        this.profiler?.endFrame(encoder);
+        this._submitFrame(encoder.finish());
+        return false;
       }
       return false;
     }
@@ -712,9 +1096,10 @@ export class Renderer {
     const jitterX = blendFactor >= 0.999 ? 0.0 : halton(jitterIdx, 2) - 0.5;
     const jitterY = blendFactor >= 0.999 ? 0.0 : halton(jitterIdx, 3) - 0.5;
 
+    const dtSec = Math.max(0.0, Math.min(0.05, Number(options?.dt ?? 0.016)));
     this.profiler?.beginFrame();
     const encoder = this.device.createCommandEncoder({ label: 'frame-taa' });
-    this._encodeTdeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, false);
+    this._encodeTdeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, false, dtSec);
     this.post.encodeBloomAndAnamorphic(encoder, state);
     this.post.encodeComposite(encoder, state, this.width, this.height, simTime, this.frameIndex);
     this.profiler?.endFrame(encoder);
@@ -751,7 +1136,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeTdeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 1.0, Boolean(state.paused));
+        this._encodeTdeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 1.0, Boolean(state.paused), 0.016, {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(encoder, state, w, h, simTime, this.frameIndex, offscreenTex.createView());
@@ -811,6 +1198,7 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
@@ -820,6 +1208,11 @@ export class Renderer {
       this.skyTex.destroy();
     }
     this.procSkyTex?.destroy();
+    this.debrisDtTex?.destroy();
+    this.debrisVelTex?.destroy();
+    this.particleBuf?.destroy();
+    this.splatAccumBuf?.destroy();
+    this.tdeParticleUniformBuf?.destroy();
     this.tdeUniformBuf?.destroy();
     try {
       this.context?.unconfigure?.();

@@ -276,6 +276,28 @@ console.log('\n=== 6. WGSL 320-Byte Uniform Block & Uniformity Check ===');
     wgHasFields,
     '320-byte TdeUniforms + bindings 0..8 match canonical WGSL with strict uniformity (zero bare textureSample)'
   );
+
+  const partRaw = fs.readFileSync(path.join(ROOT, 'src/shaders/tde_particles.wgsl'), 'utf8');
+  const splatRaw = fs.readFileSync(path.join(ROOT, 'src/shaders/tde_splat.wgsl'), 'utf8');
+  const { TDE_PARTICLES_WGSL } = await import(path.join(ROOT, 'src/shaders/tde_particles.wgsl.js'));
+  const { TDE_SPLAT_WGSL } = await import(path.join(ROOT, 'src/shaders/tde_splat.wgsl.js'));
+  const forbiddenGlsl = /\b(isnan|isinf|inversesqrt|dFdx|dFdy|gl_FragCoord|gl_VertexID|texelFetch|textureGrad)\s*\(/;
+  assert(
+    partRaw.trim() === TDE_PARTICLES_WGSL.trim() &&
+      splatRaw.trim() === TDE_SPLAT_WGSL.trim() &&
+      partRaw.includes('fn cs_init(') &&
+      partRaw.includes('fn cs_step(') &&
+      splatRaw.includes('fn cs_clear_splat(') &&
+      splatRaw.includes('fn cs_splat_particles(') &&
+      splatRaw.includes('fn cs_resolve_voxels(') &&
+      TDE_WGSL.includes('@group(1) @binding(0) var uDebrisDensityTemp: texture_3d<f32>;') &&
+      TDE_WGSL.includes('@group(1) @binding(1) var uDebrisVel: texture_3d<f32>;') &&
+      !/\btextureSample\s*\(/.test(partRaw) &&
+      !/\btextureSample\s*\(/.test(splatRaw) &&
+      !forbiddenGlsl.test(partRaw) &&
+      !forbiddenGlsl.test(splatRaw),
+    'tde_particles.wgsl + tde_splat.wgsl + @group(1) 3D voxel sampling synced cleanly with zero GLSL-isms'
+  );
 }
 
 console.log(`\nSUMMARY: ${passed} passed, ${failed} failed`);

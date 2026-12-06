@@ -19,9 +19,9 @@ use interstellar_desktop::APP_VERSION;
 use interstellar_desktop::assets::{icon, sky};
 use interstellar_desktop::recorder::{CinemaRecorder, RecorderMode};
 use interstellar_desktop::renderer::post::{MAX_PROGRESSIVE_SAMPLES, MAX_RENDER_DPR, PostPipeline};
-use interstellar_desktop::renderer::profiler::{GpuPassProfiler, PassCategory};
+use interstellar_desktop::renderer::profiler::GpuPassProfiler;
 use interstellar_desktop::renderer::{
-    SharedGpuAssets, format_adapter_label, readback_rgba8_texture,
+    SharedGpuAssets, format_adapter_label, optional_device_features, readback_rgba8_texture,
 };
 use interstellar_desktop::settings::DesktopSettings;
 use interstellar_desktop::sims::{SimId, SimInput, Simulation, create_simulation};
@@ -256,6 +256,7 @@ struct InputTracker {
     modifiers: ModifiersState,
     cursor_pos: Option<[f64; 2]>,
     pending_drag_delta: [f32; 2],
+    pending_primary_click_pos: Option<[f32; 2]>,
     pending_scroll_y: f32,
     left_down_canvas: bool,
     right_down_canvas: bool,
@@ -279,6 +280,7 @@ impl Default for InputTracker {
             modifiers: ModifiersState::empty(),
             cursor_pos: None,
             pending_drag_delta: [0.0; 2],
+            pending_primary_click_pos: None,
             pending_scroll_y: 0.0,
             left_down_canvas: false,
             right_down_canvas: false,
@@ -301,6 +303,7 @@ impl Default for InputTracker {
 impl InputTracker {
     fn clear(&mut self) {
         self.pending_drag_delta = [0.0; 2];
+        self.pending_primary_click_pos = None;
         self.pending_scroll_y = 0.0;
         self.left_down_canvas = false;
         self.right_down_canvas = false;
@@ -352,6 +355,7 @@ impl InputTracker {
 
     fn take_sim_input(&mut self, viewport_w: f32, viewport_h: f32) -> SimInput {
         let delta = self.pending_drag_delta;
+        let click_pos = self.pending_primary_click_pos.take();
         let scroll = self.pending_scroll_y;
         self.pending_drag_delta = [0.0; 2];
         self.pending_scroll_y = 0.0;
@@ -363,6 +367,7 @@ impl InputTracker {
             secondary_drag: self.right_down_canvas,
             shift_down: self.modifiers.shift_key() || self.middle_down_canvas,
             drag_delta: delta,
+            primary_click_pos: click_pos,
             scroll_y: scroll,
             key_w: self.key_w,
             key_s: self.key_s,
@@ -382,6 +387,13 @@ impl InputTracker {
 enum AppScreen {
     Home,
     Sim,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CinemaCaptureState {
+    target_samples: u32,
+    prev_paused: bool,
+    prev_auto_orbit: bool,
 }
 
 struct SimRuntime {
@@ -414,6 +426,7 @@ struct RuntimeState {
     hud: HudState,
     settings: DesktopSettings,
     recorder: Option<CinemaRecorder>,
+    cinema_capture: Option<CinemaCaptureState>,
     input: InputTracker,
     frame_interval: Duration,
     max_fps_explicit: bool,
@@ -455,16 +468,7 @@ impl RuntimeState {
 
         let adapter_info = adapter.get_info();
         let adapter_label = format_adapter_label(&adapter_info);
-        let mut required_features = wgpu::Features::empty();
-        if adapter
-            .features()
-            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
-        {
-            required_features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
-        }
-        if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-            required_features |= wgpu::Features::TIMESTAMP_QUERY;
-        }
+        let required_features = optional_device_features(&adapter, true);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("interstellar-desktop-device"),
             required_features,
@@ -579,6 +583,7 @@ impl RuntimeState {
             },
             settings,
             recorder: None,
+            cinema_capture: None,
             input: InputTracker::default(),
             frame_interval: Duration::from_secs_f64(1.0 / cli.max_fps.max(15) as f64),
             max_fps_explicit: cli.max_fps_explicit,
@@ -607,6 +612,7 @@ impl RuntimeState {
 
     fn enter_home(&mut self) {
         self.stop_recording(false);
+        self.cancel_cinema_capture(None);
         self.screen = AppScreen::Home;
         self.input.clear();
         self.hud.hud_hidden = false;
@@ -623,6 +629,7 @@ impl RuntimeState {
 
     fn enter_sim(&mut self, sim_id: SimId, preset: Option<usize>) {
         self.stop_recording(false);
+        self.cancel_cinema_capture(None);
         let win_w = self.surface_config.width.max(1);
         let win_h = self.surface_config.height.max(1);
         let scale_factor = self.window.scale_factor() as f32;
@@ -652,7 +659,7 @@ impl RuntimeState {
                 sim.rebuild_bind_groups(&mut assets);
             }
             let res_scale = (sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
-            let post = PostPipeline::new(
+            let mut post = PostPipeline::new(
                 &assets.device,
                 &assets.queue,
                 assets.s_linear_clamp.clone(),
@@ -663,6 +670,9 @@ impl RuntimeState {
                 max_dpr,
                 res_scale,
             );
+            post.set_scene_storage_required(&assets.device, sim.requires_scene_storage());
+            post.set_auto_exposure(self.hud.auto_exposure);
+            post.set_exposure_ev_bias(self.hud.exposure_ev_bias);
             let glass_tex_id = self.egui_renderer.register_native_texture(
                 &assets.device,
                 &post.glass_backdrop_rt.view,
@@ -681,6 +691,8 @@ impl RuntimeState {
                 sr.sim = create_simulation(sim_id, &mut sr.assets);
                 self.hud.open_sections.clear();
             }
+            sr.post
+                .set_scene_storage_required(&sr.assets.device, sr.sim.requires_scene_storage());
             if let Some(idx) = preset {
                 sr.sim.apply_preset(idx);
             }
@@ -859,6 +871,126 @@ impl RuntimeState {
         }
     }
 
+    fn start_cinema_capture(&mut self) {
+        if self.recorder.is_some() {
+            self.hud
+                .show_toast("Stop Cinema Recorder before Cinema Capture");
+            return;
+        }
+        if self.cinema_capture.is_some() {
+            self.cancel_cinema_capture(Some("Cinema Capture cancelled"));
+            return;
+        }
+        let Some(sr) = &mut self.sim_rt else {
+            return;
+        };
+        let prev_paused = sr.sim.paused();
+        let prev_auto_orbit = sr.sim.auto_orbit();
+        sr.sim.set_paused(true);
+        if sr.sim.auto_orbit() {
+            sr.sim.toggle_auto_orbit();
+        }
+        sr.post.release_cinema_accum();
+        sr.post.reset_accumulation(true);
+
+        self.cinema_capture = Some(CinemaCaptureState {
+            target_samples: MAX_PROGRESSIVE_SAMPLES,
+            prev_paused,
+            prev_auto_orbit,
+        });
+        self.hud.cinema_capture_active = true;
+        self.hud.cinema_capture_samples = 0;
+        self.hud.cinema_capture_target = MAX_PROGRESSIVE_SAMPLES;
+        self.hud.invalidate_metadata();
+        self.needs_redraw = true;
+    }
+
+    fn cancel_cinema_capture(&mut self, toast: Option<&str>) {
+        let Some(cc) = self.cinema_capture.take() else {
+            return;
+        };
+        if let Some(sr) = &mut self.sim_rt {
+            sr.sim.set_paused(cc.prev_paused);
+            if sr.sim.auto_orbit() != cc.prev_auto_orbit {
+                sr.sim.toggle_auto_orbit();
+            }
+            if !cc.prev_paused {
+                sr.post.release_cinema_accum();
+            }
+        }
+        self.hud.cinema_capture_active = false;
+        self.hud.cinema_capture_samples = 0;
+        self.hud.invalidate_metadata();
+        if let Some(msg) = toast {
+            self.hud.show_toast(msg);
+        }
+        self.needs_redraw = true;
+    }
+
+    fn finish_cinema_capture(&mut self) {
+        let Some(cc) = self.cinema_capture.take() else {
+            return;
+        };
+        self.hud.cinema_capture_active = false;
+        self.hud.cinema_capture_samples = 0;
+        self.hud.invalidate_metadata();
+
+        if let Some(sr) = &mut self.sim_rt {
+            let lossless_f32 = sr.post.cinema_accum_samples() > 0;
+            let dir = screenshot_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let path = dir.join(format!(
+                "{}_cinema_{}spp_{}.png",
+                sr.sim.id().cli_name(),
+                cc.target_samples,
+                ts
+            ));
+            let rgba = readback_rgba8_texture(
+                &sr.assets.device,
+                &sr.assets.queue,
+                &sr.post.composite_rt.texture,
+                sr.post.composite_rt.width,
+                sr.post.composite_rt.height,
+            );
+            match image::save_buffer(
+                &path,
+                &rgba,
+                sr.post.composite_rt.width,
+                sr.post.composite_rt.height,
+                image::ColorType::Rgba8,
+            ) {
+                Ok(()) => {
+                    let mode_tag = if lossless_f32 { "rgba32float" } else { "TAA" };
+                    let msg = format!(
+                        "Cinema Capture ({}x {mode_tag}) -> {}",
+                        cc.target_samples,
+                        path.display()
+                    );
+                    println!("[interstellar-desktop] {msg}");
+                    self.hud.show_toast(msg);
+                }
+                Err(err) => {
+                    let msg = format!("Cinema Capture PNG save failed: {err}");
+                    eprintln!("[interstellar-desktop] {msg}");
+                    self.hud.show_toast(msg);
+                }
+            }
+
+            sr.sim.set_paused(cc.prev_paused);
+            if sr.sim.auto_orbit() != cc.prev_auto_orbit {
+                sr.sim.toggle_auto_orbit();
+            }
+            if !cc.prev_paused {
+                sr.post.release_cinema_accum();
+            }
+        }
+        self.needs_redraw = true;
+    }
+
     fn capture_png(&mut self) {
         let Some(sr) = &self.sim_rt else {
             return;
@@ -931,6 +1063,7 @@ impl RuntimeState {
                     }
                 }
                 HudAction::SelectPreset(idx) => {
+                    self.cancel_cinema_capture(None);
                     if let Some(sr) = &mut self.sim_rt {
                         sr.sim.apply_preset(idx);
                         sr.post.reset_accumulation(true);
@@ -954,6 +1087,7 @@ impl RuntimeState {
                     }
                 }
                 HudAction::ResetCamera => {
+                    self.cancel_cinema_capture(None);
                     if let Some(sr) = &mut self.sim_rt {
                         sr.sim.reset_camera();
                         sr.post.reset_accumulation(true);
@@ -961,6 +1095,9 @@ impl RuntimeState {
                 }
                 HudAction::CapturePng => {
                     self.capture_png();
+                }
+                HudAction::ToggleCinemaCapture => {
+                    self.start_cinema_capture();
                 }
                 HudAction::ToggleHud => {
                     self.hud.hud_hidden = !self.hud.hud_hidden;
@@ -989,6 +1126,19 @@ impl RuntimeState {
                         self.hud.switcher_query.clear();
                         self.hud.switcher_focus_search = false;
                         self.hud.help_tab = HelpTab::Controls;
+                    }
+                }
+                HudAction::SetAutoExposure(enabled) => {
+                    self.hud.auto_exposure = enabled;
+                    if let Some(sr) = &mut self.sim_rt {
+                        sr.post.set_auto_exposure(enabled);
+                    }
+                }
+                HudAction::SetExposureEvBias(ev) => {
+                    let clamped = ev.clamp(-3.0, 3.0);
+                    self.hud.exposure_ev_bias = clamped;
+                    if let Some(sr) = &mut self.sim_rt {
+                        sr.post.set_exposure_ev_bias(clamped);
                     }
                 }
                 HudAction::SetVsync(v) => {
@@ -1057,6 +1207,24 @@ impl RuntimeState {
                         self.hud.profiler_snapshot = sr.profiler.snapshot();
                     }
                 }
+                HudAction::ToggleCursorProbe => {
+                    let supported = self
+                        .sim_rt
+                        .as_ref()
+                        .is_some_and(|sr| sr.sim.supports_cursor_probe());
+                    if supported {
+                        self.hud.cursor_probe_open = !self.hud.cursor_probe_open;
+                        if let Some(sr) = &mut self.sim_rt {
+                            sr.assets
+                                .cursor_probe
+                                .set_enabled(self.hud.cursor_probe_open);
+                            self.hud.cursor_probe_snapshot = sr.assets.cursor_probe.snapshot();
+                        }
+                        if !self.hud.cursor_probe_open {
+                            self.hud.cursor_screen_pos = None;
+                        }
+                    }
+                }
                 HudAction::TogglePhysicsTour => {
                     self.hud.physics_tour_open = !self.hud.physics_tour_open;
                     if self.hud.physics_tour_open {
@@ -1081,6 +1249,7 @@ impl RuntimeState {
                     self.hud.physics_tour_step = idx;
                 }
                 HudAction::ToggleRecording => {
+                    self.cancel_cinema_capture(None);
                     if self.recorder.is_some() {
                         self.stop_recording(true);
                     } else {
@@ -1100,6 +1269,11 @@ impl RuntimeState {
                     reset_primary,
                     resolution_changed,
                 } => {
+                    if reset_primary || resolution_changed {
+                        self.cancel_cinema_capture(Some(
+                            "Cinema Capture cancelled (parameter changed)",
+                        ));
+                    }
                     if resolution_changed {
                         self.drag_settle_until = None;
                         self.interactive_scale_active = false;
@@ -1170,6 +1344,11 @@ impl RuntimeState {
             return;
         }
 
+        if code == KeyCode::Escape && self.cinema_capture.is_some() {
+            self.cancel_cinema_capture(Some("Cinema Capture cancelled"));
+            return;
+        }
+
         if code == KeyCode::Escape && self.hud.help_open {
             self.hud.help_open = false;
             self.needs_redraw = true;
@@ -1201,11 +1380,35 @@ impl RuntimeState {
                 KeyCode::Space => actions.push(HudAction::TogglePause),
                 KeyCode::KeyO => actions.push(HudAction::ToggleAutoOrbit),
                 KeyCode::KeyR => actions.push(HudAction::ResetCamera),
-                KeyCode::KeyP => actions.push(HudAction::CapturePng),
+                KeyCode::KeyP => {
+                    if self.input.modifiers.shift_key() {
+                        actions.push(HudAction::ToggleCinemaCapture);
+                    } else {
+                        actions.push(HudAction::CapturePng);
+                    }
+                }
                 KeyCode::KeyH => actions.push(HudAction::ToggleHud),
                 KeyCode::KeyT => actions.push(HudAction::TriggerSpecial),
+                KeyCode::KeyM => {
+                    if let Some(sr) = &mut self.sim_rt
+                        && sr.sim.id() == SimId::LensCluster
+                    {
+                        let next_mode = if sr.sim.get_i32("dragMode") == 2 { 0 } else { 2 };
+                        let _ = sr.sim.set_i32("dragMode", next_mode);
+                        self.needs_redraw = true;
+                    }
+                }
                 KeyCode::KeyC => actions.push(HudAction::ToggleDrawer),
                 KeyCode::KeyG => actions.push(HudAction::ToggleProfiler),
+                KeyCode::KeyX => {
+                    if self
+                        .sim_rt
+                        .as_ref()
+                        .is_some_and(|sr| sr.sim.supports_cursor_probe())
+                    {
+                        actions.push(HudAction::ToggleCursorProbe);
+                    }
+                }
                 KeyCode::KeyI => actions.push(HudAction::TogglePhysicsTour),
                 KeyCode::KeyV => actions.push(HudAction::ToggleRecording),
                 KeyCode::BracketLeft if self.hud.physics_tour_open => {
@@ -1331,6 +1534,7 @@ impl RuntimeState {
         self.queue.submit(cmd_bufs);
         if let Some(sr) = &mut self.sim_rt {
             sr.profiler.after_submit();
+            sr.assets.cursor_probe.after_submit();
         }
         self.queue.present(frame);
 
@@ -1396,13 +1600,17 @@ impl RuntimeState {
         } else {
             self.interactive_scale_active = false;
         }
-        let drag_scale_factor = if self.interactive_scale_active && self.recorder.is_none() {
+        let cinema_target = self.cinema_capture.map(|c| c.target_samples);
+        let drag_scale_factor = if self.interactive_scale_active
+            && self.recorder.is_none()
+            && cinema_target.is_none()
+        {
             0.75
         } else {
             1.0
         };
         let mut sim_input = self.input.take_sim_input(vp_w, vp_h);
-        let mut step_dt = dt;
+        let mut step_dt = if cinema_target.is_some() { 0.0 } else { dt };
         let rec_mode_u = if let Some(rec) = &self.recorder {
             step_dt = rec.fixed_dt();
             if rec.mode == RecorderMode::Turntable {
@@ -1438,7 +1646,18 @@ impl RuntimeState {
         let win_h = self.surface_config.height.max(1);
         let max_dpr = self.max_dpr;
 
-        let (free_textures, cmd_bufs, repaint_delay, ran_raytrace, sim_idle_ready, sky_loaded_now) = {
+        let pointer_over_hud = self.egui_ctx.is_pointer_over_egui();
+
+        let (
+            free_textures,
+            cmd_bufs,
+            repaint_delay,
+            ran_raytrace,
+            sim_idle_ready,
+            sky_loaded_now,
+            cancel_cinema_moved,
+            cinema_ready_to_finish,
+        ) = {
             let sr = self
                 .sim_rt
                 .as_mut()
@@ -1490,10 +1709,19 @@ impl RuntimeState {
             if outcome.reset_accumulation {
                 sr.post.reset_accumulation(true);
             }
+            let cancel_cinema_moved = cinema_target.is_some()
+                && (outcome.camera_moved || outcome.reset_accumulation);
 
-            let post_params = sr.sim.post_params(outcome.camera_moved, outcome.sim_time);
+            let mut post_params = sr.sim.post_params(outcome.camera_moved, outcome.sim_time);
+            if cinema_target.is_some() {
+                post_params.paused = true;
+            }
             let hard_reset = sr.post.sample_count == 0;
-            let plan = sr.post.plan_frame(&post_params);
+            let plan = if let Some(cap) = cinema_target {
+                sr.post.plan_frame_with_max_samples(&post_params, cap)
+            } else {
+                sr.post.plan_frame(&post_params)
+            };
 
             if plan.run_raytrace && !was_sim_idle && raw_dt > 0.0005 && raw_dt < 0.5 {
                 let inst_fps = 1.0 / raw_dt;
@@ -1513,15 +1741,48 @@ impl RuntimeState {
                         label: Some("desktop-frame-encoder"),
                     });
 
+            sr.assets.cursor_probe.poll_completed();
+            let probe_supported = sr.sim.supports_cursor_probe();
+            let probe_active_ui = self.hud.cursor_probe_open && probe_supported;
+            sr.assets.cursor_probe.set_enabled(probe_active_ui);
+            if probe_active_ui {
+                if let Some([cx, cy]) = self.input.cursor_pos
+                    && !pointer_over_hud
+                    && cx >= 0.0
+                    && cy >= 0.0
+                    && cx < win_w as f64
+                    && cy < win_h as f64
+                {
+                    let nx = (cx as f32 / win_w as f32).clamp(0.0, 1.0);
+                    let ny = (cy as f32 / win_h as f32).clamp(0.0, 1.0);
+                    sr.assets.cursor_probe.set_cursor_normalized(nx, ny, true);
+                    self.hud.cursor_screen_pos =
+                        Some([cx as f32 / ppp.max(1.0), cy as f32 / ppp.max(1.0)]);
+                } else {
+                    sr.assets.cursor_probe.set_cursor_normalized(0.5, 0.5, false);
+                    self.hud.cursor_screen_pos = None;
+                }
+            } else {
+                self.hud.cursor_screen_pos = None;
+            }
+            sr.assets.cursor_probe.prepare_frame(
+                &sr.assets.queue,
+                sr.post.render_width,
+                sr.post.render_height,
+                sr.post.frame_index,
+                false,
+            );
+            self.hud.cursor_probe_snapshot = sr.assets.cursor_probe.snapshot();
+
             sr.profiler.set_enabled(self.hud.profiler_open);
             let prof_active = self.hud.profiler_open && (plan.run_raytrace || plan.run_post);
             if prof_active {
                 sr.profiler.begin_frame();
             }
 
+            let mut probe_ran = false;
             if plan.run_raytrace {
-                let ts_ray = sr.profiler.timestamp_writes_for(PassCategory::Raymarch);
-                sr.sim.encode_frame_timed(
+                sr.sim.encode_frame_profiled(
                     &sr.assets,
                     &mut encoder,
                     &sr.post.scene_rt.view,
@@ -1531,14 +1792,39 @@ impl RuntimeState {
                     plan.jitter,
                     step_dt,
                     hard_reset,
-                    ts_ray,
+                    if prof_active {
+                        Some(&mut sr.profiler)
+                    } else {
+                        None
+                    },
                 );
+                sr.assets.cursor_probe.encode_readback(&mut encoder);
+                sr.post.set_camera_frame(sr.sim.taa_camera_frame());
                 sr.post.encode_taa_timed(
+                    &sr.assets.device,
                     &sr.assets.queue,
                     &mut encoder,
                     &plan,
                     Some(&mut sr.profiler),
                 );
+            } else if probe_supported
+                && sr.assets.cursor_probe.has_active_target()
+                && sr.assets.cursor_probe.is_dirty()
+            {
+                sr.sim.encode_frame_timed(
+                    &sr.assets,
+                    &mut encoder,
+                    &sr.post.scene_rt.view,
+                    sr.post.render_width,
+                    sr.post.render_height,
+                    sr.post.frame_index,
+                    [0.0, 0.0],
+                    step_dt,
+                    false,
+                    None,
+                );
+                sr.assets.cursor_probe.encode_readback(&mut encoder);
+                probe_ran = true;
             }
 
             let show_glass = !self.hud.hud_hidden;
@@ -1562,6 +1848,12 @@ impl RuntimeState {
             }
 
             let sample_count = sr.post.sample_count;
+            if let Some(cap) = cinema_target {
+                self.hud.cinema_capture_samples = sample_count.min(cap);
+            }
+            let cinema_ready_to_finish = cinema_target.is_some_and(|cap| sample_count >= cap)
+                && !cancel_cinema_moved;
+            let hud_max_samples = cinema_target.unwrap_or(MAX_PROGRESSIVE_SAMPLES);
             let glass_tex_id = if self.hud.hud_hidden {
                 None
             } else {
@@ -1583,7 +1875,7 @@ impl RuntimeState {
                     glass_tex_id,
                     hud_fps,
                     sample_count,
-                    MAX_PROGRESSIVE_SAMPLES,
+                    hud_max_samples,
                 );
             });
 
@@ -1650,6 +1942,8 @@ impl RuntimeState {
 
             let sim_idle_ready = !plan.run_raytrace
                 && !plan.run_post
+                && !probe_ran
+                && !sr.assets.cursor_probe.has_in_flight()
                 && !outcome.camera_moved
                 && !sr.assets.is_sky_loading();
 
@@ -1663,14 +1957,23 @@ impl RuntimeState {
                 plan.run_raytrace,
                 sim_idle_ready,
                 sky_loaded_now,
+                cancel_cinema_moved,
+                cinema_ready_to_finish,
             )
         };
 
         self.queue.submit(cmd_bufs);
         if let Some(sr) = &mut self.sim_rt {
             sr.profiler.after_submit();
+            sr.assets.cursor_probe.after_submit();
         }
         self.queue.present(frame);
+
+        if cancel_cinema_moved {
+            self.cancel_cinema_capture(Some("Cinema Capture cancelled (camera moved)"));
+        } else if cinema_ready_to_finish {
+            self.finish_cinema_capture();
+        }
 
         let mut rec_done = false;
         if let Some(rec) = &mut self.recorder
@@ -1724,6 +2027,7 @@ impl RuntimeState {
 
         let sim_still_active = !sim_idle_ready
             || self.recorder.is_some()
+            || self.cinema_capture.is_some()
             || self.input.any_key_held()
             || self.input.is_dragging()
             || self.drag_settle_until.is_some()
@@ -1877,6 +2181,11 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
                         if pressed {
                             if !pointer_over_hud {
                                 rt.input.left_down_canvas = true;
+                                let ppp = (rt.window.scale_factor() as f32).max(1.0);
+                                rt.input.pending_primary_click_pos = rt
+                                    .input
+                                    .cursor_pos
+                                    .map(|p| [(p[0] as f32) / ppp, (p[1] as f32) / ppp]);
                                 if let Some(pos) = rt.input.cursor_pos {
                                     if let Some((prev_at, prev_pos)) = rt.input.last_left_click_at {
                                         let dist_sq = (pos[0] - prev_pos[0]).powi(2)
@@ -2077,13 +2386,7 @@ fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
     .expect("No GPU adapter available for --export-parity");
 
     let adapter_info = adapter.get_info();
-    let mut required_features = wgpu::Features::empty();
-    if adapter
-        .features()
-        .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
-    {
-        required_features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
-    }
+    let required_features = optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("export-parity-device"),
         required_features,
@@ -2134,6 +2437,7 @@ fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
     let mut manifest_entries = Vec::new();
     for sim_id in targets {
         let mut sim = create_simulation(sim_id, &mut assets);
+        post.set_scene_storage_required(&assets.device, sim.requires_scene_storage());
         sim.apply_preset(0);
         sim.set_paused(true);
         let input = SimInput {
@@ -2175,7 +2479,8 @@ fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
             0.0,
             true,
         );
-        post.encode_taa(&assets.queue, &mut encoder, &plan);
+        post.set_camera_frame(sim.taa_camera_frame());
+        post.encode_taa(&assets.device, &assets.queue, &mut encoder, &plan);
         post.encode_post_and_composite(&assets.queue, &mut encoder, &post_params, false);
         assets.queue.submit([encoder.finish()]);
         let _ = assets.device.poll(wgpu::PollType::wait_indefinitely());

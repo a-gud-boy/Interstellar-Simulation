@@ -19,5 +19,21 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
 
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4f {
-  return textureSampleLevel(srcTex, srcSampler, in.uv, 0.0);
+  let dims = max(vec2f(textureDimensions(srcTex, 0)), vec2f(1.0));
+  let texel = 1.0 / dims;
+  let u0 = fract(in.uv.x - 0.5 * texel.x);
+  let u1 = fract(in.uv.x + 0.5 * texel.x);
+  let v0 = clamp(in.uv.y - 0.5 * texel.y, 0.0005, 0.9995);
+  let v1 = clamp(in.uv.y + 0.5 * texel.y, 0.0005, 0.9995);
+
+  let s00 = pow(max(textureSampleLevel(srcTex, srcSampler, vec2f(u0, v0), 0.0).rgb, vec3f(0.0)), vec3f(2.2));
+  let s10 = pow(max(textureSampleLevel(srcTex, srcSampler, vec2f(u1, v0), 0.0).rgb, vec3f(0.0)), vec3f(2.2));
+  let s01 = pow(max(textureSampleLevel(srcTex, srcSampler, vec2f(u0, v1), 0.0).rgb, vec3f(0.0)), vec3f(2.2));
+  let s11 = pow(max(textureSampleLevel(srcTex, srcSampler, vec2f(u1, v1), 0.0).rgb, vec3f(0.0)), vec3f(2.2));
+
+  let avgLin = 0.25 * (s00 + s10 + s01 + s11);
+  let maxLin = max(max(s00, s10), max(s01, s11));
+  let prefiltered = mix(avgLin, maxLin, 0.12);
+  let outSrgb = pow(max(prefiltered, vec3f(0.0)), vec3f(1.0 / 2.2));
+  return vec4f(clamp(outSrgb, vec3f(0.0), vec3f(1.0)), 1.0);
 }

@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.5.1-beta] - 2026-12-07
+
+- **Post-WebGL2 WebGPU Compute Pipeline Upgrades (Phases 1–16, WebGPU + Native Rust `wgpu` Desktop)**:
+  - **Shared Compute Post-Processing & Engine**:
+    - Added 2-pass compute **Physical Auto-Exposure** (`post_histogram.wgsl` 256-bin `var<workgroup>` log2 luminance histogram + `post_exposure.wgsl` temporal eye adaptation) with `Auto Exposure` + EV bias controls synced across all 9 web & desktop simulators.
+    - Converted bloom prefilter, 6-level downsample/upsample, and 2-pass anamorphic streaks to `@compute` shaders using `var<workgroup>` tile/row halos (`texture_storage_2d<rgba16float, write>`) with exact per-profile optical tuning parity between web and desktop.
+    - Added lossless `rgba32float` storage-buffer **Cinema Accumulation** (`post_cinema_accum.wgsl`) with one-click 128-sample Halton-jittered **Cinema Capture** PNG export (`Shift+P`), **Motion-Vector Reprojected TAA** (`post_taa.wgsl` dual-depth camera reprojection, Catmull–Rom history sampling & disocclusion rejection), runtime-gated **`shader-f16`** post-pipeline acceleration across all 9 web & desktop simulators, and a shared **`dispatchWorkgroupsIndirect` Tile-Based Adaptive Supersampling** framework (`tile_classify.wgsl`, `adaptiveTilePass.js`, `adaptive_tiles.rs`).
+    - Added the **Interactive Scientific Cursor Probe** (`KeyX`, 64-byte storage buffer + non-stalling 2-slot `MAP_READ` ring) rolled out across all 9 simulators on both Web and Desktop.
+  - **Per-Simulator Compute Physics & Rendering Upgrades**:
+    - **`sims/lens-cluster`**: Replaced hardcoded 6-subhalo switch with `var<storage, read>` catalogs (up to 256 NFW subhalos + 32 interactive `Place Mass` clumps + 24 background source galaxies) and a 3-pass `512²` `@compute` deflection/Jacobian (`rgba32float`) & marching-squares caustic baker (`lens_field_bake.wgsl`).
+    - **`sims/supernova`**: Added an `80³` `@compute` 3D density, temperature & radial shadow-transmittance LUT (`supernova_bake.wgsl`) replacing the inner 6-step shadow loop with single hardware-trilinear lookups.
+    - **`sims/starflight`**: Packed **65,536 real astronomical stars** from the ESA Hipparcos Main Catalog (down to $V = 8.62$) plus 14 nearby faint white/brown dwarfs into `sims/starflight/assets/star_catalog.bin` (`scripts/build-star-catalog.mjs`), driven by a compute SR aberration/Doppler/beaming cull pass (`star_catalog.wgsl`) with instanced quads, 600 pc 3D parallax, and a `Real Catalog` HUD toggle.
+    - **`sims/binary`**: Upgraded `tidal.wgsl` from analytic equilibrium relaxation to a real `384²` ping-pong 2D semi-Lagrangian compressible fluid solver driven by the live binary gravitational potential, resolving spiral density waves, L1 bridges, mini-disks, and post-merger shockwaves.
+    - **`sims/tde`**: Added 65,536 GPU-simulated Kerr–Paczyński–Wiita debris parcels (`tde_particles.wgsl`) splatted into a `128×48×128` 3D voxel density/shock/velocity grid (`tde_splat.wgsl`) sampled by `tde.wgsl`.
+    - **`sims/blackhole`**: Added a persistent compute-evolved `96×24×96` sheared 3D MRI accretion volume (`blackhole_disk_sim.wgsl`), indirect photon-ring tile supersampling, and optional EHT-style Stokes `(I, Q, U)` polarization + B-field tick overlay.
+    - **`sims/pulsar`**: Added a lazy-baked `96³` 3D magnetosphere/separatrix volume (`pulsar_mag_bake.wgsl`) and 32,768 storage-buffer PWN wind particles splatted into a `96×32×96` synchrotron torus volume (`pulsar_pwn.wgsl`).
+    - **`sims/warp`**: Added a `96³` compute-baked 3D shift-vector & energy-density volume (`warp_metric_bake.wgsl`) supporting a 4th asymmetric **Twin** multi-bubble metric, an equatorial `3D T₀₀ Slice` overlay, and a compute reduction pass (`warp_energy_reduce.wgsl`) streaming live `∫T₀₀⁻` and horizon blueshift hazard readouts to the HUD.
+    - **`sims/wormhole`**: Migrated ray-marching to compute + indirect throat photon-sphere supersampling and added linear-light prefiltered Universe A + B sky mipmaps (`shared/shaders/mipmap.wgsl`) with anisotropic `textureSampleGrad` sampling.
+  - Bumped PWA service worker cache (`sw.js`) to `v6`, regenerated desktop packaging manifests, and bumped web and native desktop versions to `0.1.5.1 beta` (`desktop/Cargo.toml` `0.1.5-beta.1`).
+
 ## [v0.1.5.0-beta] - 2026-12-04
 
 - **WebGPU-Only Cutover & Single-Source WGSL Unification (Web + Native Rust Desktop)**:

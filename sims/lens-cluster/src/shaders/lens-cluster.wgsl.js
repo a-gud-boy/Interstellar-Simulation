@@ -30,6 +30,22 @@ struct LensClusterUniforms {
   skyQualityParams      : vec4<f32>,  // (skyRotX, skyRotY, float(quality), 0.0)
 };
 
+struct LensFieldMeta {
+  extent_counts : vec4<f32>, // (fieldHalfExtent, fieldSize, customCount, luminousCatalogCount)
+  source_flags  : vec4<f32>, // (sourceGalaxyCount, totalCatalogCount, subhaloStrength, 0.0)
+};
+
+struct SubhaloEntry {
+  pos_bFrac  : vec4<f32>, // (x, y, bFrac, z)
+  shape_meta : vec4<f32>, // (coreFrac, ellip, angleRad, tempK)
+};
+
+struct SourceGalaxyEntry {
+  pos_scale_pa   : vec4<f32>, // (x, y, scale, paRad)
+  incl_q_kind_wt : vec4<f32>, // (inclOrQ, quasarOrPeakGain, kind, weight)
+  tint_temp      : vec4<f32>, // (tint.r, tint.g, tint.b, tempK)
+};
+
 @group(0) @binding(0) var<uniform> u: LensClusterUniforms;
 @group(0) @binding(1) var uVolumeNoise: texture_3d<f32>;
 @group(0) @binding(2) var sVolume: sampler;
@@ -39,6 +55,23 @@ struct LensClusterUniforms {
 @group(0) @binding(6) var uBlackbodyLut: texture_2d<f32>;
 @group(0) @binding(7) var sLut: sampler;
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
+
+@group(1) @binding(0) var<uniform> uFieldMeta: LensFieldMeta;
+@group(1) @binding(1) var uFieldMap: texture_2d<f32>;
+@group(1) @binding(2) var uAuxMap: texture_2d<f32>;
+@group(1) @binding(3) var uCausticMap: texture_2d<f32>;
+@group(1) @binding(4) var<storage, read> uSubhalos: array<SubhaloEntry>;
+@group(1) @binding(5) var<storage, read> uSourceGalaxies: array<SourceGalaxyEntry>;
+
+struct CursorProbeData {
+  metrics0   : vec4f, // (kappa, gammaShear, muMag, alphaArcsec)
+  metrics1   : vec4f, // (betaX, betaY, thetaE, detA)
+  world_hit  : vec4f, // (thetaX, thetaY, fermatTau, hitCode: 0=sky, 1=Einstein arc/caustic, 2=cluster halo)
+  probe_meta : vec4f, // (px, py, valid, frameIdx)
+};
+
+@group(2) @binding(0) var<uniform> uProbeReq             : vec4f;
+@group(2) @binding(1) var<storage, read_write> uProbeOut : CursorProbeData;
 
 const PI             : f32 = 3.14159265359;
 const TAU            : f32 = 6.28318530718;
@@ -91,131 +124,6 @@ fn rotateSkyDir(d: vec3f, skyRot: vec2f) -> vec3f {
   return vec3f(r1.x, cp * r1.y - sp * r1.z, sp * r1.y + cp * r1.z);
 }
 
-fn getSubhaloData(idx: i32) -> vec4f {
-  // xy: cluster offset (normalized to thetaE=2.85), z: bFrac, w: z-depth
-  switch (idx) {
-    case 0: { return vec4f(-1.25,  0.72, 0.24,  0.45); }
-    case 1: { return vec4f( 1.48, -0.58, 0.22, -0.55); }
-    case 2: { return vec4f( 0.55,  1.42, 0.18,  0.65); }
-    case 3: { return vec4f(-1.62, -1.05, 0.20, -0.40); }
-    case 4: { return vec4f( 2.15,  1.10, 0.16, -0.75); }
-    default: { return vec4f(-0.42, -1.85, 0.17,  0.60); }
-  }
-}
-
-fn getSubhaloShape(idx: i32) -> vec4f {
-  // x: coreFrac, y: ellip, z: angleRad, w: tempK
-  switch (idx) {
-    case 0: { return vec4f(0.14, 0.22,  0.42, 4100.0); }
-    case 1: { return vec4f(0.14, 0.28, -0.65, 3850.0); }
-    case 2: { return vec4f(0.12, 0.18,  1.10, 4350.0); }
-    case 3: { return vec4f(0.13, 0.30, -0.25, 3700.0); }
-    case 4: { return vec4f(0.12, 0.24,  0.80, 4500.0); }
-    default: { return vec4f(0.13, 0.20, -1.05, 3950.0); }
-  }
-}
-
-struct NfwVals {
-  g: f32,
-  F: f32,
-  hPsi: f32,
-};
-
-fn evalNfwFunctions(rawX: f32) -> NfwVals {
-  let x = max(rawX, 1e-4);
-  let lnHalfX = log(0.5 * x);
-  let d = x - 1.0;
-
-  var C : f32;
-  var F : f32;
-  if (abs(d) < 0.02) {
-    C = 1.0 + d * (-2.0 / 3.0 + d * (7.0 / 15.0 + d * (-12.0 / 35.0 + d * (83.0 / 315.0))));
-    F = (2.0 / 3.0 + d * (-7.0 / 15.0 + d * (12.0 / 35.0 - d * (83.0 / 315.0)))) / (2.0 + d);
-  } else if (x < 1.0) {
-    let oneMinusX2 = 1.0 - x * x;
-    let sq = sqrt(oneMinusX2);
-    let invX = 1.0 / x;
-    C = log(invX + sqrt(max(invX * invX - 1.0, 0.0))) / sq;
-    F = (C - 1.0) / oneMinusX2;
-  } else {
-    let x2Minus1 = x * x - 1.0;
-    let sq = sqrt(x2Minus1);
-    C = acos(1.0 / x) / sq;
-    F = (1.0 - C) / x2Minus1;
-  }
-
-  let g = lnHalfX + C;
-  let hPsi = lnHalfX * lnHalfX + (x * x - 1.0) * C * C;
-  return NfwVals(g, F, hPsi);
-}
-
-struct LensAcc {
-  psi: f32,
-  alpha: vec2f,
-  psiXX: f32,
-  psiYY: f32,
-  psiXY: f32,
-};
-
-fn addSoftenedSie(acc: ptr<function, LensAcc>, tx: f32, ty: f32, b: f32, q: f32, s: f32, angleRad: f32) {
-  let c = cos(angleRad);
-  let si = sin(angleRad);
-  let xp = c * tx + si * ty;
-  let yp = -si * tx + c * ty;
-
-  let qClamped = clamp(q, 0.25, 1.0);
-  let q2 = qClamped * qClamped;
-  let qp2 = 1.0 - q2;
-  let psiK = sqrt(q2 * (s * s + xp * xp) + yp * yp + 1e-8);
-
-  var axp : f32;
-  var ayp : f32;
-  var dPsi : f32;
-  var pxxp : f32;
-  var pyyp : f32;
-  var pxyp : f32;
-
-  if (qp2 < 1e-5) {
-    let denom = max(psiK + s, 1e-6);
-    let invD = 1.0 / denom;
-    let invPsi = 1.0 / max(psiK, 1e-6);
-    axp = b * xp * invD;
-    ayp = b * yp * invD;
-    dPsi = b * (psiK - s - s * log(0.5 * denom / max(s, 1e-5)));
-    pxxp = b * invD * (1.0 - xp * xp * invPsi * invD);
-    pyyp = b * invD * (1.0 - yp * yp * invPsi * invD);
-    pxyp = -b * xp * yp * invPsi * invD * invD;
-  } else {
-    let qp = sqrt(qp2);
-    let ps = max(psiK + s, 1e-6);
-    let pqs = max(psiK + q2 * s, 1e-6);
-    let bSqrtQ = b * sqrt(qClamped);
-    axp = (bSqrtQ / qp) * atan((qp * xp) / ps);
-    let arg = clamp((qp * yp) / pqs, -0.99995, 0.99995);
-    ayp = (bSqrtQ / qp) * 0.5 * log((1.0 + arg) / (1.0 - arg));
-
-    let dK = max(xp * xp + yp * yp + (1.0 + q2) * s * s + 2.0 * s * psiK, 1e-7);
-    let invPsiDk = 1.0 / max(psiK * dK, 1e-8);
-    let refDk = max((1.0 + q2) * s * s + 2.0 * s * qClamped * s, 1e-8);
-    dPsi = xp * axp + yp * ayp - 0.5 * bSqrtQ * s * log(max(dK / refDk, 1e-8));
-
-    pxxp = bSqrtQ * (q2 * s * s + yp * yp + s * psiK) * invPsiDk;
-    pyyp = bSqrtQ * (xp * xp + s * s + s * psiK) * invPsiDk;
-    pxyp = -bSqrtQ * xp * yp * invPsiDk;
-  }
-
-  (*acc).psi += dPsi;
-  (*acc).alpha.x += c * axp - si * ayp;
-  (*acc).alpha.y += si * axp + c * ayp;
-
-  let c2 = c * c;
-  let s2 = si * si;
-  let cs = c * si;
-  (*acc).psiXX += c2 * pxxp - 2.0 * cs * pxyp + s2 * pyyp;
-  (*acc).psiYY += s2 * pxxp + 2.0 * cs * pxyp + c2 * pyyp;
-  (*acc).psiXY += cs * (pxxp - pyyp) + (c2 - s2) * pxyp;
-}
-
 struct LensField {
   psi: f32,
   alpha: vec2f,
@@ -226,123 +134,115 @@ struct LensField {
   lambdaR: f32,
 };
 
-fn evalLensField(
-  tx: f32,
-  ty: f32,
-  cRight: vec3f,
-  cUp: vec3f,
+fn evalFarFieldMonopole(
+  theta: vec2f,
   lensModel: i32,
   thetaE: f32,
-  ellip: f32,
   extShear: f32,
-  lensAngleRad: f32,
-  shearAngleRad: f32,
-  subhaloStrength: f32
+  shearAngleRad: f32
 ) -> LensField {
-  var acc: LensAcc;
-  acc.psi = 0.0;
-  acc.alpha = vec2f(0.0);
-  acc.psiXX = 0.0;
-  acc.psiYY = 0.0;
-  acc.psiXY = 0.0;
+  let tx = theta.x;
+  let ty = theta.y;
+  let r2 = max(tx * tx + ty * ty, 1e-4);
+  let r = sqrt(r2);
+  let invR = 1.0 / r;
+  let invR2 = 1.0 / r2;
 
-  if (lensModel == 0) {
-    let eps = POINT_SOFT * thetaE;
-    let r2 = tx * tx + ty * ty + eps * eps;
-    let te2 = thetaE * thetaE;
-    let invR2 = 1.0 / r2;
-    let invR4 = invR2 * invR2;
+  var alpha = vec2f(0.0);
+  var psi = 0.0;
+  var kappa = 0.0;
+  var gamma = 0.0;
 
-    acc.psi += 0.5 * te2 * log(r2 / max(eps * eps, 1e-8));
-    acc.alpha += te2 * vec2f(tx, ty) * invR2;
-    acc.psiXX += te2 * (r2 - 2.0 * tx * tx) * invR4;
-    acc.psiYY += te2 * (r2 - 2.0 * ty * ty) * invR4;
-    acc.psiXY += -2.0 * te2 * tx * ty * invR4;
-  } else if (lensModel == 1) {
-    let q = clamp(1.0 - ellip, 0.25, 1.0);
-    let s = SIE_CORE * thetaE;
-    addSoftenedSie(&acc, tx, ty, thetaE, q, s, lensAngleRad);
+  if (lensModel == 1) {
+    alpha = thetaE * theta * invR;
+    psi = thetaE * r;
+    kappa = 0.5 * thetaE * invR;
+    gamma = kappa;
   } else {
-    let c = cos(lensAngleRad);
-    let si = sin(lensAngleRad);
-    let xp = c * tx + si * ty;
-    let yp = -si * tx + c * ty;
-
-    let q = clamp(1.0 - ellip, 0.30, 1.0);
-    let q2 = q * q;
-    let q4 = q2 * q2;
-    let rs = NFW_RS_RATIO * thetaE;
-    let core = NFW_CORE * thetaE;
-    let xE = thetaE / rs;
-    let gXE = evalNfwFunctions(xE).g;
-    let fourKs = (thetaE * xE) / max(rs * gXE, 1e-6);
-
-    let R2 = q2 * xp * xp + yp * yp + core * core;
-    let R = sqrt(R2);
-    let uCoord = R / rs;
-    let nfw = evalNfwFunctions(uCoord);
-
-    let psiNorm = 0.5 * fourKs * rs * rs;
-    let a1 = fourKs * (nfw.g / (uCoord * uCoord));
-    let kappaRad = 0.5 * fourKs * nfw.F;
-    let a2 = (2.0 * (kappaRad - a1)) / max(R2, 1e-7);
-
-    acc.psi += psiNorm * nfw.hPsi;
-    let axp = a1 * q2 * xp;
-    let ayp = a1 * yp;
-    acc.alpha.x += c * axp - si * ayp;
-    acc.alpha.y += si * axp + c * ayp;
-
-    let pxxp = q2 * a1 + q4 * xp * xp * a2;
-    let pyyp = a1 + yp * yp * a2;
-    let pxyp = q2 * xp * yp * a2;
-
-    let c2 = c * c;
-    let s2 = si * si;
-    let cs = c * si;
-    acc.psiXX += c2 * pxxp - 2.0 * cs * pxyp + s2 * pyyp;
-    acc.psiYY += s2 * pxxp + 2.0 * cs * pxyp + c2 * pyyp;
-    acc.psiXY += cs * (pxxp - pyyp) + (c2 - s2) * pxyp;
-
-    if (subhaloStrength > 1e-4) {
-      let clusterScale = thetaE / 2.85;
-      for (var i = 0; i < 6; i++) {
-        let d0 = getSubhaloData(i);
-        let d1 = getSubhaloShape(i);
-        let gPos = vec3f(d0.x, d0.y, d0.w) * clusterScale;
-        let sx0 = dot(gPos, cRight);
-        let sy0 = dot(gPos, cUp);
-        let bSh = d0.z * thetaE * subhaloStrength;
-        let sSh = d1.x * thetaE;
-        let qSh = clamp(1.0 - d1.y, 0.45, 1.0);
-        addSoftenedSie(&acc, tx - sx0, ty - sy0, bSh, qSh, sSh, d1.z);
-      }
-    }
+    let te2 = thetaE * thetaE;
+    alpha = te2 * theta * invR2;
+    psi = 0.5 * te2 * log(r2 / max(POINT_SOFT * POINT_SOFT * te2, 1e-6));
+    kappa = 0.0;
+    gamma = te2 * invR2;
   }
+
+  var psiXX = kappa + gamma * (tx * tx - ty * ty) * invR2;
+  var psiYY = kappa - gamma * (tx * tx - ty * ty) * invR2;
+  var psiXY = gamma * (2.0 * tx * ty) * invR2;
 
   if (extShear > 1e-5) {
     let g1 = extShear * cos(2.0 * shearAngleRad);
     let g2 = extShear * sin(2.0 * shearAngleRad);
-    acc.psi += 0.5 * (g1 * (tx * tx - ty * ty) + 2.0 * g2 * tx * ty);
-    acc.alpha.x += g1 * tx + g2 * ty;
-    acc.alpha.y += g2 * tx - g1 * ty;
-    acc.psiXX += g1;
-    acc.psiYY -= g1;
-    acc.psiXY += g2;
+    psi += 0.5 * (g1 * (tx * tx - ty * ty) + 2.0 * g2 * tx * ty);
+    alpha.x += g1 * tx + g2 * ty;
+    alpha.y += g2 * tx - g1 * ty;
+    psiXX += g1;
+    psiYY -= g1;
+    psiXY += g2;
   }
 
-  let kappa = 0.5 * (acc.psiXX + acc.psiYY);
-  let g1Total = 0.5 * (acc.psiXX - acc.psiYY);
-  let g2Total = acc.psiXY;
-  let gamma = sqrt(g1Total * g1Total + g2Total * g2Total);
-  let a11 = 1.0 - acc.psiXX;
-  let a22 = 1.0 - acc.psiYY;
-  let a12 = -acc.psiXY;
-  let detA = a11 * a22 - a12 * a12;
-  let lambdaT = 1.0 - kappa - gamma;
-  let lambdaR = 1.0 - kappa + gamma;
+  let kTot = 0.5 * (psiXX + psiYY);
+  let g1Tot = 0.5 * (psiXX - psiYY);
+  let gTot = sqrt(g1Tot * g1Tot + psiXY * psiXY);
+  let a11 = 1.0 - psiXX;
+  let a22 = 1.0 - psiYY;
+  let detA = a11 * a22 - psiXY * psiXY;
+  return LensField(psi, alpha, kTot, gTot, detA, 1.0 - kTot - gTot, 1.0 - kTot + gTot);
+}
 
-  return LensField(acc.psi, acc.alpha, kappa, gamma, detA, lambdaT, lambdaR);
+fn sampleBakedLensField(
+  theta: vec2f,
+  lensModel: i32,
+  thetaE: f32,
+  extShear: f32,
+  shearAngleRad: f32
+) -> LensField {
+  let halfExt = max(uFieldMeta.extent_counts.x, 1.0);
+  let fSize = max(uFieldMeta.extent_counts.y, 16.0);
+  let maxIdx = i32(round(fSize)) - 1;
+
+  let uv = theta / (2.0 * halfExt) + vec2f(0.5);
+  let texPos = clamp(uv * fSize - vec2f(0.5), vec2f(0.0), vec2f(f32(maxIdx)));
+  let p0 = vec2i(floor(texPos));
+  let p1 = min(p0 + vec2i(1, 1), vec2i(maxIdx));
+  let f = fract(texPos);
+
+  let f00 = textureLoad(uFieldMap, p0, 0);
+  let f10 = textureLoad(uFieldMap, vec2i(p1.x, p0.y), 0);
+  let f01 = textureLoad(uFieldMap, vec2i(p0.x, p1.y), 0);
+  let f11 = textureLoad(uFieldMap, p1, 0);
+  let fieldMix = mix(mix(f00, f10, f.x), mix(f01, f11, f.x), f.y);
+
+  let a00 = textureLoad(uAuxMap, p0, 0);
+  let a10 = textureLoad(uAuxMap, vec2i(p1.x, p0.y), 0);
+  let a01 = textureLoad(uAuxMap, vec2i(p0.x, p1.y), 0);
+  let a11 = textureLoad(uAuxMap, p1, 0);
+  let auxMix = mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
+
+  let edgeMax = max(abs(theta.x), abs(theta.y));
+  let farBlend = smoothstep(0.90 * halfExt, 0.99 * halfExt, edgeMax);
+  if (farBlend > 1e-4) {
+    let far = evalFarFieldMonopole(theta, lensModel, thetaE, extShear, shearAngleRad);
+    return LensField(
+      mix(auxMix.x, far.psi, farBlend),
+      mix(fieldMix.xy, far.alpha, farBlend),
+      mix(fieldMix.z, far.kappa, farBlend),
+      mix(fieldMix.w, far.gamma, farBlend),
+      mix(auxMix.w, far.detA, farBlend),
+      mix(auxMix.y, far.lambdaT, farBlend),
+      mix(auxMix.z, far.lambdaR, farBlend)
+    );
+  }
+
+  return LensField(
+    auxMix.x,
+    fieldMix.xy,
+    fieldMix.z,
+    fieldMix.w,
+    auxMix.w,
+    auxMix.y,
+    auxMix.z
+  );
 }
 
 // ============================================================================
@@ -443,56 +343,44 @@ fn evalSourcePlane(
     4200.0
   );
 
-  // Secondary JWST deep-field source galaxies (form giant multicolored concentric cluster arcs)
+  // Secondary JWST deep-field source galaxies from storage catalog
   if (extraGalaxies > 0.01) {
-    // Cool sapphire tangential arc galaxy
-    col += extraGalaxies * evalSpiralGalaxy(
-      beta - vec2f(-0.78, 0.86),
-      sourceScale * 0.72,
-      -0.85,
-      0.56,
-      0.40,
-      vec3f(0.30, 0.62, 1.48),
-      4800.0
+    let srcCount = min(
+      u32(max(i32(round(uFieldMeta.source_flags.x)), 0)),
+      arrayLength(&uSourceGalaxies)
     );
-    // Dusty high-z Lyman-break ruby-gold galaxy
-    col += extraGalaxies * evalEllipticalSource(
-      beta - vec2f(0.92, 0.52),
-      sourceScale * 0.44,
-      0.70,
-      0.58,
-      2650.0,
-      1.75
-    );
-    // Faint radial inner arc source
-    col += extraGalaxies * evalSpiralGalaxy(
-      beta - vec2f(0.16, -0.14),
-      sourceScale * 0.42,
-      1.30,
-      0.72,
-      0.32,
-      vec3f(0.95, 0.46, 0.78),
-      3900.0
-    );
-    // Outer field spiral outside strong lensing zone
-    col += extraGalaxies * evalSpiralGalaxy(
-      beta - vec2f(-3.85, -2.55),
-      0.78,
-      -0.42,
-      0.55,
-      0.30,
-      vec3f(0.38, 0.72, 1.35),
-      4400.0
-    );
-    // Outer field warm elliptical
-    col += extraGalaxies * evalEllipticalSource(
-      beta - vec2f(4.10, 2.35),
-      0.62,
-      0.95,
-      0.74,
-      3600.0,
-      1.25
-    );
+    for (var i = 0u; i < srcCount; i++) {
+      let g = uSourceGalaxies[i];
+      let rel = beta - g.pos_scale_pa.xy;
+      let kind = i32(round(g.incl_q_kind_wt.z));
+      let useAbsScale = (kind & 2) != 0;
+      let scale = max(select(sourceScale * g.pos_scale_pa.z, g.pos_scale_pa.z, useAbsScale), 0.06);
+      let maxR = 3.85 * scale;
+      if (dot(rel, rel) > maxR * maxR) {
+        continue;
+      }
+      let wt = extraGalaxies * g.incl_q_kind_wt.w;
+      if ((kind & 1) != 0) {
+        col += wt * evalEllipticalSource(
+          rel,
+          scale,
+          g.pos_scale_pa.w,
+          g.incl_q_kind_wt.x,
+          g.tint_temp.w,
+          g.incl_q_kind_wt.y
+        );
+      } else {
+        col += wt * evalSpiralGalaxy(
+          rel,
+          scale,
+          g.pos_scale_pa.w,
+          g.incl_q_kind_wt.x,
+          g.incl_q_kind_wt.y,
+          g.tint_temp.xyz,
+          g.tint_temp.w
+        );
+      }
+    }
   }
 
   return col;
@@ -581,13 +469,52 @@ fn evalClusterGalaxies3D(
     }
   }
 
-  // 6 3D member elliptical cluster galaxies around BCG in NFW Cluster mode
-  if (lensModel == 2 && subhaloStrength > 0.05) {
+  let customCount = u32(max(i32(round(uFieldMeta.extent_counts.z)), 0));
+  let luminousCatalogCount = u32(max(i32(round(uFieldMeta.extent_counts.w)), 0));
+  let maxSubhaloBuf = arrayLength(&uSubhalos);
+
+  // User-placed interactive mass clumps (warm elliptical halos visible in all lens models)
+  if (customCount > 0u) {
+    let clumpLightGain = max(clusterLight, 0.65);
+    let clumpEnd = min(customCount, maxSubhaloBuf);
+    for (var i = 0u; i < clumpEnd; i++) {
+      let entry = uSubhalos[i];
+      let d0 = entry.pos_bFrac;
+      let d1 = entry.shape_meta;
+      let gPos = vec3f(d0.x, d0.y, d0.w);
+      let tG = dot(gPos - ro, rd);
+      if (tG > 0.05) {
+        let dVec = (ro + rd * tG) - gPos;
+        let cG = cos(d1.z);
+        let sG = sin(d1.z);
+        let qG = clamp(1.0 - d1.y, 0.45, 1.0);
+        let rLoc = vec2f(cG * dVec.x + sG * dVec.y, (-sG * dVec.x + cG * dVec.y) / qG);
+        let rad = length(vec3f(rLoc.x, rLoc.y, dVec.z * 1.15)) / max(0.24 * d0.z * thetaE * 3.5, 0.14);
+        if (rad < 3.2) {
+          let mFade = smoothstep(3.2, 1.9, rad);
+          let sersic = exp(-3.0 * pow(rad + 0.05, 0.62)) * mFade;
+          let core = exp(-rad * rad * 24.0) * 1.65 * mFade;
+          let memCol = sampleBlackbody(max(d1.w, 3600.0)) * (sersic * 1.15 + core) * clumpLightGain;
+          let op = clamp(sersic * 0.42 * min(clumpLightGain, 1.4), 0.0, 0.74);
+          accumRgb += memCol * transm;
+          transm *= (1.0 - op);
+        }
+      }
+    }
+  }
+
+  // Luminous foreground cluster member galaxies around BCG in NFW Cluster mode
+  if (lensModel == 2 && subhaloStrength > 0.05 && clusterLight > 1e-4 && luminousCatalogCount > 0u) {
     let clusterScale = thetaE / 2.85;
     let memGain = clusterLight * smoothstep(0.0, 0.35, subhaloStrength);
-    for (var i = 0; i < 6; i++) {
-      let d0 = getSubhaloData(i);
-      let d1 = getSubhaloShape(i);
+    let catEnd = min(customCount + luminousCatalogCount, maxSubhaloBuf);
+    for (var i = customCount; i < catEnd; i++) {
+      let entry = uSubhalos[i];
+      let d0 = entry.pos_bFrac;
+      let d1 = entry.shape_meta;
+      if (d1.w < 100.0) {
+        continue;
+      }
       let gPos = vec3f(d0.x, d0.y, d0.w) * clusterScale;
       let tG = dot(gPos - ro, rd);
       if (tG > 0.05) {
@@ -596,7 +523,8 @@ fn evalClusterGalaxies3D(
         let sG = sin(d1.z);
         let qG = clamp(1.0 - d1.y, 0.45, 1.0);
         let rLoc = vec2f(cG * dVec.x + sG * dVec.y, (-sG * dVec.x + cG * dVec.y) / qG);
-        let rad = length(vec3f(rLoc.x, rLoc.y, dVec.z * 1.15)) / max(0.22 * thetaE, 0.14);
+        let sizeScale = select(0.14 * thetaE, 0.22 * thetaE, i - customCount < 6u);
+        let rad = length(vec3f(rLoc.x, rLoc.y, dVec.z * 1.15)) / max(sizeScale, 0.10);
         if (rad < 3.2) {
           let mFade = smoothstep(3.2, 1.9, rad);
           let sersic = exp(-3.0 * pow(rad + 0.05, 0.62)) * mFade;
@@ -679,104 +607,7 @@ fn integrateIcmVolume(
 }
 
 // ============================================================================
-// 5. SCIENTIFIC CAUSTICS & FERMAT ARRIVAL-TIME OVERLAYS
-// ============================================================================
-
-fn distPointToSegment2(p: vec2f, a: vec2f, b: vec2f) -> f32 {
-  let pa = p - a;
-  let ba = b - a;
-  let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
-  return length(pa - ba * h);
-}
-
-fn evalCausticDistance(
-  theta: vec2f,
-  cRight: vec3f,
-  cUp: vec3f,
-  lensModel: i32,
-  thetaE: f32,
-  ellip: f32,
-  extShear: f32,
-  lensAngleRad: f32,
-  shearAngleRad: f32,
-  subhaloStrength: f32
-) -> vec2f {
-  // Returns (tangentialCausticDist, radialCausticDist) in arcsec
-  var tanDist = 100.0;
-  var radDist = 100.0;
-
-  if (lensModel == 0) {
-    if (extShear < 0.005) {
-      // Point-Mass degenerate origin caustic crosshair
-      tanDist = length(theta);
-    } else {
-      // Chang-Refsdal diamond astroid caustic rotated by shearAngleRad
-      let cs = cos(shearAngleRad);
-      let ss = sin(shearAngleRad);
-      let amp = 2.0 * extShear * thetaE / max(sqrt(max(1.0 - extShear * extShear, 0.2)), 0.4);
-      var prevPt = vec2f(0.0);
-      for (var k = 0; k <= 24; k++) {
-        let ang = f32(k) * (TAU / 24.0);
-        let ca = cos(ang);
-        let sa = sin(ang);
-        let locPt = vec2f(amp * ca * ca * ca, -amp * sa * sa * sa);
-        let pt = vec2f(cs * locPt.x - ss * locPt.y, ss * locPt.x + cs * locPt.y);
-        if (k > 0) {
-          tanDist = min(tanDist, distPointToSegment2(theta, prevPt, pt));
-        }
-        prevPt = pt;
-      }
-    }
-    return vec2f(tanDist, radDist);
-  }
-
-  let q = clamp(1.0 - ellip, 0.25, 1.0);
-  let cL = cos(lensAngleRad);
-  let sL = sin(lensAngleRad);
-  var prevCaustic = vec2f(0.0);
-  let segs : i32 = 28;
-
-  for (var k = 0; k <= 28; k++) {
-    let phi = f32(k) * (TAU / f32(segs));
-    let cp = cos(phi);
-    let sp = sin(phi);
-    var rCrit : f32;
-    if (lensModel == 1) {
-      rCrit = (thetaE * sqrt(q)) / max(sqrt(q * q * cp * cp + sp * sp), 0.1);
-    } else {
-      // Approximate NFW critical radius modulated by ellipticity
-      rCrit = thetaE / max(sqrt(q * q * cp * cp + sp * sp), 0.2);
-      // 1 secant refinement along ray to tighten onto lambdaT = 0
-      let r1 = rCrit * 0.92;
-      let r2 = rCrit * 1.08;
-      let uDir = vec2f(cL * cp - sL * sp, sL * cp + cL * sp);
-      let l1 = evalLensField(uDir.x * r1, uDir.y * r1, cRight, cUp, lensModel, thetaE, ellip, extShear, lensAngleRad, shearAngleRad, 0.0).lambdaT;
-      let l2 = evalLensField(uDir.x * r2, uDir.y * r2, cRight, cUp, lensModel, thetaE, ellip, extShear, lensAngleRad, shearAngleRad, 0.0).lambdaT;
-      let tLerp = clamp(-l1 / select(l2 - l1, 1e-4, abs(l2 - l1) < 1e-4), -0.5, 1.5);
-      rCrit = mix(r1, r2, tLerp);
-    }
-    let dirWorld = vec2f(cL * cp - sL * sp, sL * cp + cL * sp);
-    let thetaC = dirWorld * rCrit;
-    let lf = evalLensField(
-      thetaC.x, thetaC.y,
-      cRight, cUp, lensModel, thetaE, ellip, extShear, lensAngleRad, shearAngleRad, 0.0
-    );
-    let betaC = thetaC - lf.alpha;
-    if (k > 0) {
-      tanDist = min(tanDist, distPointToSegment2(theta, prevCaustic, betaC));
-    }
-    prevCaustic = betaC;
-  }
-
-  // Approximate radial caustic circle for SIE / NFW
-  let radialCauR = select(thetaE * 0.36 * (0.65 + 0.35 * q), thetaE * 0.62 * q, lensModel == 1);
-  radDist = abs(length(theta) - radialCauR);
-
-  return vec2f(tanDist, radDist);
-}
-
-// ============================================================================
-// 6. MAIN FRAGMENT SHADER (UNIFORM CONTROL FLOW DERIVATIVES)
+// 5. MAIN FRAGMENT SHADER (UNIFORM CONTROL FLOW DERIVATIVES)
 // ============================================================================
 
 @fragment
@@ -844,18 +675,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let pImpact = ro + rd * tImpact;
   let theta = vec2f(dot(pImpact, cRight), dot(pImpact, cUp));
 
-  // Exact analytical thin-lens field & magnification Jacobian
-  let lf = evalLensField(
-    theta.x, theta.y,
-    cRight, cUp,
-    lensModel,
-    thetaE,
-    ellip,
-    extShear,
-    lensAngleRad,
-    shearAngleRad,
-    subhaloStrength
-  );
+  // Compute-baked thin-lens deflection, potential & magnification Jacobian lookup
+  let lf = sampleBakedLensField(theta, lensModel, thetaE, extShear, shearAngleRad);
 
   let beta = theta - lf.alpha;
   let fermatTau = 0.5 * dot(theta - sourcePos, theta - sourcePos) - lf.psi;
@@ -893,6 +714,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let procSky = textureSampleGrad(uProcSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
   let skySample = select(realSky, procSky, skyMode == 1);
 
+  let fieldHalfExt = max(uFieldMeta.extent_counts.x, 1.0);
+  let cauUv = clamp(theta / (2.0 * fieldHalfExt) + vec2f(0.5), vec2f(0.001), vec2f(0.999));
+  let cauSample = textureSampleLevel(uCausticMap, sLut, cauUv, 0.0);
+
   let bnCoord = vec2i(in.pos.xy) & vec2i(127);
   let bnRaw = textureLoad(uBlueNoise, bnCoord, 0);
   let fIdx = f32(frameIndex & 1023);
@@ -907,13 +732,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let icm = integrateIcmVolume(ro, rd, thetaE, icmGlow, quality, bn, simTime);
   radiance = radiance * icm.w + icm.xyz;
 
-  // Foreground 3D elliptical galaxies (BCG + 6 NFW member subhalos)
+  // Foreground 3D elliptical galaxies (BCG + catalog subhalos + placed mass clumps)
   let fg = evalClusterGalaxies3D(
     ro, rd, lensModel, thetaE, ellip, lensAngleRad, clusterLight, subhaloStrength
   );
   radiance = radiance * fg.w + fg.xyz;
 
-  // Scientific Overlay 1: Critical Curves (cyan tan / amber rad) & Source Caustics (rose)
+  // Scientific Overlay 1: Critical Curves (cyan tan / amber rad) & Compute-Splatted Source Caustics (rose)
   if (showCaustics > 0.5) {
     let tanCritDist = abs(lf.lambdaT) / fwLambdaT;
     let tanCritMask = 1.0 - smoothstep(0.55, 1.55, tanCritDist);
@@ -925,19 +750,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       radiance = mix(radiance, vec3f(1.25, 0.72, 0.22), radCritMask * 0.78);
     }
 
-    if (length(theta) < 2.2 * thetaE) {
-      let cauDists = evalCausticDistance(
-        theta, cRight, cUp,
-        lensModel, thetaE, ellip, extShear, lensAngleRad, shearAngleRad, subhaloStrength
-      );
-      let tanCauPx = cauDists.x / fwTheta;
-      let tanCauMask = 1.0 - smoothstep(0.6, 1.7, tanCauPx);
+    if (abs(theta.x) < fieldHalfExt * 0.96 && abs(theta.y) < fieldHalfExt * 0.96) {
+      let tanCauMask = clamp(cauSample.r * 1.15, 0.0, 1.0);
       radiance = mix(radiance, vec3f(1.45, 0.34, 0.86), tanCauMask * 0.92);
 
       if (lensModel != 0) {
-        let radCauPx = cauDists.y / fwTheta;
-        let radCauMask = 1.0 - smoothstep(0.6, 1.6, radCauPx);
-        radiance = mix(radiance, vec3f(1.15, 0.55, 0.24), radCauMask * 0.65);
+        let radCauMask = clamp(cauSample.g * 1.15, 0.0, 1.0);
+        radiance = mix(radiance, vec3f(1.15, 0.55, 0.24), radCauMask * 0.68);
       }
     }
 
@@ -958,6 +777,22 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let gradErr = length(beta - sourcePos) / max(thetaE, 0.25);
     let statGlow = exp(-(gradErr * gradErr) / 0.00055);
     radiance += vec3f(0.42, 0.92, 0.85) * statGlow * 0.55;
+  }
+
+  if (uProbeReq.z > 0.5 &&
+      abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
+      abs(floor(in.pos.y) - uProbeReq.y) < 0.5) {
+    let muSigned = 1.0 / select(lf.detA, 1e-4, abs(lf.detA) < 1e-4);
+    let muMag = min(abs(muSigned), 999.9);
+    let alphaMag = length(lf.alpha);
+    let nearCrit = abs(lf.lambdaT) < 0.12 * thetaE || abs(lf.lambdaR) < 0.12 * thetaE;
+    let isArc = length(galaxies) > 0.05 || muMag > 3.0 || nearCrit;
+    let isHalo = length(theta) < 1.8 * thetaE || lf.kappa > 0.08;
+    let hitCode = select(select(0.0, 2.0, isHalo), 1.0, isArc);
+    uProbeOut.metrics0 = vec4f(lf.kappa, lf.gamma, muMag, alphaMag);
+    uProbeOut.metrics1 = vec4f(beta.x, beta.y, thetaE, lf.detA);
+    uProbeOut.world_hit = vec4f(theta.x, theta.y, fermatTau, hitCode);
+    uProbeOut.probe_meta = vec4f(floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w);
   }
 
   return vec4f(sanitizeHdr(radiance), 1.0);

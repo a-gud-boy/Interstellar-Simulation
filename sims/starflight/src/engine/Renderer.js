@@ -12,6 +12,7 @@
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { STARFLIGHT_WGSL } from '../shaders/starflight.wgsl.js';
+import { STAR_CATALOG_WGSL } from '../shaders/star_catalog.wgsl.js';
 import {
   SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
@@ -19,8 +20,10 @@ import {
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import { computeStarflightTelemetry } from './Physics.js';
 import {
   createProceduralSkyTexture,
@@ -73,6 +76,7 @@ function fillPhysicsStateSignature(state, out) {
   out[16] = skyRot && Number.isFinite(Number(skyRot[0])) ? Number(skyRot[0]) : 0.65;
   out[17] = skyRot && Number.isFinite(Number(skyRot[1])) ? Number(skyRot[1]) : 0.18;
   out[18] = Number.isFinite(Number(state?.quality)) ? (Number(state.quality) | 0) : 1;
+  out[19] = (Number(state?.catalogMode ?? 1) | 0) === 0 ? 0 : 1;
 }
 
 export class Renderer {
@@ -88,6 +92,8 @@ export class Renderer {
     this.errors = [];
     this.shaderStatus = {};
     this.volumeBaked = false;
+    this.catalogLoaded = false;
+    this.catalogStarCount = 0;
     this.skyMapLoaded = false;
     this.skyDimensions = [2048, 1024];
     this.hdrFormat = hdrFormat || 'rgba16float';
@@ -113,13 +119,20 @@ export class Renderer {
     this._prevStateSig = null;
     this._prevFlightPosZ = null;
     this._prevProperTimeYr = null;
+    this.cursorProbe = null;
 
     this.starflightBindGroup = null;
+    this.catalogExtraBindGroup = null;
+    this.catalogCullBindGroup = null;
+    this.catalogQuadBindGroup = null;
+    this.catalogTex = null;
+    this.catalogView = null;
     this.post = null;
 
     // Locked 176 bytes = 11 vec4<f32> slots for StarflightUniforms
     this._starflightBufData = new ArrayBuffer(176);
     this._starflightF32 = new Float32Array(this._starflightBufData);
+    this._catalogResetDrawArgs = new Uint32Array([6, 0, 0, 0]);
   }
 
   static async create(canvas, options = {}) {
@@ -145,17 +158,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -269,10 +272,12 @@ export class Renderer {
       modNoise,
       modMipmap,
       modStarflight,
+      modCatalog,
     ] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
       this._compileModule('starflight', STARFLIGHT_WGSL, true),
+      this._compileModule('starCatalog', STAR_CATALOG_WGSL, true),
     ]);
 
     if (modNoise) {
@@ -315,6 +320,7 @@ export class Renderer {
     }
 
     if (modStarflight) {
+      this.cursorProbe = createCursorProbe(device);
       this.starflightBgl = device.createBindGroupLayout({
         label: 'starflight-bgl',
         entries: [
@@ -329,14 +335,66 @@ export class Renderer {
           { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         ],
       });
+      this.starflightExtraBgl = device.createBindGroupLayout({
+        label: 'starflight-extra-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+        ],
+      });
       this.starflightPipeline = device.createRenderPipeline({
         label: 'starflight-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.starflightBgl] }),
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [this.starflightBgl, this.starflightExtraBgl, this.cursorProbe.bindGroupLayout],
+        }),
         vertex: { module: modStarflight, entryPoint: 'vs_main' },
         fragment: {
           module: modStarflight,
           entryPoint: 'fs_main',
           targets: [{ format: this.hdrFormat }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+    }
+
+    if (modCatalog) {
+      this.catalogCullBgl = device.createBindGroupLayout({
+        label: 'star-catalog-cull-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        ],
+      });
+      this.catalogCullPipeline = device.createComputePipeline({
+        label: 'star-catalog-cull-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.catalogCullBgl] }),
+        compute: { module: modCatalog, entryPoint: 'cs_transform_cull' },
+      });
+
+      this.catalogQuadBgl = device.createBindGroupLayout({
+        label: 'star-catalog-quad-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+          { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        ],
+      });
+      this.catalogQuadPipeline = device.createRenderPipeline({
+        label: 'star-catalog-quad-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.catalogQuadBgl] }),
+        vertex: { module: modCatalog, entryPoint: 'vs_star' },
+        fragment: {
+          module: modCatalog,
+          entryPoint: 'fs_star',
+          targets: [{
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            },
+          }],
         },
         primitive: { topology: 'triangle-list' },
       });
@@ -385,6 +443,8 @@ export class Renderer {
 
     this.volumeNoiseTex = this._bakeVolumeNoise();
     this.volumeNoiseView = this.volumeNoiseTex.createView();
+
+    await this._initStarCatalog();
 
     // Flush startup work and probe queue completion latency (Firefox Bug 1870699 100ms poll timer)
     await device.queue.onSubmittedWorkDone();
@@ -486,6 +546,101 @@ export class Renderer {
     });
   }
 
+  async _initStarCatalog() {
+    const device = this.device;
+    let starCount = 1;
+    let payloadBytes = new Uint8Array(16);
+    try {
+      const catUrl = new URL('../../assets/star_catalog.bin', import.meta.url);
+      const resp = await fetch(catUrl);
+      if (resp.ok) {
+        const buf = await resp.arrayBuffer();
+        if (buf.byteLength >= 32) {
+          const dv = new DataView(buf);
+          const magic = dv.getUint32(0, true);
+          const version = dv.getUint32(4, true);
+          const count = dv.getUint32(8, true);
+          if (magic === 0x52415453 && version === 1 && count > 0 && buf.byteLength === 16 + count * 16) {
+            starCount = count;
+            payloadBytes = new Uint8Array(buf, 16);
+            this.catalogLoaded = true;
+            this.catalogStarCount = count;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Starflight] Failed to load star_catalog.bin; falling back to procedural:', err);
+    }
+
+    const paddedByteLength = Math.max(16, Math.ceil(payloadBytes.byteLength / 4) * 4);
+    this.catalogStarBuf = device.createBuffer({
+      label: 'star-catalog-storage',
+      size: paddedByteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.catalogStarBuf, 0, payloadBytes);
+
+    this.visibleStarBuf = device.createBuffer({
+      label: 'star-visible-storage',
+      size: Math.max(1, starCount) * 32,
+      usage: GPUBufferUsage.STORAGE,
+    });
+
+    this.catalogDrawIndirectBuf = device.createBuffer({
+      label: 'star-draw-indirect',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.catalogDrawIndirectBuf, 0, this._catalogResetDrawArgs);
+
+    if (this.catalogCullBgl && this.blackbodyView) {
+      this.catalogCullBindGroup = device.createBindGroup({
+        label: 'star-catalog-cull-bg',
+        layout: this.catalogCullBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.starflightUniformBuf } },
+          { binding: 1, resource: { buffer: this.catalogStarBuf } },
+          { binding: 2, resource: { buffer: this.visibleStarBuf } },
+          { binding: 3, resource: { buffer: this.catalogDrawIndirectBuf } },
+          { binding: 4, resource: this.blackbodyView },
+          { binding: 5, resource: this.sLinearClamp },
+        ],
+      });
+    }
+
+    if (this.catalogQuadBgl) {
+      this.catalogQuadBindGroup = device.createBindGroup({
+        label: 'star-catalog-quad-bg',
+        layout: this.catalogQuadBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.starflightUniformBuf } },
+          { binding: 6, resource: { buffer: this.visibleStarBuf } },
+        ],
+      });
+    }
+  }
+
+  _ensureCatalogTexture(w, h) {
+    if (this.catalogTex && this.catalogTex.width === w && this.catalogTex.height === h) {
+      return;
+    }
+    this.catalogTex?.destroy();
+    this.catalogTex = this.device.createTexture({
+      label: 'star-catalog-hdr',
+      size: [w, h, 1],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.catalogView = this.catalogTex.createView();
+    if (this.starflightExtraBgl) {
+      this.catalogExtraBindGroup = this.device.createBindGroup({
+        label: 'starflight-extra-bg',
+        layout: this.starflightExtraBgl,
+        entries: [{ binding: 0, resource: this.catalogView }],
+      });
+    }
+  }
+
   resize(resolutionScale = this.resolutionScale, maxDpr = this.maxDpr) {
     if (this._disposed || this._deviceLost) return false;
 
@@ -520,6 +675,7 @@ export class Renderer {
     }
 
     this.post.resize(nextW, nextH);
+    this._ensureCatalogTexture(nextW, nextH);
     this.resetAccumulation(true);
     return true;
   }
@@ -598,6 +754,18 @@ export class Renderer {
     this._postDirty = true;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe?.getReading() || null;
+  }
+
   setProfilerEnabled(enabled) {
     this.profiler?.setEnabled(enabled);
   }
@@ -620,6 +788,8 @@ export class Renderer {
       canvasFormat: this.canvasFormat,
       hdrFormat: this.hdrFormat,
       volumeBaked: this.volumeBaked,
+      catalogLoaded: this.catalogLoaded,
+      catalogStarCount: this.catalogStarCount,
       skyMapLoaded: this.skyMapLoaded,
       skyDimensions: [...this.skyDimensions],
       resolution: [this.width, this.height],
@@ -667,18 +837,18 @@ export class Renderer {
   _syncStateChangeTracking(state, opts) {
     let scratch = this._stateSigScratch;
     if (!scratch) {
-      scratch = new Float64Array(19);
+      scratch = new Float64Array(20);
       this._stateSigScratch = scratch;
     }
     fillPhysicsStateSignature(state, scratch);
     let prev = this._prevStateSig;
     let paramsChanged = false;
     if (!prev) {
-      prev = new Float64Array(19);
+      prev = new Float64Array(20);
       prev.set(scratch);
       this._prevStateSig = prev;
     } else {
-      for (let i = 0; i < 19; i++) {
+      for (let i = 0; i < 20; i++) {
         const a = scratch[i];
         const b = prev[i];
         const tol = 1e-6 * Math.max(1.0, Math.abs(a), Math.abs(b));
@@ -799,22 +969,67 @@ export class Renderer {
     f[38] = Number.isFinite(tel?.coordTimeYr) ? tel.coordTimeYr : 0.0;
     f[39] = Number.isFinite(tel?.visualPace) ? tel.visualPace : 1.6;
 
+    const useCatalog = this.catalogLoaded && (Number(state?.catalogMode ?? 1) | 0) !== 0;
+    const distLy = Number.isFinite(tel?.distanceLy) ? tel.distanceLy : 0.0;
+    const tYr = Number.isFinite(tel?.properTimeYr) ? tel.properTimeYr : 0.0;
+    const shipPosPc = tYr > 0.0
+      ? (distLy / 3.26156) % 600.0
+      : ((Math.max(0.0, simTime) * (Number(tel?.visualPace) || 1.6) * 0.045) % 600.0);
+
     f[40] = Number.isFinite(Number(state?.beamingGain)) ? Number(state.beamingGain) : 1.0;
     f[41] = Number.isFinite(Number(state?.cmbTempScale)) ? Number(state.cmbTempScale) : 1.0;
-    f[42] = 0.0;
-    f[43] = 0.0;
+    f[42] = useCatalog ? 1.0 : 0.0;
+    f[43] = shipPosPc;
 
     this.device.queue.writeBuffer(this.starflightUniformBuf, 0, this._starflightBufData);
+    return useCatalog;
   }
 
-  _encodeStarflightAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive, precomputedTel = null) {
+  _encodeStarflightAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive, precomputedTel = null, opts = {}) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
-    this._writeStarflightUniforms(state, cam, simTime, jitterX, jitterY, isProgressive, precomputedTel);
+    this._ensureCatalogTexture(this.width, this.height);
+    const useCatalog = this._writeStarflightUniforms(state, cam, simTime, jitterX, jitterY, isProgressive, precomputedTel);
+
+    if (
+      useCatalog &&
+      this.catalogCullPipeline &&
+      this.catalogCullBindGroup &&
+      this.catalogQuadPipeline &&
+      this.catalogQuadBindGroup &&
+      this.catalogView
+    ) {
+      this.device.queue.writeBuffer(this.catalogDrawIndirectBuf, 0, this._catalogResetDrawArgs);
+
+      const cullPass = encoder.beginComputePass({ label: 'star-catalog-cull' });
+      cullPass.setPipeline(this.catalogCullPipeline);
+      cullPass.setBindGroup(0, this.catalogCullBindGroup);
+      cullPass.dispatchWorkgroups(Math.ceil(this.catalogStarCount / 128), 1, 1);
+      cullPass.end();
+
+      const catRenderPass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: this.catalogView,
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          },
+        ],
+      });
+      catRenderPass.setPipeline(this.catalogQuadPipeline);
+      catRenderPass.setBindGroup(0, this.catalogQuadBindGroup);
+      catRenderPass.drawIndirect(this.catalogDrawIndirectBuf, 0);
+      catRenderPass.end();
+    }
+
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(opts.disableProbe),
+    });
 
     const sceneView = this.post.getSceneView();
-    if (this.starflightPipeline && this.starflightBindGroup && sceneView) {
+    if (this.starflightPipeline && this.starflightBindGroup && this.catalogExtraBindGroup && this.cursorProbe && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -829,8 +1044,14 @@ export class Renderer {
       });
       pass.setPipeline(this.starflightPipeline);
       pass.setBindGroup(0, this.starflightBindGroup);
+      pass.setBindGroup(1, this.catalogExtraBindGroup);
+      pass.setBindGroup(2, this.cursorProbe.bindGroup);
       pass.draw(3);
       pass.end();
+    }
+
+    if (!opts.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
     }
 
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
@@ -839,6 +1060,7 @@ export class Renderer {
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -917,6 +1139,13 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (this.cursorProbe?.hasActiveTarget() && this.cursorProbe?.isDirty()) {
+        this.profiler?.beginFrame();
+        const encoder = this.device.createCommandEncoder({ label: 'frame-probe' });
+        this._encodeStarflightAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 0.0, true, opts.telemetry);
+        this.profiler?.endFrame(encoder);
+        this._submitFrame(encoder.finish());
+        return false;
       }
       return false;
     }
@@ -983,7 +1212,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeStarflightAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state?.paused));
+        this._encodeStarflightAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state?.paused), null, {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(
@@ -1052,6 +1283,7 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
@@ -1061,6 +1293,10 @@ export class Renderer {
       this.skyTex.destroy();
     }
     this.procSkyTex?.destroy();
+    this.catalogTex?.destroy();
+    this.catalogStarBuf?.destroy();
+    this.visibleStarBuf?.destroy();
+    this.catalogDrawIndirectBuf?.destroy();
     this.starflightUniformBuf?.destroy();
     try {
       this.context?.unconfigure?.();

@@ -171,6 +171,32 @@ impl GpuPassProfiler {
         })
     }
 
+    pub fn compute_timestamp_writes_for(
+        &mut self,
+        category: PassCategory,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        if !self.enabled || !self.hardware_supported {
+            return None;
+        }
+        let qs = self.query_set.as_ref()?;
+        if self.next_slot + 2 > MAX_QUERY_SLOTS {
+            return None;
+        }
+        let begin_idx = self.next_slot;
+        let end_idx = self.next_slot + 1;
+        self.next_slot += 2;
+        self.frame_passes.push(RecordedPass {
+            category,
+            begin_idx,
+            end_idx,
+        });
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: qs,
+            beginning_of_pass_write_index: Some(begin_idx),
+            end_of_pass_write_index: Some(end_idx),
+        })
+    }
+
     pub fn end_frame(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if !self.enabled {
             return;

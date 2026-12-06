@@ -1,5 +1,6 @@
 mod dock;
 mod help;
+mod probe;
 mod profiler;
 mod topbar;
 mod tour;
@@ -20,9 +21,10 @@ use crate::ui::{HudAction, HudState};
 pub(crate) use dock::{draw_bottom_dock, draw_bottom_left_hint};
 pub use help::HelpTab;
 pub(crate) use help::draw_help_modal;
+pub(crate) use probe::draw_cursor_probe_pill;
 pub(crate) use profiler::draw_gpu_profiler_card;
 pub(crate) use topbar::{draw_top_left_card, draw_top_right_bar};
-pub(crate) use tour::{draw_physics_tour, draw_recording_pill};
+pub(crate) use tour::{draw_cinema_capture_pill, draw_physics_tour, draw_recording_pill};
 
 pub(crate) fn draw_restore_hud_pill(
     ctx: &Context,

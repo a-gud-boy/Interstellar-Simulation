@@ -22,6 +22,7 @@ export const DEFAULT_STATE = Object.freeze({
   cmbVisibility: 0.75,
   starDensity: 1.25,
   uvIrGain: 1.20,
+  catalogMode: 1, // 1 = Real 3D Catalog (65,536 Hipparcos/Gaia), 0 = Procedural Deep Field
   geometryVisibility: 1.25,
   dustDensity: 1.15,
   dustStreakScale: 1.0,

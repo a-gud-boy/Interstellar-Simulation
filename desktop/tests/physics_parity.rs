@@ -244,6 +244,105 @@ fn lens_cluster_gravitational_lensing_parity() {
         )) / (2.0 * h);
         assert!(gx.hypot(gy) < 5e-4);
     }
+
+    let sub256_a = interstellar_desktop::sims::lens_cluster::generate_subhalo_catalog(256);
+    let sub256_b = interstellar_desktop::sims::lens_cluster::generate_subhalo_catalog(256);
+    assert_eq!(sub256_a.len(), 256);
+    assert!((sub256_a[0].x - (-1.25)).abs() < 1e-12);
+    assert!((sub256_a[100].b_frac - sub256_b[100].b_frac).abs() < 1e-12);
+    assert!(sub256_a.iter().all(|s| {
+        s.x.is_finite()
+            && s.y.is_finite()
+            && s.z.is_finite()
+            && s.b_frac.is_finite()
+            && s.temp_k.is_finite()
+    }));
+
+    let custom_clump = interstellar_desktop::sims::lens_cluster::CustomClump {
+        x: 0.9,
+        y: -0.6,
+        z: 0.0,
+        b_frac: 0.14,
+        core_frac: 0.10,
+        ellip: 0.14,
+        angle_rad: 0.3,
+        temp_k: 4400.0,
+    };
+    let px = 1.05;
+    let py = -0.72;
+    let eval_cat = interstellar_desktop::sims::lens_cluster::eval_lens_field_with_catalog;
+    let f_cat = eval_cat(
+        px,
+        py,
+        2,
+        2.85,
+        0.28,
+        0.08,
+        -14.0,
+        32.0,
+        1.0,
+        256,
+        &[custom_clump],
+    );
+    assert!(f_cat.ax.is_finite() && f_cat.ay.is_finite());
+    let ax_up = eval_cat(
+        px,
+        py + h,
+        2,
+        2.85,
+        0.28,
+        0.08,
+        -14.0,
+        32.0,
+        1.0,
+        256,
+        &[custom_clump],
+    )
+    .ax;
+    let ax_dn = eval_cat(
+        px,
+        py - h,
+        2,
+        2.85,
+        0.28,
+        0.08,
+        -14.0,
+        32.0,
+        1.0,
+        256,
+        &[custom_clump],
+    )
+    .ax;
+    let ay_rt = eval_cat(
+        px + h,
+        py,
+        2,
+        2.85,
+        0.28,
+        0.08,
+        -14.0,
+        32.0,
+        1.0,
+        256,
+        &[custom_clump],
+    )
+    .ay;
+    let ay_lt = eval_cat(
+        px - h,
+        py,
+        2,
+        2.85,
+        0.28,
+        0.08,
+        -14.0,
+        32.0,
+        1.0,
+        256,
+        &[custom_clump],
+    )
+    .ay;
+    let curl_256 = ((ax_up - ax_dn) / (2.0 * h) - (ay_rt - ay_lt) / (2.0 * h)).abs();
+    assert!(curl_256 < 1e-4, "256-subhalo + custom clump curl={curl_256}");
 }
 
 #[test]

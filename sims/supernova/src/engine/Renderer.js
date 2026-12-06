@@ -11,14 +11,17 @@
 
 import { MIPMAP_WGSL, NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { SUPERNOVA_WGSL } from '../shaders/supernova.wgsl.js';
+import { SUPERNOVA_BAKE_WGSL } from '../shaders/supernova_bake.wgsl.js';
 import {
   SharedPostPipeline,
   MAX_PROGRESSIVE_SAMPLES,
   halton,
   formatAdapterName,
   formatWgslMessages,
+  requestDeviceWithOptionalFeatures,
 } from '../../../../shared/engine/SharedPostPipeline.js';
 import { createPassProfiler } from '../../../../shared/engine/gpuProfiler.js';
+import { createCursorProbe } from '../../../../shared/engine/cursorProbe.js';
 import { evalSedovTaylor, evalSupernovaCentralTempK } from './Physics.js';
 import {
   createProceduralSkyTexture,
@@ -27,6 +30,8 @@ import {
 import { createBlackbodyLUT, createBlueNoiseLUT } from '../../../../shared/assets/physicalLuts.js';
 
 const VOLUME_SIZE = 128;
+const REMNANT_LUT_SIZE = 80;
+const REMNANT_LUT_HALF_EXTENT_NORM = 1.50;
 const MAX_DPR = 1.5;
 const MAX_FRAMES_IN_FLIGHT = 3;
 
@@ -61,6 +66,8 @@ export class Renderer {
     this.errors = [];
     this.shaderStatus = {};
     this.volumeBaked = false;
+    this.remnantLutBaked = false;
+    this.remnantBakeCount = 0;
     this.skyMapLoaded = false;
     this.skyDimensions = [2048, 1024];
     this.hdrFormat = hdrFormat || 'rgba16float';
@@ -84,11 +91,18 @@ export class Renderer {
     this._prevCamSig = null;
 
     this.supernovaBindGroup = null;
+    this.supernovaExtraBindGroup = null;
+    this.cursorProbe = null;
     this.post = null;
 
     // Locked 176 bytes = 11 vec4<f32> slots for SupernovaUniforms
     this._supernovaBufData = new ArrayBuffer(176);
     this._supernovaF32 = new Float32Array(this._supernovaBufData);
+
+    // 64 bytes = 4 vec4<f32> slots for SupernovaBakeUniforms
+    this._bakeBufData = new ArrayBuffer(64);
+    this._bakeF32 = new Float32Array(this._bakeBufData);
+    this._prevRemnantBakeSig = null;
   }
 
   static async create(canvas, options = {}) {
@@ -114,17 +128,7 @@ export class Renderer {
       isFallbackAdapter: Boolean(rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter),
     };
 
-    const requiredFeatures = [];
-    if (adapter.features?.has('rg11b10ufloat-renderable')) {
-      requiredFeatures.push('rg11b10ufloat-renderable');
-    }
-    if (adapter.features?.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-    }
-
-    const device = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    const device = await requestDeviceWithOptionalFeatures(adapter);
     const hdrFormat = device.features?.has('rg11b10ufloat-renderable')
       ? 'rg11b10ufloat'
       : 'rgba16float';
@@ -200,6 +204,7 @@ export class Renderer {
       minFilter: 'linear',
       addressModeU: 'clamp-to-edge',
       addressModeV: 'clamp-to-edge',
+      addressModeW: 'clamp-to-edge',
     });
 
     this.sVolumeRepeat = device.createSampler({
@@ -226,10 +231,12 @@ export class Renderer {
       modNoise,
       modMipmap,
       modSupernova,
+      modSupernovaBake,
     ] = await Promise.all([
       this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
       this._compileModule('mipmap', MIPMAP_WGSL, false),
       this._compileModule('supernova', SUPERNOVA_WGSL, true),
+      this._compileModule('supernovaBake', SUPERNOVA_BAKE_WGSL, true),
     ]);
 
     if (modNoise) {
@@ -271,7 +278,37 @@ export class Renderer {
       });
     }
 
+    if (modSupernovaBake) {
+      this.remnantBakeBgl = device.createBindGroupLayout({
+        label: 'supernova-remnant-bake-bgl',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+          },
+        ],
+      });
+      this.remnantBakePipeline = device.createComputePipeline({
+        label: 'supernova-remnant-bake-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.remnantBakeBgl] }),
+        compute: { module: modSupernovaBake, entryPoint: 'main' },
+      });
+    }
+
+    this.supernovaExtraBgl = device.createBindGroupLayout({
+      label: 'supernova-extra-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ],
+    });
+
     if (modSupernova) {
+      this.cursorProbe = createCursorProbe(device);
       this.supernovaBgl = device.createBindGroupLayout({
         label: 'supernova-bgl',
         entries: [
@@ -288,7 +325,9 @@ export class Renderer {
       });
       this.supernovaPipeline = device.createRenderPipeline({
         label: 'supernova-pipe',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [this.supernovaBgl] }),
+        layout: device.createPipelineLayout({
+          bindGroupLayouts: [this.supernovaBgl, this.supernovaExtraBgl, this.cursorProbe.bindGroupLayout],
+        }),
         vertex: { module: modSupernova, entryPoint: 'vs_main' },
         fragment: {
           module: modSupernova,
@@ -326,6 +365,7 @@ export class Renderer {
       });
 
     this.supernovaUniformBuf = makeUbo('supernova-ubo', 176);
+    this.remnantBakeUniformBuf = makeUbo('supernova-remnant-bake-ubo', 64);
 
     const blackbodyRes = createBlackbodyLUT(device, 512);
     this.blackbodyTex = blackbodyRes.texture;
@@ -343,6 +383,38 @@ export class Renderer {
     this.volumeNoiseTex = this._bakeVolumeNoise();
     this.volumeNoiseView = this.volumeNoiseTex.createView();
 
+    this.remnantLutTex = device.createTexture({
+      label: 'supernova-remnant-lut-3d',
+      size: [REMNANT_LUT_SIZE, REMNANT_LUT_SIZE, REMNANT_LUT_SIZE],
+      dimension: '3d',
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.remnantLutView = this.remnantLutTex.createView();
+
+    if (this.remnantBakeBgl) {
+      this.remnantBakeBg = device.createBindGroup({
+        label: 'supernova-remnant-bake-bg',
+        layout: this.remnantBakeBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.remnantBakeUniformBuf } },
+          { binding: 1, resource: this.volumeNoiseView },
+          { binding: 2, resource: this.sVolumeRepeat },
+          { binding: 3, resource: this.remnantLutView },
+        ],
+      });
+    }
+    if (this.supernovaExtraBgl) {
+      this.supernovaExtraBindGroup = device.createBindGroup({
+        label: 'supernova-extra-bg',
+        layout: this.supernovaExtraBgl,
+        entries: [
+          { binding: 0, resource: this.remnantLutView },
+          { binding: 1, resource: this.sLinearClamp },
+        ],
+      });
+    }
+
     await device.queue.onSubmittedWorkDone();
     const syncStart = performance.now();
     const probeEnc = device.createCommandEncoder({ label: 'sync-probe' });
@@ -351,6 +423,22 @@ export class Renderer {
     this._useQueueBackpressure = performance.now() - syncStart < 20.0;
 
     this._rebuildSupernovaBindGroup();
+    {
+      const initEnc = device.createCommandEncoder({ label: 'init-remnant-lut-bake' });
+      this._ensureRemnantLutBaked(initEnc, {
+        shockAge: 0.002,
+        rtTurbulence: 1.45,
+        dustOpacity: 0.45,
+        bokDensity: 0.35,
+        shellThickness: 0.92,
+        emissionGain: 1.15,
+        bipolarPower: 0.45,
+        curtainWeight: 0.0,
+        filamentContrast: 1.45,
+        expansionSpeed: 1.25,
+      }, 0.0);
+      device.queue.submit([initEnc.finish()]);
+    }
     this.resize(1.0);
   }
 
@@ -546,6 +634,18 @@ export class Renderer {
     this._postDirty = true;
   }
 
+  setCursorProbeEnabled(enabled) {
+    this.cursorProbe?.setEnabled(enabled);
+  }
+
+  setCursorProbeTarget(nx, ny, active = true) {
+    this.cursorProbe?.setCursorNormalized(nx, ny, active);
+  }
+
+  getCursorProbeReading() {
+    return this.cursorProbe?.getReading() || null;
+  }
+
   setProfilerEnabled(enabled) {
     this.profiler?.setEnabled(enabled);
   }
@@ -557,6 +657,17 @@ export class Renderer {
   getAllShadersCompiled() {
     const entries = Object.values(this.shaderStatus);
     return entries.length > 0 && entries.every((s) => s.ok);
+  }
+
+  getDiagnostics() {
+    return {
+      shaderStatus: { ...this.shaderStatus },
+      allShadersCompiled: this.getAllShadersCompiled(),
+      volumeBaked: this.volumeBaked,
+      remnantLutBaked: this.remnantLutBaked,
+      remnantBakeCount: this.remnantBakeCount,
+      skyMapLoaded: this.skyMapLoaded,
+    };
   }
 
   _didCameraMove(camMatrices, cam) {
@@ -657,14 +768,94 @@ export class Renderer {
     this.device.queue.writeBuffer(this.supernovaUniformBuf, 0, this._supernovaBufData);
   }
 
-  _encodeSupernovaAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive) {
+  _ensureRemnantLutBaked(encoder, state, simTime) {
+    if (!this.remnantBakePipeline || !this.remnantBakeBg) return;
+
+    const st = evalSedovTaylor(state?.shockAge);
+    const rShock = Math.max(st.worldShockRadius, 0.5);
+    const shockAgeNorm = Math.max(0.0, Math.min(1.0, st.shockAgeNorm));
+    const rtTurbulence = Number.isFinite(state?.rtTurbulence) ? Math.max(state.rtTurbulence, 0.0) : 1.25;
+    const dustOpacity = Number.isFinite(state?.dustOpacity) ? Math.max(state.dustOpacity, 0.0) : 0.72;
+    const bokDensity = Number.isFinite(state?.bokDensity) ? Math.max(state.bokDensity, 0.0) : 0.35;
+    const shellThickness = Number.isFinite(state?.shellThickness) ? Math.max(0.3, Math.min(2.5, state.shellThickness)) : 0.95;
+    const emissionGain = Number.isFinite(state?.emissionGain) ? Math.max(state.emissionGain, 0.0) : 1.20;
+    const bipolarPower = Number.isFinite(state?.bipolarPower) ? Math.max(0.0, Math.min(2.5, state.bipolarPower)) : 0.95;
+    const curtainWeight = Number.isFinite(state?.curtainWeight) ? Math.max(0.0, Math.min(1.0, state.curtainWeight)) : 0.0;
+    const filamentContrast = Number.isFinite(state?.filamentContrast) ? Math.max(state.filamentContrast, 0.1) : 1.15;
+    const expansionSpeed = Number.isFinite(state?.expansionSpeed) ? Math.max(state.expansionSpeed, 0.0) : 1.00;
+    const adv = (Number.isFinite(simTime) ? simTime : 0.0) * expansionSpeed * 0.028;
+
+    const sig = [
+      shockAgeNorm,
+      rShock,
+      rtTurbulence,
+      dustOpacity,
+      bokDensity,
+      shellThickness,
+      emissionGain,
+      bipolarPower,
+      curtainWeight,
+      filamentContrast,
+      adv,
+    ];
+
+    let changed = !this._prevRemnantBakeSig;
+    if (!changed) {
+      for (let i = 0; i < 10; i++) {
+        if (Math.abs(sig[i] - this._prevRemnantBakeSig[i]) > 1e-4) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed && Math.abs(sig[10] - this._prevRemnantBakeSig[10]) > 0.006) {
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    this._prevRemnantBakeSig = sig;
+
+    const bf = this._bakeF32;
+    bf[0] = REMNANT_LUT_SIZE;
+    bf[1] = rShock;
+    bf[2] = shockAgeNorm;
+    bf[3] = rtTurbulence;
+    bf[4] = dustOpacity;
+    bf[5] = bokDensity;
+    bf[6] = shellThickness;
+    bf[7] = emissionGain;
+    bf[8] = bipolarPower;
+    bf[9] = curtainWeight;
+    bf[10] = filamentContrast;
+    bf[11] = adv;
+    bf[12] = REMNANT_LUT_HALF_EXTENT_NORM;
+    bf[13] = 0.0;
+    bf[14] = 0.0;
+    bf[15] = 0.0;
+    this.device.queue.writeBuffer(this.remnantBakeUniformBuf, 0, this._bakeBufData);
+
+    const pass = encoder.beginComputePass({ label: 'supernova-remnant-bake-pass' });
+    pass.setPipeline(this.remnantBakePipeline);
+    pass.setBindGroup(0, this.remnantBakeBg);
+    const wg = Math.ceil(REMNANT_LUT_SIZE / 4);
+    pass.dispatchWorkgroups(wg, wg, wg);
+    pass.end();
+
+    this.remnantLutBaked = true;
+    this.remnantBakeCount++;
+  }
+
+  _encodeSupernovaAndTaa(encoder, state, cam, simTime, jitterX, jitterY, blendFactor, isProgressive, opts = {}) {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
+    this._ensureRemnantLutBaked(encoder, state, simTime);
     this._writeSupernovaUniforms(state, cam, simTime, jitterX, jitterY, isProgressive);
+    this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
+      forceDisable: Boolean(opts.disableProbe),
+    });
 
     const sceneView = this.post.getSceneView();
-    if (this.supernovaPipeline && this.supernovaBindGroup && sceneView) {
+    if (this.supernovaPipeline && this.supernovaBindGroup && this.supernovaExtraBindGroup && this.cursorProbe && sceneView) {
       const ts = this.profiler?.timestampWritesFor('raymarch');
       const pass = encoder.beginRenderPass({
         ...(ts ? { timestampWrites: ts } : {}),
@@ -679,8 +870,14 @@ export class Renderer {
       });
       pass.setPipeline(this.supernovaPipeline);
       pass.setBindGroup(0, this.supernovaBindGroup);
+      pass.setBindGroup(1, this.supernovaExtraBindGroup);
+      pass.setBindGroup(2, this.cursorProbe.bindGroup);
       pass.draw(3);
       pass.end();
+    }
+
+    if (!opts.disableProbe) {
+      this.cursorProbe?.encodeReadback(encoder);
     }
 
     this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
@@ -689,6 +886,7 @@ export class Renderer {
   _submitFrame(commandBuffer) {
     this.device.queue.submit([commandBuffer]);
     this.profiler?.afterSubmit();
+    this.cursorProbe?.afterSubmit();
     if (this._useQueueBackpressure) {
       this._inFlight++;
       this.device.queue.onSubmittedWorkDone().then(
@@ -763,6 +961,13 @@ export class Renderer {
         this._submitFrame(encoder.finish());
         this._postDirty = false;
         return true;
+      } else if (this.cursorProbe?.hasActiveTarget() && this.cursorProbe?.isDirty()) {
+        this.profiler?.beginFrame();
+        const encoder = this.device.createCommandEncoder({ label: 'frame-probe' });
+        this._encodeSupernovaAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 0.0, true);
+        this.profiler?.endFrame(encoder);
+        this._submitFrame(encoder.finish());
+        return false;
       }
       return false;
     }
@@ -826,7 +1031,9 @@ export class Renderer {
         this.frameIndex++;
         this.sampleCount = 1;
         this._hardReset = false;
-        this._encodeSupernovaAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state.paused));
+        this._encodeSupernovaAndTaa(encoder, state, cam, simTime, 0.0, 0.0, 1.0, Boolean(state.paused), {
+          disableProbe: true,
+        });
       }
       this.post.encodeBloomAndAnamorphic(encoder, state);
       this.post.encodeComposite(
@@ -895,6 +1102,7 @@ export class Renderer {
 
   dispose() {
     this._disposed = true;
+    this.cursorProbe?.dispose();
     this.profiler?.dispose();
     this.post?.dispose();
     this.volumeNoiseTex?.destroy();
@@ -904,6 +1112,8 @@ export class Renderer {
       this.skyTex.destroy();
     }
     this.procSkyTex?.destroy();
+    this.remnantLutTex?.destroy();
+    this.remnantBakeUniformBuf?.destroy();
     this.supernovaUniformBuf?.destroy();
     try {
       this.context?.unconfigure?.();

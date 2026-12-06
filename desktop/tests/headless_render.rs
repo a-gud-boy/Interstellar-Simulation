@@ -139,6 +139,7 @@ fn render_and_capture(
     out_name: &str,
 ) {
     let mut sim = create_simulation(sim_id, assets);
+    post.set_scene_storage_required(&assets.device, sim.requires_scene_storage());
     post.reset_accumulation(true);
 
     let mut hud = HudState::default();
@@ -178,7 +179,8 @@ fn render_and_capture(
                 1.0 / 60.0,
                 hard_reset,
             );
-            post.encode_taa(&assets.queue, &mut encoder, &plan);
+            post.set_camera_frame(sim.taa_camera_frame());
+            post.encode_taa(&assets.device, &assets.queue, &mut encoder, &plan);
         }
         if plan.run_post {
             post.encode_post_and_composite(&assets.queue, &mut encoder, &post_params, true);
@@ -304,13 +306,7 @@ fn render_all_seven_sims_with_hud() {
     }))
     .expect("Expected GPU adapter");
     let adapter_info = adapter.get_info();
-    let mut required_features = wgpu::Features::empty();
-    if adapter
-        .features()
-        .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
-    {
-        required_features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
-    }
+    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("headless-render-device"),
         required_features,

@@ -1,11 +1,9 @@
 use std::f32::consts::PI;
-use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::{SharedGpuAssets, SupernovaPipelines};
 use crate::sims::blackhole::format_thousands;
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
@@ -47,8 +45,19 @@ const INV_4_PI: f64 = 1.0 / (4.0 * std::f64::consts::PI);
 
 pub const AGE_MIN_YR: f64 = 0.0005;
 pub const AGE_MAX_YR: f64 = 18000.0;
+pub const REMNANT_LUT_SIZE: u32 = 80;
+const REMNANT_LUT_HALF_EXTENT_NORM: f32 = 1.50;
 const EVOLVE_DURATION_SEC: f32 = 22.0;
 const EVOLVE_END_AGE_YR: f64 = 12000.0;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SupernovaBakeUniforms {
+    grid_shock_age_turb: [f32; 4],
+    dust_bok_thick_emit: [f32; 4],
+    morph_adv: [f32; 4],
+    bounds_pad: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -1100,20 +1109,20 @@ pub struct SupernovaSim {
     sim_time: f32,
 
     camera: SupernovaCamera,
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipelines: SupernovaPipelines,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    bake_ubo: wgpu::Buffer,
+    remnant_lut_tex: wgpu::Texture,
+    bake_bg: wgpu::BindGroup,
+    extra_bg: wgpu::BindGroup,
+    last_bake_sig: Option<[f32; 11]>,
 }
 
 impl SupernovaSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::Supernova,
-            "supernova",
-            SimBglKind::Standard,
-            shaders::SUPERNOVA,
-        );
+        let pipelines = assets.get_or_create_supernova_pipelines();
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("supernova-ubo"),
             size: std::mem::size_of::<SupernovaUniforms>() as u64,
@@ -1122,7 +1131,73 @@ impl SupernovaSim {
         });
         let bind_group = assets.build_standard_bind_group("supernova-bg", &ubo, None);
 
-        Self {
+        let bake_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("supernova-remnant-bake-ubo"),
+            size: std::mem::size_of::<SupernovaBakeUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let remnant_lut_tex = assets.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("supernova-remnant-lut-3d"),
+            size: wgpu::Extent3d {
+                width: REMNANT_LUT_SIZE,
+                height: REMNANT_LUT_SIZE,
+                depth_or_array_layers: REMNANT_LUT_SIZE,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let remnant_lut_view = remnant_lut_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
+
+        let bake_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supernova-remnant-bake-bg"),
+            layout: &pipelines.bake_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bake_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&assets.volume_noise_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_volume_repeat),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&remnant_lut_view),
+                },
+            ],
+        });
+
+        let extra_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supernova-extra-bg"),
+            layout: &pipelines.extra_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&remnant_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+                },
+            ],
+        });
+
+        let mut sim = Self {
             active_preset: Some(0),
             shock_age: p.shock_age,
             bipolar_power: p.bipolar_power,
@@ -1153,10 +1228,100 @@ impl SupernovaSim {
             evolving: false,
             sim_time: 0.0,
             camera: SupernovaCamera::from_preset(p),
-            pipeline,
+            pipelines,
             ubo,
             bind_group,
+            bake_ubo,
+            remnant_lut_tex,
+            bake_bg,
+            extra_bg,
+            last_bake_sig: None,
+        };
+
+        let mut init_enc =
+            assets
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("init-supernova-remnant-bake"),
+                });
+        sim.ensure_remnant_lut_baked(assets, &mut init_enc);
+        assets.queue.submit([init_enc.finish()]);
+
+        sim
+    }
+
+    pub fn remnant_lut_texture(&self) -> &wgpu::Texture {
+        &self.remnant_lut_tex
+    }
+
+    fn ensure_remnant_lut_baked(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let tel = self.telemetry();
+        let r_shock = (tel.world_shock_radius as f32).max(0.5);
+        let shock_age_norm = (tel.shock_age_norm as f32).clamp(0.0, 1.0);
+        let rt_turbulence = self.rt_turbulence.max(0.0);
+        let dust_opacity = self.dust_opacity.max(0.0);
+        let bok_density = self.bok_density.max(0.0);
+        let shell_thickness = self.shell_thickness.clamp(0.3, 2.5);
+        let emission_gain = self.emission_gain.max(0.0);
+        let bipolar_power = self.bipolar_power.clamp(0.0, 2.5);
+        let curtain_weight = self.curtain_weight.clamp(0.0, 1.0);
+        let filament_contrast = self.filament_contrast.max(0.1);
+        let expansion_speed = self.expansion_speed.max(0.0);
+        let adv = self.sim_time * expansion_speed * 0.028;
+
+        let sig = [
+            shock_age_norm,
+            r_shock,
+            rt_turbulence,
+            dust_opacity,
+            bok_density,
+            shell_thickness,
+            emission_gain,
+            bipolar_power,
+            curtain_weight,
+            filament_contrast,
+            adv,
+        ];
+
+        if let Some(prev) = self.last_bake_sig {
+            let static_changed = sig[..10]
+                .iter()
+                .zip(prev[..10].iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4);
+            let adv_changed = (sig[10] - prev[10]).abs() >= 0.006;
+            if !static_changed && !adv_changed {
+                return;
+            }
         }
+        self.last_bake_sig = Some(sig);
+
+        let bake_data = SupernovaBakeUniforms {
+            grid_shock_age_turb: [
+                REMNANT_LUT_SIZE as f32,
+                r_shock,
+                shock_age_norm,
+                rt_turbulence,
+            ],
+            dust_bok_thick_emit: [dust_opacity, bok_density, shell_thickness, emission_gain],
+            morph_adv: [bipolar_power, curtain_weight, filament_contrast, adv],
+            bounds_pad: [REMNANT_LUT_HALF_EXTENT_NORM, 0.0, 0.0, 0.0],
+        };
+        assets
+            .queue
+            .write_buffer(&self.bake_ubo, 0, bytemuck::bytes_of(&bake_data));
+
+        let wg = REMNANT_LUT_SIZE.div_ceil(4);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("supernova-remnant-bake-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipelines.bake_pipeline);
+        pass.set_bind_group(0, &self.bake_bg, &[]);
+        pass.dispatch_workgroups(wg, wg, wg);
     }
 
     fn apply_morphology_for_age(&mut self, age_years: f64) {
@@ -1270,6 +1435,16 @@ impl SupernovaSim {
 impl Simulation for SupernovaSim {
     fn id(&self) -> SimId {
         SimId::Supernova
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::from_axes(
+            self.camera.pose.right,
+            self.camera.pose.up,
+            self.camera.pose.forward,
+            self.camera.pose.pos,
+            self.camera.fov,
+        ))
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1820,6 +1995,10 @@ impl Simulation for SupernovaSim {
         self.bind_group = assets.build_standard_bind_group("supernova-bg", &self.ubo, None);
     }
 
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1833,6 +2012,7 @@ impl Simulation for SupernovaSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        self.ensure_remnant_lut_baked(assets, encoder);
         let is_progressive = self.paused && !self.camera.moved;
         let ubo_data = self.build_uniforms(
             render_width,
@@ -1844,13 +2024,26 @@ impl Simulation for SupernovaSim {
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "supernova-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bind_group,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("supernova-raytrace"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
             timestamp_writes,
-        );
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipelines.render_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &self.extra_bg, &[]);
+        pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
     }
 }

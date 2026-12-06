@@ -470,16 +470,17 @@ if (missingFiles.length === 0) {
   const wgslStages = [
     { name: 'NOISE_BAKE_COMPUTE_WGSL', code: commonWgsl.NOISE_BAKE_COMPUTE_WGSL, entry: '@compute' },
     { name: 'MIPMAP_WGSL', code: commonWgsl.MIPMAP_WGSL, entry: '@fragment' },
-    { name: 'WORMHOLE_WGSL', code: whWgsl.WORMHOLE_WGSL, entry: '@fragment' },
+    { name: 'WORMHOLE_WGSL', code: whWgsl.WORMHOLE_WGSL, entry: '@compute' },
+    { name: 'TILE_CLASSIFY_WGSL', code: commonWgsl.TILE_CLASSIFY_WGSL, entry: '@compute' },
     { name: 'TAA_WGSL', code: postWgsl.TAA_WGSL, entry: '@fragment' },
-    { name: 'BLOOM_PREFILTER_WGSL', code: postWgsl.BLOOM_PREFILTER_WGSL, entry: '@fragment' },
-    { name: 'BLOOM_DOWNSAMPLE_WGSL', code: postWgsl.BLOOM_DOWNSAMPLE_WGSL, entry: '@fragment' },
-    { name: 'BLOOM_UPSAMPLE_WGSL', code: postWgsl.BLOOM_UPSAMPLE_WGSL, entry: '@fragment' },
-    { name: 'ANAMORPHIC_WGSL', code: postWgsl.ANAMORPHIC_WGSL, entry: '@fragment' },
+    { name: 'BLOOM_PREFILTER_WGSL', code: postWgsl.BLOOM_PREFILTER_WGSL, entry: '@compute' },
+    { name: 'BLOOM_DOWNSAMPLE_WGSL', code: postWgsl.BLOOM_DOWNSAMPLE_WGSL, entry: '@compute' },
+    { name: 'BLOOM_UPSAMPLE_WGSL', code: postWgsl.BLOOM_UPSAMPLE_WGSL, entry: '@compute' },
+    { name: 'ANAMORPHIC_WGSL', code: postWgsl.ANAMORPHIC_WGSL, entry: '@compute' },
     { name: 'COMPOSITE_WGSL', code: postWgsl.COMPOSITE_WGSL, entry: '@fragment' },
   ];
 
-  const forbiddenGlsl = /\b(isnan|isinf|inversesqrt|dFdx|dFdy|gl_FragCoord|gl_VertexID|texelFetch|textureGrad)\b/;
+  const forbiddenGlsl = /\b(isnan|isinf|inversesqrt|dFdx|dFdy|dpdx|dpdy|fwidth|gl_FragCoord|gl_VertexID|texelFetch|textureGrad)\b/;
   for (const st of wgslStages) {
     const hasCode = typeof st.code === 'string' && st.code.includes(st.entry);
     const badMatch = st.code ? st.code.match(forbiddenGlsl) : null;
@@ -514,14 +515,28 @@ if (missingFiles.length === 0) {
   const whBindings = [...whWgsl.WORMHOLE_WGSL.matchAll(/@group\(0\)\s*@binding\((\d+)\)/g)].map((m) => Number(m[1]));
   assert(
     whBindings.length === 8 && whBindings.every((b, idx) => b === idx),
-    'WORMHOLE_WGSL declares contiguous bindings 0..7 matching Renderer.js',
+    'WORMHOLE_WGSL declares contiguous @group(0) bindings 0..7 matching Renderer.js',
     `bindings=[${whBindings.join(',')}]`
+  );
+
+  assert(
+    whWgsl.WORMHOLE_WGSL.includes('fn cs_primary(') &&
+      whWgsl.WORMHOLE_WGSL.includes('fn cs_refine(') &&
+      whWgsl.WORMHOLE_WGSL.includes('@group(1) @binding(0) var uSceneOut: texture_storage_2d<rgba16float, write>') &&
+      whWgsl.WORMHOLE_WGSL.includes('@group(1) @binding(1) var<storage, read> uTileWorklist: array<u32>') &&
+      whWgsl.WORMHOLE_WGSL.includes('workgroupBarrier') &&
+      whWgsl.WORMHOLE_WGSL.includes('RGSS_OFFSETS'),
+    'WORMHOLE_WGSL exposes compute cs_primary + indirect cs_refine with shared quad derivatives & RGSS 4x refinement'
   );
 
   const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');
   assert(
-    gpuRenSrc.includes('192') && gpuRenSrc.includes('NOISE_BAKE_COMPUTE_WGSL'),
-    'Renderer.js allocates 192-byte WormholeUniforms UBO and compute noise pipeline'
+    gpuRenSrc.includes('192') &&
+      gpuRenSrc.includes('NOISE_BAKE_COMPUTE_WGSL') &&
+      gpuRenSrc.includes('createAdaptiveTilePass') &&
+      gpuRenSrc.includes('dispatchWorkgroupsIndirect') &&
+      gpuRenSrc.includes('sceneStorage: true'),
+    'Renderer.js allocates 192-byte WormholeUniforms UBO, sceneStorage, compute noise & indirect adaptive tile refinement'
   );
 
   assert(

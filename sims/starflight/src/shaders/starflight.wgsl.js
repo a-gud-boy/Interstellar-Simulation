@@ -28,7 +28,7 @@ struct StarflightUniforms {
   foregroundParams      : vec4<f32>,  // (geometryVisibility, dustDensity, dustStreakScale, properAccelG)
   skyParams             : vec4<f32>,  // (skyIntensity, float(skyMode), skyRotX, skyRotY)
   qualityParams         : vec4<f32>,  // (float(quality), properTimeYr, coordTimeYr, visualPace)
-  extraParams           : vec4<f32>,  // (beamingGain, cmbTempScale, 0.0, 0.0)
+  extraParams           : vec4<f32>,  // (beamingGain, cmbTempScale, catalogMode, shipPosPc)
 };
 
 @group(0) @binding(0) var<uniform> u: StarflightUniforms;
@@ -40,6 +40,17 @@ struct StarflightUniforms {
 @group(0) @binding(6) var uBlackbodyLut: texture_2d<f32>;
 @group(0) @binding(7) var sLut: sampler;
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
+@group(1) @binding(0) var uCatalogTex: texture_2d<f32>;
+
+struct CursorProbeData {
+  metrics0   : vec4f, // (dopplerD, aberrationDeg, beta, gamma)
+  metrics1   : vec4f, // (tempObsK, flux, thetaShipDeg, thetaRestDeg)
+  world_hit  : vec4f, // (rdRest.xyz, hitCode: 0=neutral, 1=bow blueshift, 2=aft redshift, 3=craft)
+  probe_meta : vec4f, // (px, py, valid, frameIdx)
+};
+
+@group(2) @binding(0) var<uniform> uProbeReq             : vec4f;
+@group(2) @binding(1) var<storage, read_write> uProbeOut : CursorProbeData;
 
 const PI             : f32 = 3.14159265359;
 const TAU            : f32 = 6.28318530718;
@@ -343,7 +354,8 @@ fn sampleSkyBackground(
   starDensity: f32,
   uvIrGain: f32,
   cmbVisibility: f32,
-  cmbTempScale: f32
+  cmbTempScale: f32,
+  catalogMode: f32
 ) -> vec3f {
   var mapSrgb : vec3f;
   if (skyMode >= 1) {
@@ -399,7 +411,7 @@ fn sampleSkyBackground(
 
   skyLin = shiftedSky;
 
-  if (starDensity > 0.001) {
+  if (starDensity > 0.001 && catalogMode < 0.5) {
     let starGain = select(0.92, 1.15, skyMode >= 1) * starDensity;
     let galWeight = exp(-dir.y * dir.y * 16.0);
     var stars = vec3f(0.0);
@@ -1313,6 +1325,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let quality = i32(round(u.qualityParams.x));
   let beamingGain = max(u.extraParams.x, 0.0);
   let cmbTempScale = max(u.extraParams.y, 0.0);
+  let catalogMode = u.extraParams.z;
 
   // Cancellation-free SR aberration & Doppler factor
   var rdRest = rdShip;
@@ -1408,8 +1421,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       starDensity,
       uvIrGain,
       cmbVisibility,
-      cmbTempScale
+      cmbTempScale,
+      catalogMode
     );
+    if (catalogMode >= 0.5) {
+      let texDim = textureDimensions(uCatalogTex, 0);
+      let catCoord = clamp(vec2i(in.pos.xy), vec2i(0), max(vec2i(texDim) - vec2i(1), vec2i(0)));
+      skyColor += textureLoad(uCatalogTex, catCoord, 0).rgb;
+    }
   }
 
   let volSample = integrateCorridorVolume(
@@ -1435,6 +1454,25 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     radiance = mix(radiance, hitColor, geomAlpha);
   }
   radiance = radiance * volSample.w + volSample.xyz;
+
+  if (uProbeReq.z > 0.5 &&
+      abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
+      abs(floor(in.pos.y) - uProbeReq.y) < 0.5) {
+    let fAxis = vec3f(0.0, 0.0, select(-1.0, 1.0, flightDir >= 0.0));
+    let thetaShipDeg = degrees(acos(clamp(dot(normalize(rdShip), fAxis), -1.0, 1.0)));
+    let thetaRestDeg = degrees(acos(clamp(dot(normalize(rdRest), fAxis), -1.0, 1.0)));
+    let aberDeg = abs(thetaRestDeg - thetaShipDeg);
+    let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
+    let hitCode = select(
+      select(select(0.0, 1.0, doppler > 1.05), 2.0, doppler < 0.95),
+      3.0,
+      hitInfo.hit && geomAlpha > 0.25
+    );
+    uProbeOut.metrics0 = vec4f(doppler, aberDeg, beta, gamma);
+    uProbeOut.metrics1 = vec4f(6500.0 * doppler, flux, thetaShipDeg, thetaRestDeg);
+    uProbeOut.world_hit = vec4f(rdRest, hitCode);
+    uProbeOut.probe_meta = vec4f(floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w);
+  }
 
   return vec4f(sanitizeHdr(radiance), 1.0);
 }

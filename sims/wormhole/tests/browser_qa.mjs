@@ -246,6 +246,7 @@ async function main() {
     await waitForSamples(16, '__WORMHOLE__', 4500);
     await waitFrames(15);
     const skyRequestCountInit = getSkyRequestCount();
+    const adaptiveStatsWebGPU = await evalJS(`window.__WORMHOLE__.readAdaptiveTileStats()`, true);
     const pngBytesWebGPU = await evalJS(`(async () => {
       const b = await window.__WORMHOLE__.capturePNG();
       return b ? b.size : 0;
@@ -428,6 +429,7 @@ async function main() {
 
     const report = {
       diagWebGPU,
+      adaptiveStatsWebGPU,
       skyRequestCountInit,
       drawerClosedInitially,
       backendToggleAbsent,
@@ -470,6 +472,16 @@ async function main() {
       !diagWebGPU?.errors || diagWebGPU.errors.length === 0,
       'WebGPU diagnostics report zero renderer errors',
       (diagWebGPU?.errors || []).join(' | ')
+    );
+    check(
+      diagWebGPU?.rendererDiag?.computeRaymarch === true &&
+        diagWebGPU?.rendererDiag?.sceneFormat === 'rgba16float' &&
+        (adaptiveStatsWebGPU?.flaggedTiles ?? 0) > 0 &&
+        (adaptiveStatsWebGPU?.flaggedTiles ?? 0) < (adaptiveStatsWebGPU?.totalTiles ?? 0),
+      'Adaptive compute ray-march + dispatchWorkgroupsIndirect flagged selective tiles on rgba16float sceneRt',
+      adaptiveStatsWebGPU
+        ? `flagged=${adaptiveStatsWebGPU.flaggedTiles}/${adaptiveStatsWebGPU.totalTiles} (${(adaptiveStatsWebGPU.ratio * 100).toFixed(1)}%)`
+        : 'no stats'
     );
     check(
       diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell/i.test(String(diagWebGPU?.gpuRenderer || '')),

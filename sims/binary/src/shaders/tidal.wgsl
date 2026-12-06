@@ -10,87 +10,54 @@ struct TidalUniforms {
 @group(0) @binding(2) var sLinear: sampler;
 @group(0) @binding(3) var uOutTidal: texture_storage_2d<rgba16float, write>;
 
+const TWO_PI : f32 = 6.28318530718;
+
 fn isBadFloat(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
 }
 
-fn sanitizeVec4Eq(v: vec4f, eq: vec4f) -> vec4f {
-  return vec4f(
-    select(v.x, eq.x, isBadFloat(v.x)),
-    select(v.y, eq.y, isBadFloat(v.y)),
-    select(v.z, eq.z, isBadFloat(v.z)),
-    select(v.w, eq.w, isBadFloat(v.w))
+fn sanitizeState(v: vec4f, fallback: vec4f) -> vec4f {
+  let clean = vec4f(
+    select(v.x, fallback.x, isBadFloat(v.x)),
+    select(v.y, fallback.y, isBadFloat(v.y)),
+    select(v.z, fallback.z, isBadFloat(v.z)),
+    select(v.w, fallback.w, isBadFloat(v.w))
   );
-}
-
-struct ClosestResult {
-  pt   : vec2f,
-  segT : f32,
-};
-
-fn closestOnSegment(p: vec2f, a: vec2f, b: vec2f) -> ClosestResult {
-  let ab = b - a;
-  let len2 = max(dot(ab, ab), 1e-6);
-  let segT = clamp(dot(p - a, ab) / len2, 0.0, 1.0);
-  var res: ClosestResult;
-  res.pt = a + ab * segT;
-  res.segT = segT;
-  return res;
-}
-
-struct StreamEval {
-  minDist : f32,
-  bestS   : f32,
-  bestTan : vec2f,
-};
-
-fn evalBezierStream(p: vec2f, p0: vec2f, p1: vec2f, p2: vec2f, p3: vec2f) -> StreamEval {
-  var minDistSq : f32 = 1e12;
-  var bestS : f32 = 0.0;
-  var bestVec = vec2f(1.0, 0.0);
-
-  var prev = p0;
-  const SEGS : i32 = 6;
-  for (var i: i32 = 1; i <= SEGS; i++) {
-    let t = f32(i) / f32(SEGS);
-    let it = 1.0 - t;
-    let cur = (it * it * it) * p0
-            + (3.0 * it * it * t) * p1
-            + (3.0 * it * t * t) * p2
-            + (t * t * t) * p3;
-    let cl = closestOnSegment(p, prev, cur);
-    let dp = p - cl.pt;
-    let distSq = dot(dp, dp);
-    if (distSq < minDistSq) {
-      minDistSq = distSq;
-      bestS = (f32(i - 1) + cl.segT) / f32(SEGS);
-      bestVec = cur - prev;
-    }
-    prev = cur;
+  let vMag = length(clean.ba);
+  var vel = clean.ba;
+  if (vMag > 0.72) {
+    vel *= (0.72 / vMag);
   }
-
-  var outS: StreamEval;
-  outS.minDist = sqrt(minDistSq);
-  outS.bestS = bestS;
-  let dLenSq = dot(bestVec, bestVec);
-  if (dLenSq > 1e-10) {
-    outS.bestTan = bestVec * inverseSqrt(dLenSq);
-  } else {
-    outS.bestTan = vec2f(1.0, 0.0);
-  }
-  return outS;
+  return vec4f(clamp(clean.r, 0.0, 4.0), clamp(clean.g, 0.8, 3.2), vel.x, vel.y);
 }
 
-fn evalEquilibrium(posRot: vec2f) -> vec4f {
+fn evalBinaryGravity(posRot: vec2f, m1: f32, m2: f32, c1: vec2f, c2: vec2f) -> vec2f {
+  let dVec1 = posRot - c1;
+  let dVec2 = posRot - c2;
+  let r1 = length(dVec1);
+  let r2 = length(dVec2);
+
+  // Softened Paczynski-Wiita two-body gravitational acceleration (drives genuine apsidal
+  // precession, tidal nozzle stripping at L1/L2/L3, and spiral shock wakes).
+  let rSoft1 = 0.55 * m1;
+  let eps1 = max(0.32 * m1, 0.08);
+  let denom1 = max((max(r1 - rSoft1, 0.0) * max(r1 - rSoft1, 0.0) + eps1 * eps1) * max(r1, 0.12), 1e-4);
+
+  let rSoft2 = 0.55 * m2;
+  let eps2 = max(0.32 * m2, 0.08);
+  let denom2 = max((max(r2 - rSoft2, 0.0) * max(r2 - rSoft2, 0.0) + eps2 * eps2) * max(r2, 0.12), 1e-4);
+
+  return -(m1 / denom1) * dVec1 - (m2 / denom2) * dVec2;
+}
+
+fn initFluidState(posRot: vec2f) -> vec4f {
   let d = max(u.sep_q_omega_dens.x, 1.4);
   let q = clamp(u.sep_q_omega_dens.y, 0.05, 1.0);
   let omega = u.sep_q_omega_dens.z;
-  let diskDensity = u.sep_q_omega_dens.w;
+  let diskDensity = max(u.sep_q_omega_dens.w, 0.0);
 
-  let bridgeIntensity = u.bridge_outer_half_t.x;
+  let bridgeIntensity = max(u.bridge_outer_half_t.x, 0.0);
   let diskOuterRadius = u.bridge_outer_half_t.y;
-  let simTime = u.bridge_outer_half_t.w;
-
   let rocheL1 = u.dt_reset_roche.z;
   let rocheL2 = u.dt_reset_roche.w;
   let rCavity = u.cav_ringdown_pad.x;
@@ -99,180 +66,100 @@ fn evalEquilibrium(posRot: vec2f) -> vec4f {
   let m1 = 1.0 / (1.0 + q);
   let m2 = q / (1.0 + q);
   let eta = m1 * m2;
-
   let c1 = vec2f(-m2 * d, 0.0);
   let c2 = vec2f(m1 * d, 0.0);
 
   let r = length(posRot);
   let phi = atan2(posRot.y, posRot.x);
 
-  // 1. Circumbinary Disk (CBD)
+  let rCav = max(rCavity, d * 1.5);
+  let rOuter = max(diskOuterRadius, rCav + 4.0);
+
+  // 1. Axisymmetric Keplerian circumbinary disk with subtle tidal rim seed modes
   var cbdSigma : f32 = 0.0;
   var cbdTemp : f32 = 1.0;
   var vCbd = vec2f(0.0);
-
-  let rCav = max(rCavity, d * 1.5);
-  let rOuter = max(diskOuterRadius, rCav + 4.0);
-  if (diskDensity > 0.001 && r < rOuter * 1.12) {
-    let ecc = 0.14 * clamp(4.0 * eta, 0.25, 1.0);
-    let phiPrec = phi - 0.12 * simTime;
-    let rCavEff = rCav * (1.0 + ecc * cos(phiPrec));
-
-    let cavWall = smoothstep(rCavEff * 0.76, rCavEff * 1.18, r);
-    let outerMask = 1.0 - smoothstep(rOuter * 0.72, rOuter * 1.06, r);
+  if (diskDensity > 0.001 && r < rOuter * 1.08) {
+    let ecc = 0.10 * clamp(4.0 * eta, 0.25, 1.0);
+    let rCavEff = rCav * (1.0 + ecc * cos(phi));
+    let cavWall = smoothstep(rCavEff * 0.78, rCavEff * 1.15, r);
+    let outerMask = 1.0 - smoothstep(rOuter * 0.72, rOuter * 1.05, r);
     let rPeak = max(rCav * 1.22, 2.5);
-    let radProf = pow(clamp(rPeak / max(r, rPeak * 0.72), 0.10, 1.45), 0.72);
-
-    let spiralArg = 2.0 * (phi - 1.95 * log(max(r / max(rCav, 1.0), 0.45)));
-    let sCos = max(0.5 + 0.5 * cos(spiralArg), 0.0);
-    let spiralShock = sCos * sCos * sCos;
-
-    let cavSpan = max(0.26 * rCav, 0.5);
-    let lumpDist = (r - rCavEff * 1.07) / cavSpan;
-    let lumpRad = exp(-lumpDist * lumpDist);
-    let lumpAz = pow(max(0.5 + 0.5 * cos(phiPrec), 0.0), 2.2);
-    let lump = 0.50 * lumpRad * lumpAz;
-
-    cbdSigma = diskDensity * cavWall * outerMask * (radProf * (0.45 + 0.58 * spiralShock) + lump);
-    let rimDist = (r - rCavEff) / max(0.24 * rCav, 0.4);
-    cbdTemp = 1.0 + 0.34 * spiralShock + 0.28 * lump + 0.20 * exp(-rimDist * rimDist);
+    let radProf = pow(clamp(rPeak / max(r, rPeak * 0.72), 0.10, 1.45), 0.68);
+    // Gentle m=2 Jeans/tidal overdensity seed to nucleate trailing spiral arms quickly
+    let m2Seed = 1.0 + 0.16 * cos(2.0 * (phi - 1.65 * log(max(r / max(rCav, 1.0), 0.55))));
+    cbdSigma = diskDensity * cavWall * outerMask * radProf * m2Seed * 0.92;
+    let rimDist = (r - rCavEff) / max(0.26 * rCav, 0.4);
+    cbdTemp = 1.0 + 0.24 * exp(-rimDist * rimDist);
 
     let safeR = max(r, 1.2);
-    let omegaCbd = 1.0 / (safeR * sqrt(safeR) + 0.5 * (3.0 - eta) * sqrt(safeR));
-    let tangentCbd = vec2f(posRot.y, -posRot.x);
-    vCbd = omegaCbd * tangentCbd - 0.035 * omegaCbd * posRot;
+    let omegaK = 1.0 / (safeR * sqrt(safeR) + 0.5 * (3.0 - eta) * sqrt(safeR));
+    // Sub-Keplerian inward drift near cavity rim seeds accretion streams through the binary potential
+    let vRad = -0.055 * smoothstep(rCav * 1.85, rCav * 0.90, r) * omegaK * safeR;
+    let uDir = posRot / safeR;
+    vCbd = omegaK * vec2f(posRot.y, -posRot.x) + vRad * uDir;
   }
 
-  // 2. Twin Mini-Disks inside Eggleton Roche lobes
+  // 2. Twin accretion mini-disks inside Eggleton Roche lobes
   var miniSigma1 : f32 = 0.0;
   var miniSigma2 : f32 = 0.0;
   var miniTemp1 : f32 = 1.0;
   var miniTemp2 : f32 = 1.0;
   var vMini1 = vec2f(0.0);
   var vMini2 = vec2f(0.0);
-  var d1 : f32 = 0.0;
-  var d2 : f32 = 0.0;
 
   if (bridgeIntensity > 0.001) {
     let dVec1 = posRot - c1;
-    d1 = length(dVec1);
+    let d1 = length(dVec1);
     let rIn1 = 1.75 * m1;
     let rOut1 = max(rIn1 + 0.45, min(0.84 * max(rocheL1, 0.5), 0.45 * d));
-    if (d1 < rOut1 * 1.15 && d1 > 0.45 * m1) {
-      let mMask1 = smoothstep(rIn1 * 0.72, rIn1 * 1.16, d1)
-                 * (1.0 - smoothstep(rOut1 * 0.68, rOut1 * 1.08, d1));
-      let phi1 = atan2(dVec1.y, dVec1.x);
-      let sBase1 = max(0.5 + 0.5 * cos(2.0 * (phi1 - 1.45 * log(max(d1 / max(rIn1, 0.1), 0.45)))), 0.0);
-      let sp1 = sBase1 * sBase1;
-      miniSigma1 = bridgeIntensity * (0.62 + 0.52 * m1) * mMask1 * (0.66 + 0.44 * sp1);
-      miniTemp1 = 1.68 + 0.55 * (1.0 - smoothstep(rIn1, rOut1, d1)) + 0.30 * sp1 + 0.35 * ringdown;
-
+    if (d1 < rOut1 * 1.12 && d1 > 0.48 * m1) {
+      let mask1 = smoothstep(rIn1 * 0.70, rIn1 * 1.15, d1)
+                * (1.0 - smoothstep(rOut1 * 0.66, rOut1 * 1.06, d1));
+      miniSigma1 = bridgeIntensity * (0.64 + 0.50 * m1) * mask1;
+      miniTemp1 = 1.72 + 0.55 * (1.0 - smoothstep(rIn1, rOut1, d1)) + 0.35 * ringdown;
       let safeD1 = max(d1, 1.35 * m1);
       let omega1 = sqrt(m1 / (safeD1 * safeD1 * safeD1));
       let vBH1 = vec2f(omega * c1.y, -omega * c1.x);
-      vMini1 = vBH1 + omega1 * vec2f(dVec1.y, -dVec1.x) - 0.04 * omega1 * dVec1;
+      vMini1 = vBH1 + omega1 * vec2f(dVec1.y, -dVec1.x) - 0.045 * omega1 * dVec1;
     }
 
     let dVec2 = posRot - c2;
-    d2 = length(dVec2);
+    let d2 = length(dVec2);
     let rIn2 = 1.75 * m2;
     let rOut2 = max(rIn2 + 0.35, min(0.84 * max(rocheL2, 0.35), 0.44 * d));
-    if (d2 < rOut2 * 1.15 && d2 > 0.45 * m2) {
-      let mMask2 = smoothstep(rIn2 * 0.72, rIn2 * 1.16, d2)
-                 * (1.0 - smoothstep(rOut2 * 0.68, rOut2 * 1.08, d2));
-      let phi2 = atan2(dVec2.y, dVec2.x);
-      let sBase2 = max(0.5 + 0.5 * cos(2.0 * (phi2 - 1.45 * log(max(d2 / max(rIn2, 0.1), 0.45)))), 0.0);
-      let sp2 = sBase2 * sBase2;
-      miniSigma2 = bridgeIntensity * (0.58 + 0.56 * m2) * mMask2 * (0.66 + 0.44 * sp2);
-      miniTemp2 = 1.76 + 0.60 * (1.0 - smoothstep(rIn2, rOut2, d2)) + 0.30 * sp2 + 0.35 * ringdown;
-
+    if (d2 < rOut2 * 1.12 && d2 > 0.48 * m2) {
+      let mask2 = smoothstep(rIn2 * 0.70, rIn2 * 1.15, d2)
+                * (1.0 - smoothstep(rOut2 * 0.66, rOut2 * 1.06, d2));
+      miniSigma2 = bridgeIntensity * (0.60 + 0.54 * m2) * mask2;
+      miniTemp2 = 1.80 + 0.60 * (1.0 - smoothstep(rIn2, rOut2, d2)) + 0.35 * ringdown;
       let safeD2 = max(d2, 1.35 * m2);
       let omega2 = sqrt(m2 / (safeD2 * safeD2 * safeD2));
       let vBH2 = vec2f(omega * c2.y, -omega * c2.x);
-      vMini2 = vBH2 + omega2 * vec2f(dVec2.y, -dVec2.x) - 0.04 * omega2 * dVec2;
+      vMini2 = vBH2 + omega2 * vec2f(dVec2.y, -dVec2.x) - 0.045 * omega2 * dVec2;
     }
   }
 
-  // 3. Twin S-shaped Tidal Gas Bridges + Inner L1 Sloshing Stream
-  var bridgeSigma : f32 = 0.0;
-  var bridgeTemp : f32 = 1.0;
-  var vBridge = vec2f(0.0);
-
-  if (bridgeIntensity > 0.001 && r < rCav * 1.25) {
-    let rOut1Est = max(1.75 * m1 + 0.45, min(0.84 * max(rocheL1, 0.5), 0.45 * d));
-    let rOut2Est = max(1.75 * m2 + 0.35, min(0.84 * max(rocheL2, 0.35), 0.44 * d));
-
-    let st1Eval = evalBezierStream(
-      posRot,
-      vec2f(rCav * 1.06 * cos(2.52), rCav * 1.06 * sin(2.52)),
-      vec2f(-0.70 * rCav, 0.35 * rCav),
-      vec2f(c1.x - 0.12 * d, 0.28 * d),
-      c1 + vec2f(0.0, 0.52 * rOut1Est)
-    );
-    let st2Eval = evalBezierStream(
-      posRot,
-      vec2f(rCav * 1.06 * cos(-0.62), rCav * 1.06 * sin(-0.62)),
-      vec2f(0.70 * rCav, -0.35 * rCav),
-      vec2f(c2.x + 0.12 * d, -0.28 * d),
-      c2 + vec2f(0.0, -0.52 * rOut2Est)
-    );
-    let stLEval = evalBezierStream(
-      posRot,
-      c1 + vec2f(0.35 * rOut1Est, 0.12 * d),
-      vec2f((m1 - m2) * 0.12 * d, 0.06 * d),
-      vec2f((m1 - m2) * 0.18 * d, -0.06 * d),
-      c2 + vec2f(-0.35 * rOut2Est, -0.12 * d)
-    );
-
-    let baseW = 0.085 * d + 0.042 * rCav;
-    let w1 = baseW * mix(1.25, 0.42, st1Eval.bestS);
-    let w2 = baseW * mix(1.25, 0.42, st2Eval.bestS);
-    let wL = baseW * 0.65;
-
-    let clumps1 = 0.72 + 0.34 * sin(st1Eval.bestS * 14.0 - simTime * 2.2);
-    let clumps2 = 0.72 + 0.34 * sin(st2Eval.bestS * 14.0 - simTime * 2.2 + 1.7);
-    let clumpsL = 0.68 + 0.32 * sin(stLEval.bestS * 10.0 + simTime * 1.6);
-
-    let mask1 = exp(-(st1Eval.minDist * st1Eval.minDist) / max(w1 * w1, 1e-4))
-              * smoothstep(0.0, 0.10, st1Eval.bestS) * (1.0 - smoothstep(0.88, 1.0, st1Eval.bestS));
-    let mask2 = exp(-(st2Eval.minDist * st2Eval.minDist) / max(w2 * w2, 1e-4))
-              * smoothstep(0.0, 0.10, st2Eval.bestS) * (1.0 - smoothstep(0.88, 1.0, st2Eval.bestS));
-    let maskL = exp(-(stLEval.minDist * stLEval.minDist) / max(wL * wL, 1e-4))
-              * smoothstep(0.0, 0.15, stLEval.bestS) * (1.0 - smoothstep(0.85, 1.0, stLEval.bestS));
-
-    let horCut = smoothstep(0.85 * m1, 1.35 * m1, d1) * smoothstep(0.85 * m2, 1.35 * m2, d2);
-
-    let st1 = mask1 * clumps1 * horCut;
-    let st2 = mask2 * clumps2 * horCut;
-    let stL = maskL * clumpsL * horCut * 0.65;
-
-    bridgeSigma = bridgeIntensity * (0.95 * st1 + 0.95 * st2 + 0.75 * stL);
-    let impactHeat = max(st1 * smoothstep(0.65, 0.95, st1Eval.bestS), st2 * smoothstep(0.65, 0.95, st2Eval.bestS));
-    bridgeTemp = 1.32 + 0.65 * impactHeat + 0.30 * ringdown;
-
-    let streamSpeed = min(0.55, sqrt(1.0 / max(r, 1.5)) * 1.15);
-    let corotRig = vec2f(omega * posRot.y, -omega * posRot.x);
-    let vSt1 = corotRig + st1Eval.bestTan * streamSpeed;
-    let vSt2 = corotRig + st2Eval.bestTan * streamSpeed;
-    let vStL = corotRig + stLEval.bestTan * (0.35 * streamSpeed);
-    let wSumB = st1 + st2 + stL + 1e-5;
-    vBridge = (st1 * vSt1 + st2 * vSt2 + stL * vStL) / wSumB;
-  }
-
-  let totalSigma = cbdSigma + miniSigma1 + miniSigma2 + bridgeSigma;
-  let wSum = cbdSigma + miniSigma1 + miniSigma2 + bridgeSigma + 1e-5;
-  var totalTemp = (cbdSigma * cbdTemp + miniSigma1 * miniTemp1 + miniSigma2 * miniTemp2 + bridgeSigma * bridgeTemp) / wSum;
+  let totalSigma = cbdSigma + miniSigma1 + miniSigma2;
+  let wSum = totalSigma + 1e-5;
+  var totalTemp = (cbdSigma * cbdTemp + miniSigma1 * miniTemp1 + miniSigma2 * miniTemp2) / wSum;
   if (totalSigma < 1e-5) {
     totalTemp = 1.0;
   }
-  var totalVel = (cbdSigma * vCbd + miniSigma1 * vMini1 + miniSigma2 * vMini2 + bridgeSigma * vBridge) / wSum;
+  let totalVel = (cbdSigma * vCbd + miniSigma1 * vMini1 + miniSigma2 * vMini2) / wSum;
+  return sanitizeState(vec4f(totalSigma, totalTemp, totalVel.x, totalVel.y), vec4f(0.0, 1.0, 0.0, 0.0));
+}
 
-  let vMag = length(totalVel);
-  if (vMag > 0.72) {
-    totalVel *= (0.72 / vMag);
+@compute @workgroup_size(8, 8, 1)
+fn cs_init(@builtin(global_invocation_id) id: vec3u) {
+  let dims = textureDimensions(uOutTidal);
+  if (id.x >= dims.x || id.y >= dims.y) {
+    return;
   }
-
-  return vec4f(clamp(totalSigma, 0.0, 8.0), clamp(totalTemp, 0.8, 3.2), totalVel.x, totalVel.y);
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(dims);
+  let fieldHalfSize = max(u.bridge_outer_half_t.z, 1.0);
+  let posRot = (uv * 2.0 - 1.0) * fieldHalfSize;
+  textureStore(uOutTidal, vec2i(id.xy), initFluidState(posRot));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -283,41 +170,166 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(dims);
-  let fieldHalfSize = u.bridge_outer_half_t.z;
+  let fieldHalfSize = max(u.bridge_outer_half_t.z, 1.0);
+  let invSpan = 1.0 / (2.0 * fieldHalfSize);
   let posRot = (uv * 2.0 - 1.0) * fieldHalfSize;
-  let eq = evalEquilibrium(posRot);
+  let eqInit = initFluidState(posRot);
 
-  let dt = u.dt_reset_roche.x;
+  let dtIn = u.dt_reset_roche.x;
   let doReset = u.dt_reset_roche.y > 0.5;
-  if (doReset || dt <= 1e-6) {
-    textureStore(uOutTidal, vec2i(id.xy), eq);
+  if (doReset || dtIn <= 1e-6) {
+    textureStore(uOutTidal, vec2i(id.xy), eqInit);
     return;
   }
 
+  let d = max(u.sep_q_omega_dens.x, 1.4);
+  let q = clamp(u.sep_q_omega_dens.y, 0.05, 1.0);
   let omega = u.sep_q_omega_dens.z;
-  let texelSize = vec2f(1.0) / vec2f(dims);
+  let diskDensity = max(u.sep_q_omega_dens.w, 0.0);
+  let bridgeIntensity = max(u.bridge_outer_half_t.x, 0.0);
+  let diskOuterRadius = u.bridge_outer_half_t.y;
+  let rocheL1 = u.dt_reset_roche.z;
+  let rocheL2 = u.dt_reset_roche.w;
+  let rCavity = u.cav_ringdown_pad.x;
+  let ringdown = u.cav_ringdown_pad.y;
 
-  let curPrev = textureSampleLevel(uPrevTidal, sLinear, uv, 0.0);
-  let vLab = curPrev.ba;
-  let uCorot = vec2f(vLab.x - omega * posRot.y, vLab.y + omega * posRot.x);
+  let m1 = 1.0 / (1.0 + q);
+  let m2 = q / (1.0 + q);
+  let c1 = vec2f(-m2 * d, 0.0);
+  let c2 = vec2f(m1 * d, 0.0);
+  let rCav = max(rCavity, d * 1.5);
+  let rOuter = max(diskOuterRadius, rCav + 4.0);
 
-  let advectDt = clamp(dt * 12.0, 0.0, 0.25);
-  let prevPos = posRot - uCorot * advectDt;
-  let prevUv = clamp(prevPos / (2.0 * fieldHalfSize) + 0.5, vec2f(0.002), vec2f(0.998));
-  let advected = textureSampleLevel(uPrevTidal, sLinear, prevUv, 0.0);
+  // Convert frame dt (seconds) to geometric orbital time units (~15 M per sec, CFL-clamped)
+  let dtFluid = clamp(dtIn * 14.0, 0.01, 0.42);
+  let texelUv = vec2f(1.0) / vec2f(dims);
+  let cellWorld = (2.0 * fieldHalfSize) * texelUv.x;
 
-  let ppx = textureSampleLevel(uPrevTidal, sLinear, clamp(uv + vec2f(texelSize.x, 0.0), vec2f(0.002), vec2f(0.998)), 0.0);
-  let pmx = textureSampleLevel(uPrevTidal, sLinear, clamp(uv - vec2f(texelSize.x, 0.0), vec2f(0.002), vec2f(0.998)), 0.0);
-  let ppy = textureSampleLevel(uPrevTidal, sLinear, clamp(uv + vec2f(0.0, texelSize.y), vec2f(0.002), vec2f(0.998)), 0.0);
-  let pmy = textureSampleLevel(uPrevTidal, sLinear, clamp(uv - vec2f(0.0, texelSize.y), vec2f(0.002), vec2f(0.998)), 0.0);
-  let cellWorld = 2.0 * fieldHalfSize * texelSize.x;
-  let divU = ((ppx.b - pmx.b) + (ppy.a - pmy.a)) / max(2.0 * cellWorld, 1e-3);
-  let shockHeat = clamp(max(0.0, -divU) * 0.45, 0.0, 0.65);
+  // 1. RK2 Midpoint Semi-Lagrangian Advection in the co-rotating binary frame
+  let curState = textureSampleLevel(uPrevTidal, sLinear, uv, 0.0);
+  let uCorot0 = vec2f(curState.b - omega * posRot.y, curState.a + omega * posRot.x);
+  let midPos = posRot - 0.5 * dtFluid * uCorot0;
+  let midUv = clamp(midPos * invSpan + 0.5, vec2f(0.002), vec2f(0.998));
+  let midSample = textureSampleLevel(uPrevTidal, sLinear, midUv, 0.0);
+  let uCorotMid = vec2f(midSample.b - omega * midPos.y, midSample.a + omega * midPos.x);
 
-  let relax = clamp(dt * 1.45, 0.04, 0.35);
-  var nextState = mix(advected, eq, relax);
-  nextState.g = clamp(max(nextState.g, eq.g) + shockHeat * 0.35, 0.8, 3.2);
-  nextState = sanitizeVec4Eq(nextState, eq);
+  let prevPos = posRot - dtFluid * uCorotMid;
+  let prevUv = clamp(prevPos * invSpan + 0.5, vec2f(0.002), vec2f(0.998));
+  let adv = textureSampleLevel(uPrevTidal, sLinear, prevUv, 0.0);
 
-  textureStore(uOutTidal, vec2i(id.xy), nextState);
+  // 2. Eulerian 4-neighbor gradients at departure/current grid for pressure, viscosity & shocks
+  let ppx = textureSampleLevel(uPrevTidal, sLinear, clamp(uv + vec2f(texelUv.x, 0.0), vec2f(0.002), vec2f(0.998)), 0.0);
+  let pmx = textureSampleLevel(uPrevTidal, sLinear, clamp(uv - vec2f(texelUv.x, 0.0), vec2f(0.002), vec2f(0.998)), 0.0);
+  let ppy = textureSampleLevel(uPrevTidal, sLinear, clamp(uv + vec2f(0.0, texelUv.y), vec2f(0.002), vec2f(0.998)), 0.0);
+  let pmy = textureSampleLevel(uPrevTidal, sLinear, clamp(uv - vec2f(0.0, texelUv.y), vec2f(0.002), vec2f(0.998)), 0.0);
+
+  let inv2Cell = 1.0 / max(2.0 * cellWorld, 1e-3);
+  let sigma = adv.r;
+  let temp = clamp(adv.g, 0.8, 3.2);
+
+  // Barotropic ideal-gas pressure gradient -grad(c_s^2 * Sigma) / Sigma
+  let rCom = length(posRot);
+  let cs2Center = 0.018 * temp / max(sqrt(max(rCom, 1.5)), 1.0);
+  let pPx = ppx.r * clamp(ppx.g, 0.8, 3.2);
+  let pMx = pmx.r * clamp(pmx.g, 0.8, 3.2);
+  let pPy = ppy.r * clamp(ppy.g, 0.8, 3.2);
+  let pMy = pmy.r * clamp(pmy.g, 0.8, 3.2);
+  let gradP = vec2f(pPx - pMx, pPy - pMy) * inv2Cell;
+  let pressGate = smoothstep(0.01, 0.12, sigma);
+  let accPress = -cs2Center * pressGate * gradP / max(sigma, 0.14);
+
+  // Shakura-Sunyaev alpha-viscosity Laplacian transport (unconditionally stable coef <= 0.20)
+  let lapVel = (ppx.ba + pmx.ba + ppy.ba + pmy.ba - 4.0 * curState.ba);
+  let nuVisc = (0.045 + 0.030 * clamp(bridgeIntensity, 0.0, 2.0)) * min(dtFluid / 0.25, 1.4);
+  let accVisc = nuVisc * lapVel / dtFluid;
+
+  // Live two-body Paczynski-Wiita binary gravitational acceleration
+  let accGrav = evalBinaryGravity(posRot, m1, m2, c1, c2);
+
+  // Exact basis rotation of inertial-velocity components into the next rotating frame:
+  // A_rot(t + dt) = R(+omega * dt) A_rot(t)
+  let dTheta = omega * dtFluid;
+  let cTh = cos(dTheta);
+  let sTh = sin(dTheta);
+  var vNext = vec2f(
+    adv.b * cTh - adv.a * sTh,
+    adv.b * sTh + adv.a * cTh
+  );
+
+  // Post-merger ringdown outward shock impulse
+  if (ringdown > 0.01 && rCom < d * 2.2) {
+    let wave = ringdown * exp(-rCom / max(d * 1.4, 1.5));
+    let radOut = posRot / max(rCom, 0.25);
+    vNext += radOut * (0.28 * wave * dtFluid);
+  }
+
+  vNext += (accGrav + accPress + accVisc) * dtFluid;
+
+  // Compressible velocity divergence div(u_corot) = dv_lab/dx + dv_lab/dy
+  let divU = ((ppx.b - pmx.b) + (ppy.a - pmy.a)) * inv2Cell;
+  let lapSigma = (ppx.r + pmx.r + ppy.r + pmy.r - 4.0 * curState.r);
+
+  // Compressible continuity update + shock-capturing mild diffusion
+  var sigmaNext = sigma * exp(clamp(-divU * dtFluid, -0.32, 0.32)) + 0.035 * lapSigma;
+
+  // Inner black hole horizon absorption sinks + mini-disk angular momentum replenishment
+  let dVec1 = posRot - c1;
+  let dVec2 = posRot - c2;
+  let r1 = length(dVec1);
+  let r2 = length(dVec2);
+  let sink1 = smoothstep(0.58 * m1, 1.48 * m1, r1);
+  let sink2 = smoothstep(0.58 * m2, 1.48 * m2, r2);
+  sigmaNext *= sink1 * sink2;
+
+  // Mild viscous-compression & shock heating + radiative cooling toward local equilibrium
+  let compress = max(-divU, 0.0);
+  let shearMag = length(ppx.ba - pmx.ba) + length(ppy.ba - pmy.ba);
+  let shockHeat = clamp(0.65 * compress + 1.45 * compress * compress + 0.22 * shearMag, 0.0, 1.35);
+  let ringdownHeat = ringdown * exp(-rCom / max(d * 1.8, 1.5)) * 0.95;
+
+  let tEq = 1.0 + 0.28 * smoothstep(rCav * 1.2, rCav * 0.5, rCom);
+  var tempNext = mix(temp, tEq, clamp(dtFluid * 0.45, 0.02, 0.28));
+  tempNext += (shockHeat + ringdownHeat) * dtFluid * 1.35;
+
+  // Outer CBD mass reservoir sponge (replenishes accreted mass cleanly at 0.78..1.05 * rOuter)
+  if (diskDensity > 0.001) {
+    let outerFeed = smoothstep(rOuter * 0.74, rOuter * 0.96, rCom)
+                  * (1.0 - smoothstep(rOuter * 0.96, rOuter * 1.10, rCom));
+    let rimSeedZone = smoothstep(rCav * 0.95, rCav * 1.15, rCom)
+                    * (1.0 - smoothstep(rCav * 1.15, rCav * 1.55, rCom));
+    let feedRate = clamp((outerFeed * 0.35 + rimSeedZone * 0.06) * dtFluid, 0.0, 0.45);
+    sigmaNext = mix(sigmaNext, eqInit.r, feedRate);
+    let velBlend = clamp(outerFeed * 0.55 * dtFluid, 0.0, 0.55);
+    vNext = mix(vNext, eqInit.ba, velBlend);
+  }
+
+  // Cavity-interior control via bridgeIntensity (maintains vacuum / tunable tidal feeding)
+  let inCavity = 1.0 - smoothstep(rCav * 0.78, rCav * 1.06, rCom);
+  if (bridgeIntensity <= 0.001) {
+    sigmaNext *= (1.0 - inCavity);
+  } else {
+    // Keep mini-disks inside Eggleton Roche lobes energized from tidal inflow shocks
+    let rOut1 = max(1.75 * m1 + 0.45, min(0.84 * max(rocheL1, 0.5), 0.45 * d));
+    let rOut2 = max(1.75 * m2 + 0.35, min(0.84 * max(rocheL2, 0.35), 0.44 * d));
+    let miniZone1 = smoothstep(0.85 * m1, 1.55 * m1, r1) * (1.0 - smoothstep(rOut1 * 0.72, rOut1 * 1.05, r1));
+    let miniZone2 = smoothstep(0.85 * m2, 1.55 * m2, r2) * (1.0 - smoothstep(rOut2 * 0.72, rOut2 * 1.05, r2));
+    let miniZone = max(miniZone1, miniZone2);
+    if (miniZone > 0.01) {
+      let feedM = clamp(miniZone * 0.14 * dtFluid * clamp(bridgeIntensity, 0.2, 2.0), 0.0, 0.25);
+      sigmaNext = mix(sigmaNext, eqInit.r, feedM);
+      vNext = mix(vNext, eqInit.ba, feedM * 0.85);
+    }
+    let cavDrain = mix(0.42, 0.14, clamp(bridgeIntensity * 0.5, 0.0, 1.0));
+    sigmaNext *= exp(-cavDrain * inCavity * (1.0 - miniZone) * dtFluid);
+  }
+
+  // Outer domain boundary sponge (zero outflow reflection)
+  let edgeSponge = 1.0 - smoothstep(rOuter * 0.94, rOuter * 1.12, rCom);
+  sigmaNext *= edgeSponge;
+  if (diskDensity <= 0.001) {
+    sigmaNext *= inCavity;
+  }
+
+  let outState = sanitizeState(vec4f(sigmaNext, tempNext, vNext.x, vNext.y), eqInit);
+  textureStore(uOutTidal, vec2i(id.xy), outState);
 }

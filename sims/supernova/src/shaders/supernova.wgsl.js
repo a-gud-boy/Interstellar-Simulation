@@ -41,6 +41,19 @@ struct SupernovaUniforms {
 @group(0) @binding(7) var sLut: sampler;
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
 
+@group(1) @binding(0) var uRemnantLut: texture_3d<f32>;
+@group(1) @binding(1) var sRemnantClamp: sampler;
+
+struct CursorProbeData {
+  metrics0   : vec4f, // (tau, tempK, shockVelKmS, density)
+  metrics1   : vec4f, // (rMin, flux, ageYr, rShock)
+  world_hit  : vec4f, // (pos.xyz, hitCode: 0=sky, 1=ejecta filaments, 2=pulsar core)
+  probe_meta : vec4f, // (px, py, valid, frameIdx)
+};
+
+@group(2) @binding(0) var<uniform> uProbeReq             : vec4f;
+@group(2) @binding(1) var<storage, read_write> uProbeOut : CursorProbeData;
+
 const PI             : f32 = 3.14159265359;
 const TAU            : f32 = 6.28318530718;
 const INV_PI         : f32 = 0.31830988618;
@@ -242,40 +255,6 @@ fn gaussianBandInv(x: f32, center: f32, invWidth: f32) -> f32 {
   return exp(-min(u * u, 40.0));
 }
 
-fn evalShadowExtinction(
-  qBaseTap: vec3f,
-  uTap: f32,
-  dipoleAsym: f32,
-  sc: SupernovaConsts
-) -> f32 {
-  if (uTap > 1.44) {
-    return 0.0;
-  }
-
-  let n1 = textureSampleLevel(uVolumeNoise, sVolume, qBaseTap, 0.0);
-  let asym = 1.0 + dipoleAsym + 0.14 * (n1.r - 0.5);
-  let uWarp = (uTap / max(asym, 0.55)) + (n1.r - 0.5) * (0.24 * sc.rtTurb);
-
-  let shellEnv = gaussianBandInv(uWarp, 0.94, 5.2 * sc.invShellThick);
-  var gasExt = sc.gasExtScale * shellEnv * smoothstep(0.38, 0.88, n1.g);
-
-  if (sc.wBreakout > 0.01 && uWarp < 0.78) {
-    let fbEnv = (1.0 - smoothstep(0.45, 0.78, uWarp)) * sc.wBreakout;
-    gasExt += fbEnv * (0.85 + 1.2 * (1.0 - n1.r));
-  }
-
-  var dustExt : f32 = 0.0;
-  if (sc.dustAgeScale > 1e-5) {
-    let dustBand = smoothstep(0.74, 0.96, uWarp) * (1.0 - smoothstep(1.16, 1.38, uWarp));
-    if (dustBand > 1e-4) {
-      let pillar = smoothstep(0.50, 0.84, (1.0 - n1.b) * 0.58 + n1.r * 0.42);
-      let bokKnot = smoothstep(0.58, 0.90, (1.0 - n1.b) * 0.74 + n1.g * 0.26) * sc.bokDensity;
-      dustExt = (0.85 * pillar + 2.65 * bokKnot) * dustBand * sc.dustAgeScale;
-    }
-  }
-  return gasExt + dustExt;
-}
-
 struct VolSample {
   emission      : vec3f,
   scatterAlbedo : vec3f,
@@ -346,19 +325,21 @@ fn evalVolumeSample(
   let qMicro = p * 1.28 - rHat * (sc.adv * 1.15) + (n2.rgb - vec3f(0.5)) * 0.28;
   let n3 = textureSampleLevel(uVolumeNoise, sVolume, qMicro, 0.0);
 
-  // Coherent sweeping zero-isosurface ribbons + Musgrave ridges + Worley web seams
-  let isoRibbon = exp(-min(pow((n2.r - 0.50) * 14.0, 2.0), 25.0));
-  let isoMicro  = exp(-min(pow((n3.r - 0.50) * 10.5, 2.0), 25.0));
-  let ridgeTend = pow(smoothstep(0.50, 0.92, n2.g), 2.4) * smoothstep(0.32, 0.90, n3.g);
-  let cellSeam  = pow(smoothstep(0.56, 0.92, 1.0 - n2.b), 2.4) * (0.35 + 0.65 * n3.a);
+  // Coherent sweeping zero-isosurface ribbons + Musgrave ridges + Worley web seams + fine braids
+  let isoRibbon  = exp(-min(pow((n2.r - 0.50) * 16.5, 2.0), 25.0));
+  let isoMicro   = exp(-min(pow((n3.r - 0.50) * 12.5, 2.0), 25.0));
+  let ridgeTend  = pow(smoothstep(0.48, 0.90, n2.g), 2.5) * smoothstep(0.30, 0.90, n3.g);
+  let cellSeam   = pow(smoothstep(0.54, 0.90, 1.0 - n2.b), 2.5) * (0.38 + 0.62 * n3.a);
+  let fineBraids = exp(-min(pow((n3.g - 0.52) * 14.0, 2.0), 25.0)) * smoothstep(0.35, 0.85, n2.r);
 
   let filRaw = clamp(
     0.78 * isoRibbon * (0.45 + 0.55 * n3.a)
     + 0.95 * ridgeTend
     + 0.65 * cellSeam
-    + 0.22 * isoMicro * n2.g,
+    + 0.24 * isoMicro * n2.g
+    + 0.16 * fineBraids,
     0.0,
-    1.25
+    1.30
   );
   let filSharp = pow(smoothstep(0.44, 0.92, filRaw), sc.filPow) * (0.50 + 0.90 * n3.a);
 
@@ -549,9 +530,9 @@ fn evalVolumeSample(
     let dustBand = smoothstep(0.74, 0.96, uWarp) * (1.0 - smoothstep(1.16, 1.38, uWarp));
     if (dustBand > 1e-4) {
       let pillarField = (1.0 - n2.b) * 0.56 + n1.r * 0.44;
-      let pillarMask = smoothstep(0.52, 0.84, pillarField) * smoothstep(0.34, 0.82, 1.0 - n3.b);
-      let bokCore = smoothstep(0.58, 0.89, (1.0 - n2.b) * 0.66 + (1.0 - n1.b) * 0.34) * sc.bokDensity;
-      sigmaDust = (0.95 * pillarMask + 3.10 * bokCore) * dustBand * sc.dustAgeScale * dustSurvive;
+      let pillarMask = smoothstep(0.50, 0.82, pillarField) * smoothstep(0.32, 0.80, 1.0 - n3.b);
+      let bokCore = smoothstep(0.56, 0.87, (1.0 - n2.b) * 0.66 + (1.0 - n1.b) * 0.34) * sc.bokDensity;
+      sigmaDust = (1.02 * pillarMask + 3.25 * bokCore) * dustBand * sc.dustAgeScale * dustSurvive;
     }
   }
 
@@ -734,6 +715,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   var radiance = vec3f(0.0);
   var transmittance : f32 = 1.0;
+  var probeWeight : f32 = 0.0;
+  var probePosSum = vec3f(0.0);
+  var probeTau : f32 = 0.0;
+  var probePeakDens : f32 = 0.0;
+  var probeTempSum : f32 = 0.0;
+  var probeCoreTrans : f32 = 1.0;
 
   if (disc > 0.0) {
     let sqrtDisc = sqrt(disc);
@@ -741,21 +728,18 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let tFar = tStar + sqrtDisc;
 
     if (tFar > tNear) {
-      var nSteps : i32 = select(96, 128, isProgressive);
+      var nSteps : i32 = select(108, 140, isProgressive);
       if (quality <= 0) {
-        nSteps = select(64, 88, isProgressive);
+        nSteps = select(72, 96, isProgressive);
       } else if (quality >= 2) {
-        nSteps = select(128, 160, isProgressive);
+        nSteps = select(144, 176, isProgressive);
       }
 
       let marchSpan = tFar - tNear;
       let ds = marchSpan / f32(nSteps);
       var starTransmittance : f32 = 1.0;
 
-      var tapScale = array<f32, 6>(0.95, 0.89, 0.80, 0.66, 0.46, 0.22);
-      var tapW     = array<f32, 6>(0.07, 0.09, 0.13, 0.18, 0.23, 0.30);
-
-      for (var step: i32 = 0; step < 160; step++) {
+      for (var step: i32 = 0; step < 176; step++) {
         if (step >= nSteps) { break; }
 
         let tPrev = tNear + f32(step) * ds;
@@ -780,18 +764,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
             var directScatter = vec3f(0.0);
             var rimLight : f32 = 0.0;
             if (starLuminosity > 1e-3) {
-              var tauShadow : f32 = 0.0;
-              if (r > 0.08 && u >= 0.32) {
-                let shadowSpan = min(r, rBound);
-                for (var st: i32 = 0; st < 6; st++) {
-                  let s = tapScale[st];
-                  let qBaseTap = pBase * s - advShift * 0.45;
-                  let uTap = u * s;
-                  let extTap = evalShadowExtinction(qBaseTap, uTap, dipoleAsym, sc);
-                  tauShadow += extTap * (tapW[st] * shadowSpan);
-                  if (tauShadow > 40.0) { break; }
-                }
-              }
+              let pNorm = p * sc.invRShock;
+              let pLut = select(pNorm, pNorm * (1.48 / max(u, 1e-5)), u > 1.48);
+              let lutUvw = clamp(pLut * (0.5 / 1.50) + vec3f(0.5), vec3f(0.005), vec3f(0.995));
+              let lutSample = textureSampleLevel(uRemnantLut, sRemnantClamp, lutUvw, 0.0);
+              let tauShadow = select(0.0, max(lutSample.b, 0.0), r > 0.08 && u >= 0.32);
+              let shadowTrans = select(1.0, clamp(lutSample.a, 0.0, 1.0), r > 0.08 && u >= 0.32);
 
               let cosTheta = dot(rHat, -rayDir);
               let wrenninge = evalWrenningeMultiScatter(tauShadow, cosTheta, hgAnisotropy);
@@ -799,9 +777,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
               directScatter = starLightTint * (starLuminosity * 6.5 * invDist2 * wrenninge);
 
               if (vs.sigmaDust > 0.05) {
-                rimLight = exp(-min(tauShadow * 1.35, 30.0))
-                         * smoothstep(0.12, 0.90, vs.sigmaDust)
-                         * starLuminosity * invDist2 * 3.6;
+                let thermalRim = mix(0.85, 1.25, clamp(lutSample.g, 0.0, 1.0));
+                rimLight = pow(shadowTrans, 1.35)
+                         * smoothstep(0.10, 0.88, vs.sigmaDust)
+                         * starLuminosity * invDist2 * 3.8 * thermalRim;
               }
             }
 
@@ -824,6 +803,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
             }
             radiance += transmittance * stepRad;
             transmittance *= stepT;
+            probeTau += tau;
+            probePeakDens = max(probePeakDens, sigmaT);
+            let wP = transmittance * (1.0 - stepT + dot(stepRad, vec3f(0.1)));
+            probeWeight += wP;
+            probePosSum += p * wP;
+            probeTempSum += centralTempK * clamp(1.0 - 0.6 * u, 0.08, 1.0) * wP;
           }
         }
 
@@ -842,6 +827,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         }
       }
 
+      probeCoreTrans = starTransmittance;
       radiance += starTransmittance * evalCentralCore(
         camPos, tStar, starLuminosity, centralStarCol, sc.wBreakout, sc.wRemnant
       );
@@ -857,6 +843,23 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   }
 
   radiance += transmittance * skyColor;
+
+  if (uProbeReq.z > 0.5 &&
+      abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
+      abs(floor(in.pos.y) - uProbeReq.y) < 0.5) {
+    let coreHit = (tStar > 0.0) && (length(camPos + rayDir * tStar) < 0.25 * rShock) && (probeCoreTrans > 0.25);
+    let hitCode = select(select(0.0, 1.0, probeTau > 0.012), 2.0, coreHit);
+    let avgPos = select(camPos + rayDir * max(tStar, rShock), probePosSum / max(probeWeight, 1e-5), probeWeight > 1e-4);
+    let rMin = select(length(cross(camPos, rayDir)), length(avgPos), probeWeight > 1e-4);
+    let avgTemp = select(select(0.0, probeTempSum / max(probeWeight, 1e-5), probeWeight > 1e-4), centralTempK, coreHit);
+    let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
+    let shockKmS = 4200.0 * expansionSpeed / max(0.35 + shockAgeNorm, 0.35);
+    let ageYr = 12.0 + shockAgeNorm * 950.0;
+    uProbeOut.metrics0 = vec4f(probeTau, avgTemp, shockKmS, probePeakDens);
+    uProbeOut.metrics1 = vec4f(rMin, flux, ageYr, rShock);
+    uProbeOut.world_hit = vec4f(avgPos, hitCode);
+    uProbeOut.probe_meta = vec4f(floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w);
+  }
 
   radiance = clamp(sanitizeVec3Zero(radiance), vec3f(0.0), vec3f(28.0));
   return vec4f(radiance, 1.0);

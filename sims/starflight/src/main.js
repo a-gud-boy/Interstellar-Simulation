@@ -84,6 +84,8 @@ async function bootstrap() {
           state.flightDir = num >= 0 ? 1 : -1;
         } else if (key === 'aberrationMode') {
           state.aberrationMode = (num | 0) === 0 ? 0 : 1;
+        } else if (key === 'catalogMode') {
+          state.catalogMode = (num | 0) === 0 ? 0 : 1;
         } else {
           state[key] = num;
         }

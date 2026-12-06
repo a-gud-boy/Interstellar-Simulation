@@ -24,9 +24,9 @@
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="0.1.5-beta.0" date="2026-12-04">
+    <release version="0.1.5-beta.1" date="2026-12-07">
       <description>
-        <p>WebGPU-only cutover and single-source WGSL unification across all 9 simulators and native Rust desktop, with diagnostic WebGPU fallback UI and WebGPU vs. Desktop visual parity benchmarking.</p>
+        <p>Full WebGPU compute pipeline upgrade (Phases 1–16) across all 9 simulators and native Rust desktop: compute auto-exposure, shared-memory compute bloom &amp; anamorphic streaks, lossless rgba32float Cinema Capture, motion-reprojected TAA, optional shader-f16, indirect adaptive supersampling, fleet-wide scientific cursor probe, real 65,536-star ESA Hipparcos catalog, GPU fluid/particle/3D-volume solvers, and dual-universe wormhole mipmaps.</p>
       </description>
     </release>
   </releases>

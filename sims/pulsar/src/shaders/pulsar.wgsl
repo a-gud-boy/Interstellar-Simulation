@@ -38,6 +38,21 @@ struct PulsarUniforms {
 @group(0) @binding(7) var sLut: sampler;
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
 
+@group(1) @binding(0) var<uniform> uMagMeta: vec4f; // x=magHalf, y=pwnHalfXZ, z=pwnHalfY, w=volumesReady
+@group(1) @binding(1) var uMagVol: texture_3d<f32>;
+@group(1) @binding(2) var uPwnVol: texture_3d<f32>;
+@group(1) @binding(3) var sMagClamp: sampler;
+
+struct CursorProbeData {
+  metrics0   : vec4f,
+  metrics1   : vec4f,
+  world_hit  : vec4f,
+  probe_meta : vec4f,
+};
+
+@group(2) @binding(0) var<uniform> uProbeReq: vec4f;
+@group(2) @binding(1) var<storage, read_write> uProbeOut: CursorProbeData;
+
 const PI             : f32 = 3.14159265359;
 const TAU            : f32 = 6.28318530718;
 const INV_PI         : f32 = 0.31830988618;
@@ -670,157 +685,54 @@ fn evalPulsarVolume(
     let inSheet  = segNeedsMag && (r > vc.rSheetMin && r < vc.rSheetMax && abs(cosThetaM) < 0.097);
 
     if (inCorona || inLoops || inSheet) {
-      // 4A-0. Optically-Thin Relativistic Magnetized Inner Corona (1.01 < r < 2.05)
-      if (inCorona) {
-        let coronaRad = smoothstep(1.01, 1.035, r) * exp(-min((r - 1.0) * 5.4, 40.0));
-        let poleBoost = 0.75 + 0.55 * abs(cosThetaM);
-        let coronaDens = coronaRad * poleBoost * (0.18 + 0.12 * vc.plasmaDensity) * segCorotBeam * camDistFade;
-        let coronaCol = mix(vec3f(0.18, 0.64, 1.00), vec3f(0.84, 0.96, 1.00), exp(-min((r - 1.0) * 9.0, 40.0)));
-        emission += coronaCol * (coronaDens * 0.48);
-      }
+      let cIce    = vec3f(0.68, 0.94, 1.00);
+      let cCyan   = vec3f(0.06, 0.44, 1.00);
+      let cViolet = vec3f(0.32, 0.10, 0.98);
+      if (uMagMeta.w > 0.5) {
+        let magHalf = max(uMagMeta.x, 7.5);
+        let magUvw = clamp(pRot / (2.0 * magHalf) + vec3f(0.5), vec3f(0.002), vec3f(0.998));
+        let magSample = textureSampleLevel(uMagVol, sMagClamp, magUvw, 0.0);
+        let flowAnim = textureSampleLevel(uVolumeNoise, sVolume, magUvw * 2.2 - vec3f(0.0, 0.0, vc.flowMag), 0.0);
+        let sparkMod = 0.78 + 0.48 * flowAnim.g;
 
-      // 4A. Crisp Field-Aligned Dipole / Twisted-Dipole Flux Loops
-      if (inLoops) {
-        let logL = log(L);
-        let sepDist = (L - vc.rLightCylVis * 0.90) * vc.invSepW;
-        let sepSq = sepDist * sepDist * 2.5;
-        let sBApprox = sin(logL * 9.5 + 0.225);
-        let lEnv = smoothstep(1.04, 1.24, L) * (1.0 - smoothstep(vc.rLightCylVis * 0.88, vc.rMagLoopMax, L));
-        let drLoop = max(r - 1.0, 0.0);
-        let rFade = smoothstep(1.02, 1.15, r) / (1.0 + 0.36 * drLoop * sqrt(drLoop));
-
-        let cIce    = vec3f(0.68, 0.94, 1.00);
-        let cCyan   = vec3f(0.06, 0.44, 1.00);
-        let cViolet = vec3f(0.32, 0.10, 0.98);
-        var magCol = mix(cViolet, cCyan, smoothstep(vc.rLightCylVis, 1.35, L));
-
-        if (sBApprox < -0.525 && sepSq >= 12.0) {
-          let magDens = lEnv * rFade * 0.00555 * vc.plasmaDensity * segCorotBeam * camDistFade;
-          if (vc.twistFactor > 0.001) {
-            magCol = mix(magCol, vec3f(0.48, 0.14, 1.00), vc.twistFactor * 0.45);
-          }
-          emission += magCol * (magDens * 0.125);
-        } else {
-          let invL = sin2Theta * invR;
-          let dTwist = vc.twistShear * cosThetaM * (1.0 - invL) * 2.2;
-          var invRhoM : f32 = 1.0;
-          var cPhi : f32 = 1.0;
-          var sPhi : f32 = 0.0;
-          if (rhoM2 > 1e-10) {
-            invRhoM = inverseSqrt(rhoM2);
-            cPhi = xM * invRhoM;
-            sPhi = yM * invRhoM;
-          }
-          let cTw = cos(dTwist);
-          let sTw = sin(dTwist);
-          let cTwist = cPhi * cTw + sPhi * sTw;
-          let sTwist = sPhi * cTw - cPhi * sTw;
-
-          let qRad = 0.55 + 0.22 * logL;
-          let qMag = vec3f(
-            cTwist * qRad,
-            sTwist * qRad,
-            cosThetaM * 1.85 - vc.flowMag
-          );
-          let nMag = textureSampleLevel(uVolumeNoise, sVolume, qMag, 0.0);
-
-          let sB0 = clamp(0.5 + 0.5 * sin(logL * 9.5 + 0.45 * nMag.r), 0.0, 1.0);
-          var sepEnv : f32 = 0.0;
-          if (sepSq < 12.0) {
-            sepEnv = exp(-sepSq);
-          }
-
-          var filamentCore : f32 = 0.0;
-          if (sB0 > 0.35 || sepEnv > 1e-4) {
-            let c2 = cTwist * cTwist - sTwist * sTwist;
-            let s2 = 2.0 * cTwist * sTwist;
-            let c4 = c2 * c2 - s2 * s2;
-            let s4 = 2.0 * c2 * s2;
-            let c8 = c4 * c4 - s4 * s4;
-            let s8 = 2.0 * c4 * s4;
-            let c10 = c8 * c2 - s8 * s2;
-            let s10 = s8 * c2 + c8 * s2;
-            let c18 = c10 * c8 - s10 * s8;
-            let s18 = s10 * c8 + c10 * s8;
-
-            let angB = 0.65 * nMag.b - 1.4 * logL;
-            let fB = clamp(0.5 + 0.5 * (c18 * cos(angB) - s18 * sin(angB)), 0.0, 1.0);
-            let fB2 = fB * fB;
-            let fB4 = fB2 * fB2;
-            let tubeB = fB4 * fB4 * fB4;
-
-            var shellBands : f32 = 0.0;
-            var tubeA : f32 = 0.0;
-            if (sB0 > 0.35) {
-              let sB2 = sB0 * sB0;
-              shellBands = sB2 * sB2 * sB2 * sB2 * sB2;
-              let A = 0.55 * nMag.r;
-              let A2 = A * A;
-              let cosA = 1.0 - A2 * (0.5 - A2 * 0.0416667);
-              let sinA = A * (1.0 - A2 * (0.1666667 - A2 * 0.0083333));
-              let fA = clamp(0.5 + 0.5 * (c10 * cosA - s10 * sinA), 0.0, 1.0);
-              let fA2 = fA * fA;
-              let fA4 = fA2 * fA2;
-              tubeA = fA4 * fA4 * fA4 * fA2;
-            }
-
-            filamentCore = min(
-              1.85 * tubeA * shellBands + 0.85 * tubeB * shellBands + 1.10 * sepEnv * (0.25 + 0.95 * tubeB),
-              2.5
-            );
-          }
-
-          let tubeStruct = (0.006 + filamentCore * (0.45 + 0.75 * nMag.a)) * (0.65 + 0.55 * nMag.g);
-          let magDens = lEnv * rFade * tubeStruct * vc.plasmaDensity * segCorotBeam * camDistFade;
-
+        if (inCorona && magSample.a > 1e-4) {
+          let coronaDens = magSample.a * segCorotBeam * camDistFade;
+          let coronaCol = mix(vec3f(0.18, 0.64, 1.00), vec3f(0.84, 0.96, 1.00), exp(-min((r - 1.0) * 9.0, 40.0)));
+          emission += coronaCol * (coronaDens * 0.48);
+        }
+        if (inLoops && magSample.r > 1e-4) {
+          let filamentCore = magSample.g;
+          var magCol = mix(cViolet, cCyan, smoothstep(vc.rLightCylVis, 1.35, L));
           magCol = mix(magCol, cIce, min(filamentCore * 0.55, 1.0));
-
           if (vc.twistFactor > 0.001) {
-            var twistCore : f32 = 0.0;
-            if (filamentCore > 1e-4) {
-              twistCore = pow(min(filamentCore * 0.60, 1.0), 1.25);
-            }
-            let jViolet = vec3f(0.48, 0.14, 1.00);
-            let jWhiteViolet = vec3f(0.86, 0.82, 1.00);
-            let twistCol = mix(jViolet, jWhiteViolet, twistCore);
+            let twistCore = select(0.0, pow(min(filamentCore * 0.60, 1.0), 1.25), filamentCore > 1e-4);
+            let twistCol = mix(vec3f(0.48, 0.14, 1.00), vec3f(0.86, 0.82, 1.00), twistCore);
             magCol = mix(magCol, twistCol, vc.twistFactor * (0.45 + 0.55 * twistCore));
           }
-
-          emission += magCol * (magDens * 0.125);
+          emission += magCol * (magSample.r * sparkMod * segCorotBeam * camDistFade * 0.125);
         }
-      }
-
-      // 4A-2. Delicate Retarded Equatorial Current Sheet & Y-Point Reconnection
-      if (inSheet) {
-        let sheetRatio = cosThetaM * (1.0 / 0.042);
-        let sheetProf = exp(-sheetRatio * sheetRatio);
-        if (sheetProf > 0.005) {
-          let yPtDist = (r - 0.96 * vc.rLightCylVis) / max(0.14 * vc.rLightCylVis, 0.35);
-          let yPoint = exp(-min(yPtDist * yPtDist, 40.0)) * 1.45;
-          let sheetEnv = smoothstep(vc.rSheetMin, 0.94 * vc.rLightCylVis, r)
-                       * (1.0 - smoothstep(vc.rSheetMax * 0.72, vc.rSheetMax, r))
-                       / (1.0 + 0.18 * max(r - vc.rSheetMin, 0.0));
-
-          var invRhoS : f32 = 1.0;
-          var cPhiS : f32 = 1.0;
-          var sPhiS : f32 = 0.0;
-          if (rhoM2 > 1e-10) {
-            invRhoS = inverseSqrt(rhoM2);
-            cPhiS = xM * invRhoS;
-            sPhiS = yM * invRhoS;
-          }
-          let flowSheet = r * 0.32 - vc.flowSheetTime;
-          let nSheet = textureSampleLevel(uVolumeNoise, sVolume, vec3f(cPhiS * 0.65, sPhiS * 0.65, flowSheet), 0.0);
-          let plasmoids = 0.35 + 1.15 * pow(max(nSheet.g, 1e-5), 2.2) * (0.5 + 0.5 * nSheet.a);
-
-          let sheetDens = sheetEnv * sheetProf * (plasmoids + yPoint * (0.65 + 0.55 * nSheet.g))
-                        * vc.plasmaDensity * segCorotBeam * camDistFade;
-          let sheetCol = mix(
-            vec3f(0.20, 0.30, 0.98),
-            vec3f(0.68, 0.92, 1.00),
-            clamp(sheetProf * 0.75 + yPoint * 0.45, 0.0, 1.0)
-          );
-          emission += sheetCol * (sheetDens * 0.045);
+        if (inSheet && magSample.b > 1e-4) {
+          let sheetAnim = textureSampleLevel(uVolumeNoise, sVolume, vec3f(pRot.x * 0.14, pRot.z * 0.14, r * 0.32 - vc.flowSheetTime), 0.0);
+          let plasmoidMod = 0.72 + 0.68 * pow(max(sheetAnim.g, 1e-4), 1.6);
+          let sheetCol = mix(vec3f(0.20, 0.30, 0.98), vec3f(0.68, 0.92, 1.00), clamp(magSample.b * 0.45, 0.0, 1.0));
+          emission += sheetCol * (magSample.b * plasmoidMod * segCorotBeam * camDistFade * 0.045);
+        }
+      } else {
+        // Fallback analytic magnetosphere if baked 3D volume is disabled
+        if (inCorona) {
+          let coronaRad = smoothstep(1.01, 1.035, r) * exp(-min((r - 1.0) * 5.4, 40.0));
+          let poleBoost = 0.75 + 0.55 * abs(cosThetaM);
+          let coronaDens = coronaRad * poleBoost * (0.18 + 0.12 * vc.plasmaDensity) * segCorotBeam * camDistFade;
+          let coronaCol = mix(vec3f(0.18, 0.64, 1.00), vec3f(0.84, 0.96, 1.00), exp(-min((r - 1.0) * 9.0, 40.0)));
+          emission += coronaCol * (coronaDens * 0.48);
+        }
+        if (inLoops) {
+          let logL = log(L);
+          let lEnv = smoothstep(1.04, 1.24, L) * (1.0 - smoothstep(vc.rLightCylVis * 0.88, vc.rMagLoopMax, L));
+          let drLoop = max(r - 1.0, 0.0);
+          let rFade = smoothstep(1.02, 1.15, r) / (1.0 + 0.36 * drLoop * sqrt(drLoop));
+          let magCol = mix(cViolet, cCyan, smoothstep(vc.rLightCylVis, 1.35, L));
+          emission += magCol * (lEnv * rFade * 0.015 * vc.plasmaDensity * segCorotBeam * camDistFade * 0.125);
         }
       }
     }
@@ -936,9 +848,20 @@ fn evalPulsarVolume(
       let dopPwn = 1.0 / max(1.0 - 0.42 * cosOut, 0.45);
       let pwnBeam = pow(clamp(dopPwn, 0.45, 1.85), 1.75);
 
+      var pwnSplatMod : f32 = 1.0;
+      if (uMagMeta.w > 0.5) {
+        let pwnUvw = vec3f(
+          pos.x / (2.0 * max(uMagMeta.y, 9.5)) + 0.5,
+          pos.y / (2.0 * max(uMagMeta.z, 2.4)) + 0.5,
+          pos.z / (2.0 * max(uMagMeta.y, 9.5)) + 0.5
+        );
+        let pwnSamp = textureSampleLevel(uPwnVol, sMagClamp, clamp(pwnUvw, vec3f(0.004), vec3f(0.996)), 0.0);
+        pwnSplatMod = 0.68 + 0.65 * clamp(pwnSamp.r, 0.0, 2.4) * (0.75 + 0.35 * pwnSamp.g);
+      }
+
       let torusDens = vc.pwnVisibility * radEnv * vertTorus * doubleRing
                     * (0.01 * filaments + 1.55 * wisps * filaments + termShock * tsKnots)
-                    * pwnBeam * camDistFade;
+                    * pwnSplatMod * pwnBeam * camDistFade;
 
       var torusCol = mix(vec3f(0.24, 0.12, 0.95), vec3f(0.06, 0.56, 1.00), smoothstep(8.2, 3.1, r));
       torusCol = mix(
@@ -1162,6 +1085,18 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var hitP = p;
   var hitVel = localRay;
   var finalVel = localRay;
+  var probeRMin = evalKerrR(camPos, a2);
+  var probeVolFlux : f32 = 0.0;
+  var probeMagWeight : f32 = 0.0;
+  var probeBeamPwnWeight : f32 = 0.0;
+  var probeVolPos = vec3f(0.0);
+  let isProbePixel = (uProbeReq.z > 0.5)
+    && (abs(floor(in.pos.x) - floor(uProbeReq.x)) < 0.5)
+    && (abs(floor(in.pos.y) - floor(uProbeReq.y)) < 0.5);
+  var probeImpactB : f32 = 0.0;
+  if (isProbePixel) {
+    probeImpactB = length(cross(camPos, p)) / max(abs(pt), 1e-5);
+  }
 
   for (var step: i32 = 0; step < 225; step++) {
     if (step >= maxSteps) { break; }
@@ -1176,6 +1111,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     }
     let r = k1.r;
     finalVel = k1.dpos;
+    if (isProbePixel) {
+      probeRMin = min(probeRMin, r);
+    }
 
     if (r <= 1.0) {
       hitPos = pos;
@@ -1391,7 +1329,20 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
                 camDistFade, segCorotBeam,
                 segNeedsMag, segNeedsBeam, segNeedsPwn, segNeedsJet
               );
-              radiance += volRes.rgb * dsSub;
+              let stepEmit = volRes.rgb * dsSub;
+              radiance += stepEmit;
+              if (isProbePixel) {
+                let wVol = dot(stepEmit, vec3f(0.2126, 0.7152, 0.0722));
+                if (wVol > 1e-6) {
+                  probeVolFlux += wVol;
+                  probeVolPos += wVol * samplePos;
+                  if (volRes.a > 0.5) {
+                    probeMagWeight += wVol;
+                  } else {
+                    probeBeamPwnWeight += wVol;
+                  }
+                }
+              }
               if (min(radiance.r, min(radiance.g, radiance.b)) >= 36.0) {
                 saturated = true;
                 break;
@@ -1451,6 +1402,44 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   if (escFlag > 0.5) {
     radiance += skyColor;
+  }
+
+  if (isProbePixel) {
+    var hitCode : f32 = 0.0;
+    var pOutPos : vec3f = pos;
+    var outMetric0 : f32 = 1.0 / (1.0 + u.qualityParams.w);
+    var outMetric1 : f32 = probeImpactB;
+    var outTempK : f32 = 0.0;
+    var outFlux : f32 = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
+    var outRHit : f32 = probeRMin;
+
+    if (hitStar && shadeStar) {
+      hitCode = 1.0;
+      pOutPos = hitPos;
+      outRHit = length(hitPos);
+      let gSurf = sqrt(max(1.0 - 2.0 * M / max(outRHit, 0.5), 0.1));
+      outMetric0 = gSurf;
+      outTempK = crustTempK;
+    } else if (probeMagWeight >= probeBeamPwnWeight && probeMagWeight > 0.01) {
+      hitCode = 2.0;
+      pOutPos = probeVolPos / max(probeMagWeight + probeBeamPwnWeight, 1e-5);
+      let rAvg = length(pOutPos);
+      outRHit = rAvg;
+      let sin2T = max((pOutPos.x * pOutPos.x + pOutPos.z * pOutPos.z) / max(rAvg * rAvg, 1e-4), 1e-3);
+      outMetric1 = rAvg / sin2T; // Dipole L shell
+      outTempK = polarCapTempK * 0.22;
+    } else if (probeBeamPwnWeight > 0.01) {
+      hitCode = 3.0;
+      pOutPos = probeVolPos / max(probeMagWeight + probeBeamPwnWeight, 1e-5);
+      outRHit = length(pOutPos);
+      outTempK = polarCapTempK * 0.45;
+    }
+
+    let deflectionDeg = degrees(acos(clamp(dot(normalize(localRay.x * camRight + localRay.y * camUp + localRay.z * camFwd), safeSkyDir), -1.0, 1.0)));
+    uProbeOut.metrics0 = vec4f(outMetric0, outMetric1, outTempK, outFlux);
+    uProbeOut.metrics1 = vec4f(probeRMin, deflectionDeg, rLightCylVis, outRHit);
+    uProbeOut.world_hit = vec4f(pOutPos, hitCode);
+    uProbeOut.probe_meta = vec4f(floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w);
   }
 
   radiance = clamp(sanitizeVec3Zero(radiance), vec3f(0.0), vec3f(36.0));

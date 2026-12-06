@@ -1,10 +1,7 @@
-use std::sync::Arc;
-
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::{LensClusterPipelines, SharedGpuAssets};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
     SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
@@ -22,72 +19,290 @@ const SIE_CORE_FRAC: f64 = 0.035;
 const NFW_CORE_FRAC: f64 = 0.04;
 const NFW_RS_RATIO: f64 = 2.6;
 
-struct SubhaloDef {
-    x: f64,
-    y: f64,
-    _z: f64,
-    b_frac: f64,
-    core_frac: f64,
-    ellip: f64,
-    angle_rad: f64,
+pub const MAX_SUBHALOS: usize = 256;
+pub const MAX_CUSTOM_CLUMPS: usize = 32;
+pub const MAX_SOURCE_GALAXIES: usize = 32;
+pub const LUMINOUS_CATALOG_CAP: usize = 18;
+pub const FIELD_GRID_SIZE: u32 = 512;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SubhaloDef {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub b_frac: f64,
+    pub core_frac: f64,
+    pub ellip: f64,
+    pub angle_rad: f64,
+    pub temp_k: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CustomClump {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub b_frac: f64,
+    pub core_frac: f64,
+    pub ellip: f64,
+    pub angle_rad: f64,
+    pub temp_k: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SourceGalaxyDef {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+    pub pa_rad: f64,
+    pub incl_or_q: f64,
+    pub extra: f64,
+    pub kind: i32,
+    pub weight: f64,
+    pub tint: [f64; 3],
+    pub temp_k: f64,
+}
+
+struct Mulberry32 {
+    state: u32,
+}
+
+impl Mulberry32 {
+    fn new(seed: u32) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        self.state = self.state.wrapping_add(0x6d2b_79f5);
+        let mut t = (self.state ^ (self.state >> 15)).wrapping_mul(1 | self.state);
+        t = (t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t))) ^ t;
+        let out = t ^ (t >> 14);
+        (out as f64) / 4_294_967_296.0
+    }
 }
 
 const SUBHALOS: [SubhaloDef; 6] = [
     SubhaloDef {
         x: -1.25,
         y: 0.72,
-        _z: 0.45,
+        z: 0.45,
         b_frac: 0.24,
         core_frac: 0.14,
         ellip: 0.22,
         angle_rad: 0.42,
+        temp_k: 4100.0,
     },
     SubhaloDef {
         x: 1.48,
         y: -0.58,
-        _z: -0.55,
+        z: -0.55,
         b_frac: 0.22,
         core_frac: 0.14,
         ellip: 0.28,
         angle_rad: -0.65,
+        temp_k: 3850.0,
     },
     SubhaloDef {
         x: 0.55,
         y: 1.42,
-        _z: 0.65,
+        z: 0.65,
         b_frac: 0.18,
         core_frac: 0.12,
         ellip: 0.18,
         angle_rad: 1.10,
+        temp_k: 4350.0,
     },
     SubhaloDef {
         x: -1.62,
         y: -1.05,
-        _z: -0.40,
+        z: -0.40,
         b_frac: 0.20,
         core_frac: 0.13,
         ellip: 0.30,
         angle_rad: -0.25,
+        temp_k: 3700.0,
     },
     SubhaloDef {
         x: 2.15,
         y: 1.10,
-        _z: -0.75,
+        z: -0.75,
         b_frac: 0.16,
         core_frac: 0.12,
         ellip: 0.24,
         angle_rad: 0.80,
+        temp_k: 4500.0,
     },
     SubhaloDef {
         x: -0.42,
         y: -1.85,
-        _z: 0.60,
+        z: 0.60,
         b_frac: 0.17,
         core_frac: 0.13,
         ellip: 0.20,
         angle_rad: -1.05,
+        temp_k: 3950.0,
     },
 ];
+
+pub fn generate_subhalo_catalog(count: usize) -> Vec<SubhaloDef> {
+    let n = count.min(MAX_SUBHALOS);
+    let mut out = Vec::with_capacity(n);
+    let hero = n.min(SUBHALOS.len());
+    out.extend_from_slice(&SUBHALOS[..hero]);
+    if n <= SUBHALOS.len() {
+        return out;
+    }
+
+    let mut rng = Mulberry32::new(0x4c45_4e53);
+    for i in SUBHALOS.len()..n {
+        let u_rad = rng.next_f64();
+        let angle = rng.next_f64() * std::f64::consts::TAU;
+        let z_rand = rng.next_f64();
+        let u_mass = rng.next_f64();
+        let core_u = rng.next_f64();
+        let ellip_u = rng.next_f64();
+        let pa_u = rng.next_f64();
+        let temp_u = rng.next_f64();
+
+        let r = 0.45 + 3.15 * u_rad.powf(0.72);
+        let x = r * angle.cos();
+        let y = r * angle.sin();
+        let z = (z_rand * 2.0 - 1.0) * 1.15;
+        let b_frac = 0.010 + 0.035 * u_mass.powf(2.2);
+        let core_frac = 0.06 + 0.08 * core_u;
+        let ellip = 0.08 + 0.28 * ellip_u;
+        let angle_rad = (pa_u - 0.5) * std::f64::consts::TAU;
+        let temp_k = if i < LUMINOUS_CATALOG_CAP {
+            3500.0 + 1200.0 * temp_u
+        } else {
+            -1.0
+        };
+
+        out.push(SubhaloDef {
+            x,
+            y,
+            z,
+            b_frac,
+            core_frac,
+            ellip,
+            angle_rad,
+            temp_k,
+        });
+    }
+    out
+}
+
+pub fn generate_source_galaxy_catalog() -> Vec<SourceGalaxyDef> {
+    let mut catalog = vec![
+        SourceGalaxyDef {
+            x: -0.78,
+            y: 0.86,
+            scale: 0.72,
+            pa_rad: -0.85,
+            incl_or_q: 0.56,
+            extra: 0.40,
+            kind: 0,
+            weight: 1.0,
+            tint: [0.30, 0.62, 1.48],
+            temp_k: 4800.0,
+        },
+        SourceGalaxyDef {
+            x: 0.92,
+            y: 0.52,
+            scale: 0.44,
+            pa_rad: 0.70,
+            incl_or_q: 0.58,
+            extra: 1.75,
+            kind: 1,
+            weight: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            temp_k: 2650.0,
+        },
+        SourceGalaxyDef {
+            x: 0.16,
+            y: -0.14,
+            scale: 0.42,
+            pa_rad: 1.30,
+            incl_or_q: 0.72,
+            extra: 0.32,
+            kind: 0,
+            weight: 1.0,
+            tint: [0.95, 0.46, 0.78],
+            temp_k: 3900.0,
+        },
+        SourceGalaxyDef {
+            x: -3.85,
+            y: -2.55,
+            scale: 0.78,
+            pa_rad: -0.42,
+            incl_or_q: 0.55,
+            extra: 0.30,
+            kind: 2,
+            weight: 1.0,
+            tint: [0.38, 0.72, 1.35],
+            temp_k: 4400.0,
+        },
+        SourceGalaxyDef {
+            x: 4.10,
+            y: 2.35,
+            scale: 0.62,
+            pa_rad: 0.95,
+            incl_or_q: 0.74,
+            extra: 1.25,
+            kind: 3,
+            weight: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            temp_k: 3600.0,
+        },
+    ];
+
+    let mut rng = Mulberry32::new(0x5352_4347);
+    for _i in 5..24 {
+        let r = 1.65 + 3.45 * rng.next_f64().sqrt();
+        let ang = rng.next_f64() * std::f64::consts::TAU;
+        let x = (r * ang.cos()).clamp(-4.85, 4.85);
+        let y = (r * ang.sin()).clamp(-4.85, 4.85);
+        let is_ellip = rng.next_f64() < 0.38;
+        let scale = 0.18 + 0.34 * rng.next_f64();
+        let pa_rad = (rng.next_f64() - 0.5) * std::f64::consts::TAU;
+        let incl_or_q = 0.45 + 0.45 * rng.next_f64();
+        let extra = if is_ellip {
+            0.85 + 0.95 * rng.next_f64()
+        } else {
+            0.18 + 0.42 * rng.next_f64()
+        };
+        let weight = 0.45 + 0.40 * rng.next_f64();
+        let tint_roll = rng.next_f64();
+        let tint = if is_ellip {
+            [1.0, 1.0, 1.0]
+        } else if tint_roll < 0.5 {
+            [0.34, 0.68, 1.42]
+        } else if tint_roll < 0.8 {
+            [0.76, 0.58, 1.28]
+        } else {
+            [1.15, 0.62, 0.82]
+        };
+        let temp_k = if is_ellip {
+            2700.0 + 1300.0 * rng.next_f64()
+        } else {
+            3800.0 + 1400.0 * rng.next_f64()
+        };
+
+        catalog.push(SourceGalaxyDef {
+            x,
+            y,
+            scale,
+            pa_rad,
+            incl_or_q,
+            extra,
+            kind: if is_ellip { 3 } else { 2 },
+            weight,
+            tint,
+            temp_k,
+        });
+    }
+    catalog
+}
 
 const MIN_RADIUS: f32 = 5.0;
 const MAX_RADIUS: f32 = 36.0;
@@ -100,6 +315,118 @@ const MAX_FOV: f32 = 75.0 * DEG2RAD;
 const SPRING_OMEGA: f32 = 13.5;
 const AUTO_ORBIT_SPEED: f32 = 0.04;
 const INTERACTION_COOLDOWN: f32 = 2.4;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LensBakeUniforms {
+    grid_model_theta_e: [f32; 4],
+    shape_params: [f32; 4],
+    subhalo_counts: [f32; 4],
+    cam_right_pad: [f32; 4],
+    cam_up_pad: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LensFieldMeta {
+    extent_counts: [f32; 4],
+    source_flags: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SubhaloEntryGpu {
+    pos_b_frac: [f32; 4],
+    shape_meta: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SourceGalaxyEntryGpu {
+    pos_scale_pa: [f32; 4],
+    incl_q_kind_wt: [f32; 4],
+    tint_temp: [f32; 4],
+}
+
+fn compute_lens_plane_basis(ro: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let r_len = (ro[0] * ro[0] + ro[1] * ro[1] + ro[2] * ro[2]).sqrt().max(1e-4);
+    let fx = ro[0] / r_len;
+    let fy = ro[1] / r_len;
+    let fz = ro[2] / r_len;
+    let raw_len = fz.hypot(-fx);
+    let cr = if raw_len > 1e-4 {
+        [fz / raw_len, 0.0, -fx / raw_len]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let cu = [
+        fy * cr[2] - fz * cr[1],
+        fz * cr[0] - fx * cr[2],
+        fx * cr[1] - fy * cr[0],
+    ];
+    (cr, cu)
+}
+
+fn pack_subhalos_gpu(subhalo_count: usize, custom_clumps: &[CustomClump]) -> Vec<SubhaloEntryGpu> {
+    let max_entries = MAX_CUSTOM_CLUMPS + MAX_SUBHALOS;
+    let mut out = vec![SubhaloEntryGpu::zeroed(); max_entries];
+    let mut cursor = 0;
+
+    for c in custom_clumps.iter().take(MAX_CUSTOM_CLUMPS) {
+        out[cursor] = SubhaloEntryGpu {
+            pos_b_frac: [c.x as f32, c.y as f32, c.b_frac as f32, c.z as f32],
+            shape_meta: [
+                c.core_frac as f32,
+                c.ellip as f32,
+                c.angle_rad as f32,
+                c.temp_k as f32,
+            ],
+        };
+        cursor += 1;
+    }
+
+    let catalog = generate_subhalo_catalog(subhalo_count);
+    for s in catalog {
+        if cursor >= max_entries {
+            break;
+        }
+        out[cursor] = SubhaloEntryGpu {
+            pos_b_frac: [s.x as f32, s.y as f32, s.b_frac as f32, s.z as f32],
+            shape_meta: [
+                s.core_frac as f32,
+                s.ellip as f32,
+                s.angle_rad as f32,
+                s.temp_k as f32,
+            ],
+        };
+        cursor += 1;
+    }
+    out
+}
+
+fn pack_source_galaxies_gpu() -> (Vec<SourceGalaxyEntryGpu>, usize) {
+    let catalog = generate_source_galaxy_catalog();
+    let count = catalog.len().min(MAX_SOURCE_GALAXIES);
+    let mut out = vec![SourceGalaxyEntryGpu::zeroed(); MAX_SOURCE_GALAXIES];
+    for (i, g) in catalog.iter().take(count).enumerate() {
+        out[i] = SourceGalaxyEntryGpu {
+            pos_scale_pa: [g.x as f32, g.y as f32, g.scale as f32, g.pa_rad as f32],
+            incl_q_kind_wt: [
+                g.incl_or_q as f32,
+                g.extra as f32,
+                g.kind as f32,
+                g.weight as f32,
+            ],
+            tint_temp: [
+                g.tint[0] as f32,
+                g.tint[1] as f32,
+                g.tint[2] as f32,
+                g.temp_k as f32,
+            ],
+        };
+    }
+    (out, count)
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -499,6 +826,35 @@ pub fn eval_lens_field(
     shear_angle_deg: f64,
     subhalo_strength: f64,
 ) -> LensField {
+    eval_lens_field_with_catalog(
+        tx,
+        ty,
+        lens_model,
+        einstein_radius,
+        ellipticity,
+        ext_shear,
+        lens_angle_deg,
+        shear_angle_deg,
+        subhalo_strength,
+        SUBHALOS.len(),
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_lens_field_with_catalog(
+    tx: f64,
+    ty: f64,
+    lens_model: i32,
+    einstein_radius: f64,
+    ellipticity: f64,
+    ext_shear: f64,
+    lens_angle_deg: f64,
+    shear_angle_deg: f64,
+    subhalo_strength: f64,
+    subhalo_count: usize,
+    custom_clumps: &[CustomClump],
+) -> LensField {
     let theta_e = einstein_radius.max(0.25);
     let ellip = ellipticity.clamp(0.0, 0.72);
     let shear = ext_shear.clamp(0.0, 0.40);
@@ -569,7 +925,8 @@ pub fn eval_lens_field(
 
         if subhalo > 1e-5 {
             let cluster_scale = theta_e / 2.85;
-            for sh in &SUBHALOS {
+            let catalog = generate_subhalo_catalog(subhalo_count);
+            for sh in &catalog {
                 let sx0 = sh.x * cluster_scale;
                 let sy0 = sh.y * cluster_scale;
                 let b_sh = sh.b_frac * theta_e * subhalo;
@@ -578,6 +935,21 @@ pub fn eval_lens_field(
                 add_softened_sie(&mut acc, tx - sx0, ty - sy0, b_sh, q_sh, s_sh, sh.angle_rad);
             }
         }
+    }
+
+    for clump in custom_clumps.iter().take(MAX_CUSTOM_CLUMPS) {
+        let b_c = clump.b_frac * theta_e;
+        let s_c = clump.core_frac * theta_e;
+        let q_c = (1.0 - clump.ellip).clamp(0.45, 1.0);
+        add_softened_sie(
+            &mut acc,
+            tx - clump.x,
+            ty - clump.y,
+            b_c,
+            q_c,
+            s_c,
+            clump.angle_rad,
+        );
     }
 
     if shear > 1e-6 {
@@ -1417,6 +1789,9 @@ pub struct LensClusterSim {
     lens_angle_deg: f32,
     shear_angle_deg: f32,
     subhalo_strength: f32,
+    subhalo_count: i32,
+    custom_clumps: Vec<CustomClump>,
+    clumps_version: u64,
     source_x: f32,
     source_y: f32,
     source_scale: f32,
@@ -1425,7 +1800,7 @@ pub struct LensClusterSim {
     extra_field_galaxies: f32,
     show_caustics: i32,
     show_fermat: i32,
-    drag_mode: bool,
+    drag_mode_idx: i32,
     cluster_light: f32,
     icm_glow: f32,
     sky_intensity: f32,
@@ -1443,20 +1818,30 @@ pub struct LensClusterSim {
     orbit_angle_init: bool,
     camera: LensCamera,
 
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipelines: LensClusterPipelines,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    bake_ubo: wgpu::Buffer,
+    field_meta_ubo: wgpu::Buffer,
+    subhalo_buf: wgpu::Buffer,
+    _source_galaxy_buf: wgpu::Buffer,
+    caustic_accum_buf: wgpu::Buffer,
+    field_map_tex: wgpu::Texture,
+    _aux_map_tex: wgpu::Texture,
+    caustic_map_tex: wgpu::Texture,
+    bake_field_bg: wgpu::BindGroup,
+    splat_caustics_bg: wgpu::BindGroup,
+    resolve_caustics_bg: wgpu::BindGroup,
+    extra_bg: wgpu::BindGroup,
+    source_galaxy_count: usize,
+    last_upload_sig: Option<(i32, u64)>,
+    last_bake_sig: Option<[f32; 15]>,
 }
 
 impl LensClusterSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[2]; // Default preset is jwst_cluster
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::LensCluster,
-            "lens-cluster",
-            SimBglKind::Standard,
-            shaders::LENS_CLUSTER,
-        );
+        let pipelines = assets.get_or_create_lens_cluster_pipelines();
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lens-cluster-ubo"),
             size: std::mem::size_of::<LensClusterUniforms>() as u64,
@@ -1465,7 +1850,166 @@ impl LensClusterSim {
         });
         let bind_group = assets.build_standard_bind_group("lens-cluster-bg", &ubo, None);
 
-        Self {
+        let bake_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lens-bake-ubo"),
+            size: std::mem::size_of::<LensBakeUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let field_meta_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lens-field-meta-ubo"),
+            size: std::mem::size_of::<LensFieldMeta>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let subhalo_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lens-subhalos-storage"),
+            size: ((MAX_CUSTOM_CLUMPS + MAX_SUBHALOS) * std::mem::size_of::<SubhaloEntryGpu>())
+                as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let (source_entries, source_galaxy_count) = pack_source_galaxies_gpu();
+        let source_galaxy_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lens-source-galaxies-storage"),
+            size: (MAX_SOURCE_GALAXIES * std::mem::size_of::<SourceGalaxyEntryGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        assets
+            .queue
+            .write_buffer(&source_galaxy_buf, 0, bytemuck::cast_slice(&source_entries));
+
+        let caustic_accum_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lens-caustic-accum"),
+            size: (FIELD_GRID_SIZE as u64) * (FIELD_GRID_SIZE as u64) * 2 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let make_map = |label: &str, format: wgpu::TextureFormat| {
+            let tex = assets.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: FIELD_GRID_SIZE,
+                    height: FIELD_GRID_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        let (field_map_tex, field_map_view) =
+            make_map("lens-field-map", wgpu::TextureFormat::Rgba32Float);
+        let (aux_map_tex, aux_map_view) =
+            make_map("lens-aux-map", wgpu::TextureFormat::Rgba32Float);
+        let (caustic_map_tex, caustic_map_view) =
+            make_map("lens-caustic-map", wgpu::TextureFormat::Rgba16Float);
+
+        let bake_field_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lens-bake-field-bg"),
+            layout: &pipelines.bake_field_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bake_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: subhalo_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&field_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&aux_map_view),
+                },
+            ],
+        });
+        let splat_caustics_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lens-splat-caustics-bg"),
+            layout: &pipelines.splat_caustics_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bake_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&field_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&aux_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: caustic_accum_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let resolve_caustics_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lens-resolve-caustics-bg"),
+            layout: &pipelines.resolve_caustics_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bake_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: caustic_accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&caustic_map_view),
+                },
+            ],
+        });
+        let extra_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lens-cluster-extra-bg"),
+            layout: &pipelines.extra_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: field_meta_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&field_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&aux_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&caustic_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: subhalo_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: source_galaxy_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut sim = Self {
             active_preset: Some(2),
             lens_model: p.lens_model,
             einstein_radius: p.einstein_radius,
@@ -1474,6 +2018,9 @@ impl LensClusterSim {
             lens_angle_deg: p.lens_angle_deg,
             shear_angle_deg: p.shear_angle_deg,
             subhalo_strength: p.subhalo_strength,
+            subhalo_count: 64,
+            custom_clumps: Vec::new(),
+            clumps_version: 0,
             source_x: p.source_x,
             source_y: p.source_y,
             source_scale: p.source_scale,
@@ -1482,7 +2029,7 @@ impl LensClusterSim {
             extra_field_galaxies: p.extra_field_galaxies,
             show_caustics: p.show_caustics,
             show_fermat: p.show_fermat,
-            drag_mode: false,
+            drag_mode_idx: 0,
             cluster_light: p.cluster_light,
             icm_glow: p.icm_glow,
             sky_intensity: p.sky_intensity,
@@ -1498,10 +2045,194 @@ impl LensClusterSim {
             orbit_angle: 0.0,
             orbit_angle_init: false,
             camera: LensCamera::from_preset(p),
-            pipeline,
+            pipelines,
             ubo,
             bind_group,
+            bake_ubo,
+            field_meta_ubo,
+            subhalo_buf,
+            _source_galaxy_buf: source_galaxy_buf,
+            caustic_accum_buf,
+            field_map_tex,
+            _aux_map_tex: aux_map_tex,
+            caustic_map_tex,
+            bake_field_bg,
+            splat_caustics_bg,
+            resolve_caustics_bg,
+            extra_bg,
+            source_galaxy_count,
+            last_upload_sig: None,
+            last_bake_sig: None,
+        };
+
+        let mut init_enc =
+            assets
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("init-lens-field-bake"),
+                });
+        sim.ensure_field_baked(assets, &mut init_enc);
+        assets.queue.submit([init_enc.finish()]);
+
+        sim
+    }
+
+    fn ensure_field_baked(&mut self, assets: &SharedGpuAssets, encoder: &mut wgpu::CommandEncoder) {
+        let catalog_count = self.subhalo_count.clamp(0, MAX_SUBHALOS as i32) as usize;
+        let custom_count = self.custom_clumps.len().min(MAX_CUSTOM_CLUMPS);
+
+        if self.last_upload_sig != Some((self.subhalo_count, self.clumps_version)) {
+            let packed = pack_subhalos_gpu(catalog_count, &self.custom_clumps);
+            let active_count = (custom_count + catalog_count).min(packed.len());
+            if active_count > 0 {
+                assets.queue.write_buffer(
+                    &self.subhalo_buf,
+                    0,
+                    bytemuck::cast_slice(&packed[..active_count]),
+                );
+            }
+            self.last_upload_sig = Some((self.subhalo_count, self.clumps_version));
         }
+
+        let theta_e = self.einstein_radius.max(0.25);
+        let ellip = self.ellipticity.clamp(0.0, 0.72);
+        let ext_shear = self.ext_shear.clamp(0.0, 0.40);
+        let lens_angle_rad = self.lens_angle_deg * DEG2RAD;
+        let shear_angle_rad = self.shear_angle_deg * DEG2RAD;
+        let subhalo_strength = self.subhalo_strength.clamp(0.0, 3.0);
+
+        let (c_right, c_up) = compute_lens_plane_basis(self.camera.pose.pos);
+        let needs_cam_basis = custom_count > 0
+            || (self.lens_model == 2 && subhalo_strength > 1e-4 && catalog_count > 0);
+        let field_half_extent = (5.8 * theta_e).max(10.0);
+
+        let sig = [
+            self.lens_model as f32,
+            theta_e,
+            ellip,
+            ext_shear,
+            lens_angle_rad,
+            shear_angle_rad,
+            subhalo_strength,
+            catalog_count as f32,
+            self.clumps_version as f32,
+            if needs_cam_basis { c_right[0] } else { 1.0 },
+            if needs_cam_basis { c_right[1] } else { 0.0 },
+            if needs_cam_basis { c_right[2] } else { 0.0 },
+            if needs_cam_basis { c_up[0] } else { 0.0 },
+            if needs_cam_basis { c_up[1] } else { 1.0 },
+            if needs_cam_basis { c_up[2] } else { 0.0 },
+        ];
+
+        if let Some(prev) = self.last_bake_sig {
+            let changed = sig
+                .iter()
+                .zip(prev.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-5);
+            if !changed {
+                return;
+            }
+        }
+        self.last_bake_sig = Some(sig);
+
+        let bake_ubo = LensBakeUniforms {
+            grid_model_theta_e: [
+                FIELD_GRID_SIZE as f32,
+                field_half_extent,
+                self.lens_model as f32,
+                theta_e,
+            ],
+            shape_params: [ellip, ext_shear, lens_angle_rad, shear_angle_rad],
+            subhalo_counts: [
+                subhalo_strength,
+                custom_count as f32,
+                catalog_count as f32,
+                0.0,
+            ],
+            cam_right_pad: [c_right[0], c_right[1], c_right[2], 0.0],
+            cam_up_pad: [c_up[0], c_up[1], c_up[2], 0.0],
+        };
+        assets
+            .queue
+            .write_buffer(&self.bake_ubo, 0, bytemuck::bytes_of(&bake_ubo));
+
+        let meta_ubo = LensFieldMeta {
+            extent_counts: [
+                field_half_extent,
+                FIELD_GRID_SIZE as f32,
+                custom_count as f32,
+                catalog_count.min(LUMINOUS_CATALOG_CAP) as f32,
+            ],
+            source_flags: [
+                self.source_galaxy_count as f32,
+                catalog_count as f32,
+                subhalo_strength,
+                0.0,
+            ],
+        };
+        assets
+            .queue
+            .write_buffer(&self.field_meta_ubo, 0, bytemuck::bytes_of(&meta_ubo));
+
+        let wg = FIELD_GRID_SIZE.div_ceil(8);
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lens-bake-field-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.bake_field_pipeline);
+            pass.set_bind_group(0, &self.bake_field_bg, &[]);
+            pass.dispatch_workgroups(wg, wg, 1);
+        }
+
+        encoder.clear_buffer(&self.caustic_accum_buf, 0, None);
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lens-splat-caustics-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.splat_caustics_pipeline);
+            pass.set_bind_group(0, &self.splat_caustics_bg, &[]);
+            pass.dispatch_workgroups(wg, wg, 1);
+        }
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lens-resolve-caustics-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.resolve_caustics_pipeline);
+            pass.set_bind_group(0, &self.resolve_caustics_bg, &[]);
+            pass.dispatch_workgroups(wg, wg, 1);
+        }
+    }
+
+    pub fn field_map_texture(&self) -> &wgpu::Texture {
+        &self.field_map_tex
+    }
+
+    pub fn caustic_map_texture(&self) -> &wgpu::Texture {
+        &self.caustic_map_tex
+    }
+
+    pub fn add_custom_clump(&mut self, x: f64, y: f64, b_frac: f64) {
+        if self.custom_clumps.len() >= MAX_CUSTOM_CLUMPS {
+            self.custom_clumps.remove(0);
+        }
+        self.custom_clumps.push(CustomClump {
+            x,
+            y,
+            z: 0.0,
+            b_frac,
+            core_frac: 0.10,
+            ellip: 0.14,
+            angle_rad: ((self.custom_clumps.len() as f64) * 0.72) % std::f64::consts::PI,
+            temp_k: 4400.0,
+        });
+        self.clumps_version = self.clumps_version.wrapping_add(1);
+        self.last_bake_sig = None;
     }
 
     fn telemetry(&self) -> LensTelemetry {
@@ -1578,7 +2309,7 @@ impl LensClusterSim {
             overlay_params: [
                 if self.show_caustics != 0 { 1.0 } else { 0.0 },
                 if self.show_fermat != 0 { 1.0 } else { 0.0 },
-                if self.drag_mode { 1.0 } else { 0.0 },
+                self.drag_mode_idx as f32,
                 self.extra_field_galaxies,
             ],
             cluster_optics_params: [
@@ -1599,6 +2330,16 @@ impl Simulation for LensClusterSim {
 
     fn post_tuning(&self) -> PostTuning {
         PostTuning::lens_cluster()
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::from_axes(
+            self.camera.pose.right,
+            self.camera.pose.up,
+            self.camera.pose.forward,
+            self.camera.pose.pos,
+            self.camera.fov,
+        ))
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1649,7 +2390,9 @@ impl Simulation for LensClusterSim {
             self.extra_field_galaxies = p.extra_field_galaxies;
             self.show_caustics = p.show_caustics;
             self.show_fermat = p.show_fermat;
-            self.drag_mode = false;
+            self.drag_mode_idx = 0;
+            self.custom_clumps.clear();
+            self.clumps_version = self.clumps_version.wrapping_add(1);
             self.cluster_light = p.cluster_light;
             self.icm_glow = p.icm_glow;
             self.sky_intensity = p.sky_intensity;
@@ -1727,6 +2470,26 @@ impl Simulation for LensClusterSim {
                             hints: None,
                         },
                     },
+                    ControlItem {
+                        key: "subhaloCount",
+                        label: "Subhalo Catalog Size",
+                        kind: ControlKind::Segmented {
+                            options: &[
+                                (6, "6"),
+                                (32, "32"),
+                                (64, "64"),
+                                (128, "128"),
+                                (256, "256"),
+                            ],
+                        },
+                    },
+                    ControlItem {
+                        key: "clearClumps",
+                        label: "Interactive Mass Clumps (M)",
+                        kind: ControlKind::Action {
+                            button_label: "Clear Clumps",
+                        },
+                    },
                 ],
             },
             ControlSection {
@@ -1736,9 +2499,9 @@ impl Simulation for LensClusterSim {
                 items: &[
                     ControlItem {
                         key: "dragMode",
-                        label: "Pointer Mode (T)",
+                        label: "Pointer Mode (T / M)",
                         kind: ControlKind::Segmented {
-                            options: &[(0, "Orbit View"), (1, "Drag Source")],
+                            options: &[(0, "Orbit View"), (1, "Drag Source"), (2, "Place Mass")],
                         },
                     },
                     ControlItem {
@@ -1954,13 +2717,8 @@ impl Simulation for LensClusterSim {
     fn get_i32(&self, key: &str) -> i32 {
         match key {
             "lensModel" => self.lens_model,
-            "dragMode" => {
-                if self.drag_mode {
-                    1
-                } else {
-                    0
-                }
-            }
+            "subhaloCount" => self.subhalo_count,
+            "dragMode" => self.drag_mode_idx,
             "showCaustics" => self.show_caustics,
             "showFermat" => self.show_fermat,
             "skyMode" => self.sky_mode,
@@ -1977,8 +2735,18 @@ impl Simulation for LensClusterSim {
                 self.active_preset = None;
                 true
             }
+            "subhaloCount" => {
+                self.subhalo_count = val.clamp(0, MAX_SUBHALOS as i32);
+                self.active_preset = None;
+                true
+            }
+            "clearClumps" => {
+                self.custom_clumps.clear();
+                self.clumps_version = self.clumps_version.wrapping_add(1);
+                true
+            }
             "dragMode" => {
-                self.drag_mode = val != 0;
+                self.drag_mode_idx = val.clamp(0, 2);
                 false
             }
             "showCaustics" => {
@@ -2053,7 +2821,7 @@ impl Simulation for LensClusterSim {
     }
 
     fn trigger_special_action(&mut self) {
-        self.drag_mode = !self.drag_mode;
+        self.drag_mode_idx = if self.drag_mode_idx == 1 { 0 } else { 1 };
     }
 
     fn hud_metadata(
@@ -2063,13 +2831,22 @@ impl Simulation for LensClusterSim {
         sample_count: u32,
         max_samples: u32,
     ) -> HudMetadata {
-        let tel = self.telemetry();
+        let mut tel = self.telemetry();
+        let mut clump_mass_frac = 0.0_f64;
+        for c in &self.custom_clumps {
+            clump_mass_frac += c.b_frac * c.b_frac * 0.65;
+        }
+        tel.enclosed_mass_1e12_msun +=
+            MASS_PER_ARCSEC2_1E12_MSUN * tel.einstein_radius_arcsec * tel.einstein_radius_arcsec * clump_mass_frac;
+
         let preset_badge = self
             .active_preset
             .and_then(|i| PRESETS.get(i))
             .map(|p| p.meta.full_name.to_string())
             .unwrap_or_else(|| "Custom".to_string());
-        let secondary_badge = if self.drag_mode {
+        let secondary_badge = if self.drag_mode_idx == 2 {
+            "Place Mass (M)".to_string()
+        } else if self.drag_mode_idx == 1 {
             "Drag Source (β)".to_string()
         } else if assets.sky_map_loaded {
             "4K Milky Way".to_string()
@@ -2092,7 +2869,7 @@ impl Simulation for LensClusterSim {
             brand_title: "LENS OBSERVATORY",
             preset_badge,
             secondary_badge,
-            secondary_badge_warm: self.drag_mode,
+            secondary_badge_warm: self.drag_mode_idx != 0,
             drawer_title: "LENS POTENTIAL & DEEP FIELD",
             drawer_subtitle: format!(
                 "{} · θE {:.2}″ · z 0.39→1.45",
@@ -2132,13 +2909,13 @@ impl Simulation for LensClusterSim {
                 },
             ],
             special_action: Some(SpecialActionUi {
-                label: if self.drag_mode {
-                    "Drag Source"
-                } else {
-                    "Orbit View"
+                label: match self.drag_mode_idx {
+                    1 => "Drag Source",
+                    2 => "Place Mass",
+                    _ => "Orbit View",
                 },
                 key_hint: "T",
-                active: self.drag_mode,
+                active: self.drag_mode_idx != 0,
             }),
             orbit_toggle_label: "Orbit",
         }
@@ -2147,8 +2924,53 @@ impl Simulation for LensClusterSim {
     fn step(&mut self, dt: f32, input: &SimInput) -> StepOutcome {
         let cdt = dt.clamp(0.0, 0.05);
         let mut source_moved = false;
+        let mut clump_placed = false;
 
-        if input.primary_drag && (self.drag_mode || input.shift_down) {
+        if self.drag_mode_idx == 2
+            && !input.shift_down
+            && let Some([px, py]) = input.primary_click_pos
+        {
+            let w = input.viewport_w.max(1.0);
+            let h = input.viewport_h.max(1.0);
+            let ndc_x = (px / w) * 2.0 - 1.0;
+            let ndc_y = 1.0 - (py / h) * 2.0;
+            let aspect = w / h;
+            let tan_half_fov = (0.5 * self.camera.fov).tan();
+            let b = &self.camera.pose;
+            let rdx = b.forward[0]
+                + b.right[0] * ndc_x * aspect * tan_half_fov
+                + b.up[0] * ndc_y * tan_half_fov;
+            let rdy = b.forward[1]
+                + b.right[1] * ndc_x * aspect * tan_half_fov
+                + b.up[1] * ndc_y * tan_half_fov;
+            let rdz = b.forward[2]
+                + b.right[2] * ndc_x * aspect * tan_half_fov
+                + b.up[2] * ndc_y * tan_half_fov;
+            let rd_len = (rdx * rdx + rdy * rdy + rdz * rdz).sqrt().max(1e-6);
+            let rd = [rdx / rd_len, rdy / rd_len, rdz / rd_len];
+            let ro = b.pos;
+            let t_impact = -(ro[0] * rd[0] + ro[1] * rd[1] + ro[2] * rd[2]);
+            let ix = (ro[0] + rd[0] * t_impact).clamp(-8.0, 8.0) as f64;
+            let iy = (ro[1] + rd[1] * t_impact).clamp(-8.0, 8.0) as f64;
+            let iz = (ro[2] + rd[2] * t_impact).clamp(-4.0, 4.0) as f64;
+            if self.custom_clumps.len() >= MAX_CUSTOM_CLUMPS {
+                self.custom_clumps.remove(0);
+            }
+            self.custom_clumps.push(CustomClump {
+                x: ix,
+                y: iy,
+                z: iz,
+                b_frac: 0.28,
+                core_frac: 0.10,
+                ellip: 0.14,
+                angle_rad: ((self.custom_clumps.len() as f64) * 0.72) % std::f64::consts::PI,
+                temp_k: 4400.0,
+            });
+            self.clumps_version = self.clumps_version.wrapping_add(1);
+            clump_placed = true;
+        }
+
+        if input.primary_drag && (self.drag_mode_idx == 1 || input.shift_down) {
             let h = input.viewport_h.max(320.0);
             let arcsec_per_px = (2.0 * self.camera.radius() * (0.5 * self.camera.fov).tan()) / h;
             let (cr, sr) = (self.camera.roll.cos(), self.camera.roll.sin());
@@ -2178,17 +3000,26 @@ impl Simulation for LensClusterSim {
             }
         }
 
-        self.camera
-            .update(cdt, self.paused, self.auto_orbit, input, self.drag_mode);
+        self.camera.update(
+            cdt,
+            self.paused,
+            self.auto_orbit,
+            input,
+            self.drag_mode_idx != 0,
+        );
         StepOutcome {
-            camera_moved: self.camera.moved || source_moved,
+            camera_moved: self.camera.moved || source_moved || clump_placed,
             sim_time: self.sim_time,
-            reset_accumulation: source_moved,
+            reset_accumulation: source_moved || clump_placed,
         }
     }
 
     fn rebuild_bind_groups(&mut self, assets: &mut SharedGpuAssets) {
         self.bind_group = assets.build_standard_bind_group("lens-cluster-bg", &self.ubo, None);
+    }
+
+    fn supports_cursor_probe(&self) -> bool {
+        true
     }
 
     fn encode_frame_timed(
@@ -2204,6 +3035,7 @@ impl Simulation for LensClusterSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        self.ensure_field_baked(assets, encoder);
         let is_progressive = self.paused && !self.camera.moved;
         let ubo_data = self.build_uniforms(
             render_width,
@@ -2215,13 +3047,26 @@ impl Simulation for LensClusterSim {
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "lens-cluster-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bind_group,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lens-cluster-raytrace"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
             timestamp_writes,
-        );
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipelines.render_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &self.extra_bg, &[]);
+        pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
     }
 }

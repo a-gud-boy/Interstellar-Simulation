@@ -12,7 +12,8 @@ pub mod wormhole;
 use egui::Color32;
 
 use crate::renderer::SharedGpuAssets;
-use crate::renderer::post::{PostFrameParams, PostTuning};
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SimId {
@@ -263,6 +264,9 @@ pub enum ControlKind {
     Segmented {
         options: &'static [(i32, &'static str)],
     },
+    Action {
+        button_label: &'static str,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +320,7 @@ pub struct SimInput {
     pub secondary_drag: bool,
     pub shift_down: bool,
     pub drag_delta: [f32; 2],
+    pub primary_click_pos: Option<[f32; 2]>,
     pub scroll_y: f32,
     pub key_w: bool,
     pub key_s: bool,
@@ -379,6 +384,15 @@ pub trait Simulation {
     fn toggle_auto_orbit(&mut self);
     fn reset_camera(&mut self);
     fn trigger_special_action(&mut self) {}
+    fn supports_cursor_probe(&self) -> bool {
+        false
+    }
+    fn requires_scene_storage(&self) -> bool {
+        false
+    }
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        None
+    }
 
     fn hud_metadata(
         &self,
@@ -404,6 +418,35 @@ pub trait Simulation {
         hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     );
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        dt: f32,
+        hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        let ts = profiler.and_then(|p| p.timestamp_writes_for(PassCategory::Raymarch));
+        self.encode_frame_timed(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            dt,
+            hard_reset,
+            ts,
+        );
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn encode_frame(

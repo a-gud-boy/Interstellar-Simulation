@@ -105,6 +105,7 @@ const UNIVERSAL_SHORTCUTS: &[(&str, &str)] = &[
     ("C", "Open / close Controls drawer"),
     ("I", "Interactive Physics Tour ([ / ])"),
     ("V", "Cinema PNG Sequence Recorder"),
+    ("Shift+P", "Cinema Capture (128x rgba32float PNG)"),
     ("G", "Live GPU Pass Profiler overlay"),
     ("P", "Save PNG screenshot"),
     ("R", "Reset camera to preset"),
@@ -115,7 +116,7 @@ const UNIVERSAL_SHORTCUTS: &[(&str, &str)] = &[
 const OBSERVATORY_TIPS: &[(&str, &str)] = &[
     (
         "128x Cinema Still & PNG Capture",
-        "Press Space to freeze simulation motion and accumulate up to 128 jittered TAA samples, then press P to save a lossless PNG frame.",
+        "Press Space to freeze simulation motion and accumulate up to 128 jittered samples in lossless rgba32float precision, or press Shift+P for one-click Cinema Capture PNG export (P saves an instant PNG).",
     ),
     (
         "Quality Profiles & Performance",

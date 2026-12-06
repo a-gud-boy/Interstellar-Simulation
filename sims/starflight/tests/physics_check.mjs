@@ -551,10 +551,55 @@ console.log('\n=== 5. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
     'Zero stale simulator debug handles; window.__STARFLIGHT__ and #starflight-canvas present'
   );
 
-  // Assets & physicalLuts WebGPU check
+  // Assets, real 3D star catalog & physicalLuts WebGPU check
   const skyPath = path.resolve(ROOT, '../../shared/assets/milkyway_4k.jpg');
   const skyExists = fs.existsSync(skyPath) && fs.statSync(skyPath).size > 1_000_000;
   assert(skyExists, 'shared/assets/milkyway_4k.jpg present and complete');
+
+  const catalogPath = path.join(ROOT, 'assets/star_catalog.bin');
+  const catBuf = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath) : null;
+  let catalogOk = false;
+  let catDetail = 'missing';
+  if (catBuf && catBuf.byteLength >= 32) {
+    const dv = new DataView(catBuf.buffer, catBuf.byteOffset, catBuf.byteLength);
+    const magic = dv.getUint32(0, true);
+    const version = dv.getUint32(4, true);
+    const count = dv.getUint32(8, true);
+    const expectedBytes = 16 + count * 16;
+    const siriusX = dv.getFloat32(16, true);
+    const siriusY = dv.getFloat32(20, true);
+    const siriusZ = dv.getFloat32(24, true);
+    const siriusMeta = dv.getUint32(28, true);
+    const siriusDist = Math.hypot(siriusX, siriusY, siriusZ);
+    const siriusTeff = siriusMeta & 0xffff;
+    const siriusMv = (siriusMeta >>> 16) * 0.001 - 12.0;
+    catalogOk =
+      magic === 0x52415453 &&
+      version === 1 &&
+      count === 65536 &&
+      catBuf.byteLength === expectedBytes &&
+      Math.abs(siriusDist - 2.637) < 0.02 &&
+      Math.abs(siriusTeff - 9940) <= 2 &&
+      Math.abs(siriusMv - 1.42) < 0.01;
+    catDetail = `stars=${count}, bytes=${catBuf.byteLength}, Sirius d=${siriusDist.toFixed(3)}pc Teff=${siriusTeff}K Mv=${siriusMv.toFixed(2)}`;
+  }
+  assert(catalogOk, 'star_catalog.bin binary 3D ICRS catalog valid (65,536 stars, Sirius anchor exact)', catDetail);
+
+  const starCatWgsl = fs.readFileSync(path.join(ROOT, 'src/shaders/star_catalog.wgsl'), 'utf8');
+  const starCatWrapper = (await import(path.join(ROOT, 'src/shaders/star_catalog.wgsl.js'))).STAR_CATALOG_WGSL;
+  const hudSrc = fs.readFileSync(path.join(ROOT, 'src/ui/ControlsHUD.js'), 'utf8');
+  assert(
+    starCatWrapper.trim() === starCatWgsl.trim() &&
+      starCatWgsl.includes('fn cs_transform_cull') &&
+      starCatWgsl.includes('fn vs_star') &&
+      starCatWgsl.includes('fn fs_star') &&
+      !/\btextureSample\s*\(/.test(starCatWgsl) &&
+      !forbiddenGlsl.test(starCatWgsl) &&
+      wgslSrc.includes('@group(1) @binding(0) var uCatalogTex: texture_2d<f32>;') &&
+      'catalogMode' in DEFAULT_STATE &&
+      hudSrc.includes("key: 'catalogMode'"),
+    'star_catalog.wgsl compute/quad shaders, @group(1) uCatalogTex binding, and HUD catalogMode toggle valid'
+  );
 
   const lutsMod = await import(path.resolve(ROOT, '../../shared/assets/physicalLuts.js'));
   globalThis.GPUTextureUsage = globalThis.GPUTextureUsage || { TEXTURE_BINDING: 4, COPY_DST: 2 };

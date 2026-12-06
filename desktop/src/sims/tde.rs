@@ -1,11 +1,8 @@
 use std::f32::consts::PI;
-use std::sync::Arc;
-
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::{SharedGpuAssets, TdePipelines};
 use crate::sims::blackhole::format_thousands;
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
@@ -35,6 +32,23 @@ const RT_COEFF_SOLAR: f32 = 47.1;
 const HILLS_COEFF_M6: f32 = 110.0;
 const T_FB_DAYS_SOLAR: f32 = 41.0;
 const MDOT_EDD_SOLAR: f32 = 133.0;
+
+const TDE_PARTICLE_COUNT: u32 = 65_536;
+const SPLAT_GRID_X: u32 = 128;
+const SPLAT_GRID_Y: u32 = 48;
+const SPLAT_GRID_Z: u32 = 128;
+const SPLAT_TOTAL_VOXELS: u32 = SPLAT_GRID_X * SPLAT_GRID_Y * SPLAT_GRID_Z;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct TdeParticleUniforms {
+    kerr_beta_phase: [f32; 4],
+    ecc_tilt_dt_spd: [f32; 4],
+    core_pos_rad: [f32; 4],
+    shock_pos_temp: [f32; 4],
+    vol_bounds_n: [f32; 4],
+    flags_pad: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -1039,20 +1053,28 @@ pub struct TdeSim {
     sweeping: bool,
     sim_time: f32,
     camera: OrbitCamera,
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipes: TdePipelines,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    extra_bg: wgpu::BindGroup,
+    particle_ubo: wgpu::Buffer,
+    _particle_buf: wgpu::Buffer,
+    _splat_accum_buf: wgpu::Buffer,
+    _debris_dt_tex: wgpu::Texture,
+    _debris_vel_tex: wgpu::Texture,
+    particles_bg: wgpu::BindGroup,
+    splat_clear_bg: wgpu::BindGroup,
+    splat_deposit_bg: wgpu::BindGroup,
+    splat_resolve_bg: wgpu::BindGroup,
+    particles_reset: bool,
+    last_particle_sig: Option<[f32; 6]>,
+    last_phase_seen: Option<f32>,
 }
 
 impl TdeSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::Tde,
-            "tde",
-            SimBglKind::Standard,
-            shaders::TDE,
-        );
+        let pipes = assets.get_or_create_tde_pipelines();
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tde-ubo"),
             size: std::mem::size_of::<TdeUniforms>() as u64,
@@ -1061,7 +1083,136 @@ impl TdeSim {
         });
         let bind_group = assets.build_standard_bind_group("tde-bg", &ubo, None);
 
-        Self {
+        let particle_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tde-particle-ubo"),
+            size: std::mem::size_of::<TdeParticleUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let particle_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tde-particles-storage"),
+            size: (TDE_PARTICLE_COUNT as u64) * 48,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let splat_accum_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tde-splat-accum-storage"),
+            size: (SPLAT_TOTAL_VOXELS as u64) * 32,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let make_debris_tex = |label: &str| {
+            assets.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: SPLAT_GRID_X,
+                    height: SPLAT_GRID_Y,
+                    depth_or_array_layers: SPLAT_GRID_Z,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let debris_dt_tex = make_debris_tex("tde-debris-dt-3d");
+        let debris_vel_tex = make_debris_tex("tde-debris-vel-3d");
+        let debris_dt_view = debris_dt_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let debris_vel_view = debris_vel_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let extra_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tde-extra-bg"),
+            layout: &pipes.extra_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&debris_dt_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&debris_vel_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+                },
+            ],
+        });
+        let particles_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tde-particles-bg"),
+            layout: &pipes.particles_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: particle_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&debris_dt_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&debris_vel_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+                },
+            ],
+        });
+        let splat_clear_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tde-splat-clear-bg"),
+            layout: &pipes.splat_clear_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 2,
+                resource: splat_accum_buf.as_entire_binding(),
+            }],
+        });
+        let splat_deposit_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tde-splat-deposit-bg"),
+            layout: &pipes.splat_deposit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: particle_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: splat_accum_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let splat_resolve_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tde-splat-resolve-bg"),
+            layout: &pipes.splat_resolve_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: splat_accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&debris_dt_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&debris_vel_view),
+                },
+            ],
+        });
+
+        let mut sim = Self {
             active_preset: Some(0),
             spin: p.spin,
             bh_mass_m6: p.bh_mass_m6,
@@ -1090,9 +1241,193 @@ impl TdeSim {
             sweeping: false,
             sim_time: 0.0,
             camera: OrbitCamera::from_preset(p),
-            pipeline,
+            pipes,
             ubo,
             bind_group,
+            extra_bg,
+            particle_ubo,
+            _particle_buf: particle_buf,
+            _splat_accum_buf: splat_accum_buf,
+            _debris_dt_tex: debris_dt_tex,
+            _debris_vel_tex: debris_vel_tex,
+            particles_bg,
+            splat_clear_bg,
+            splat_deposit_bg,
+            splat_resolve_bg,
+            particles_reset: true,
+            last_particle_sig: None,
+            last_phase_seen: None,
+        };
+
+        let mut init_enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("init-tde-particles"),
+            });
+        sim.dispatch_particles_and_splat(assets, &mut init_enc, 0.016);
+        assets.queue.submit([init_enc.finish()]);
+        sim
+    }
+
+    fn write_particle_uniforms(&self, assets: &SharedGpuAssets, dt_sim: f32) {
+        let tel = compute_tde_telemetry(
+            self.bh_mass_m6 as f64,
+            self.star_mass_solar as f64,
+            self.beta as f64,
+            self.tde_phase as f64,
+            self.spin as f64,
+        );
+        let tilt_rad = (self.stream_tilt_deg as f64) * (std::f64::consts::PI / 180.0);
+        let core_world = rotate_tilt_local(tel.core_pos_local, tilt_rad);
+        let shock_world = rotate_tilt_local(tel.shock_pos_local, tilt_rad);
+
+        let ubo = TdeParticleUniforms {
+            kerr_beta_phase: [
+                self.spin.clamp(0.0, 0.998),
+                tel.horizon_r as f32,
+                tel.rp_vis as f32,
+                self.tde_phase,
+            ],
+            ecc_tilt_dt_spd: [
+                tel.ecc as f32,
+                tilt_rad as f32,
+                dt_sim,
+                self.flow_speed,
+            ],
+            core_pos_rad: [
+                core_world[0],
+                core_world[1],
+                core_world[2],
+                tel.core_radius_vis as f32,
+            ],
+            shock_pos_temp: [shock_world[0], shock_world[1], shock_world[2], self.disk_temp],
+            vol_bounds_n: [34.0, 10.0, TDE_PARTICLE_COUNT as f32, self.beta],
+            flags_pad: [
+                if tel.swallowed_direct { 1.0 } else { 0.0 },
+                self.stream_density,
+                self.shock_intensity,
+                self.sim_time,
+            ],
+        };
+        assets
+            .queue
+            .write_buffer(&self.particle_ubo, 0, bytemuck::bytes_of(&ubo));
+    }
+
+    fn encode_splat_sequence(&self, encoder: &mut wgpu::CommandEncoder) {
+        let wg_clear = SPLAT_TOTAL_VOXELS.div_ceil(256);
+        let wg_part = TDE_PARTICLE_COUNT.div_ceil(128);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tde-splat-clear"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.splat_clear_pipeline);
+            pass.set_bind_group(0, &self.splat_clear_bg, &[]);
+            pass.dispatch_workgroups(wg_clear, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tde-splat-deposit"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.splat_deposit_pipeline);
+            pass.set_bind_group(0, &self.splat_deposit_bg, &[]);
+            pass.dispatch_workgroups(wg_part, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tde-splat-resolve"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.splat_resolve_pipeline);
+            pass.set_bind_group(0, &self.splat_resolve_bg, &[]);
+            pass.dispatch_workgroups(SPLAT_GRID_X / 4, SPLAT_GRID_Y / 4, SPLAT_GRID_Z / 4);
+        }
+    }
+
+    fn dispatch_particles_and_splat(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        dt_sec: f32,
+    ) {
+        let mut need_reset = self.particles_reset || self.last_particle_sig.is_none();
+        if let Some(prev) = self.last_particle_sig {
+            let phase_jump = self
+                .last_phase_seen
+                .is_some_and(|lp| (self.tde_phase - lp).abs() > 0.05);
+            if (self.spin - prev[0]).abs() > 1e-3
+                || (self.beta - prev[1]).abs() > 1e-2
+                || (self.bh_mass_m6 - prev[2]).abs() > 5e-2
+                || (self.star_mass_solar - prev[3]).abs() > 5e-2
+                || (self.stream_tilt_deg - prev[4]).abs() > 0.25
+                || (self.tde_phase - prev[5]).abs() > 0.14
+                || phase_jump
+            {
+                need_reset = true;
+            }
+        }
+        self.last_phase_seen = Some(self.tde_phase);
+
+        let wg_part = TDE_PARTICLE_COUNT.div_ceil(128);
+        if need_reset {
+            self.write_particle_uniforms(assets, 0.045);
+            {
+                let mut init_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("tde-particles-init"),
+                    timestamp_writes: None,
+                });
+                init_pass.set_pipeline(&self.pipes.particles_init_pipeline);
+                init_pass.set_bind_group(0, &self.particles_bg, &[]);
+                init_pass.dispatch_workgroups(wg_part, 1, 1);
+            }
+            self.encode_splat_sequence(encoder);
+            for _ in 0..6 {
+                let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("tde-particles-warmup"),
+                    timestamp_writes: None,
+                });
+                step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
+                step_pass.set_bind_group(0, &self.particles_bg, &[]);
+                step_pass.dispatch_workgroups(wg_part, 1, 1);
+            }
+            self.encode_splat_sequence(encoder);
+            for _ in 0..6 {
+                let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("tde-particles-warmup2"),
+                    timestamp_writes: None,
+                });
+                step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
+                step_pass.set_bind_group(0, &self.particles_bg, &[]);
+                step_pass.dispatch_workgroups(wg_part, 1, 1);
+            }
+            self.encode_splat_sequence(encoder);
+            self.particles_reset = false;
+            self.last_particle_sig = Some([
+                self.spin,
+                self.beta,
+                self.bh_mass_m6,
+                self.star_mass_solar,
+                self.stream_tilt_deg,
+                self.tde_phase,
+            ]);
+            return;
+        }
+
+        if !self.paused && dt_sec > 0.0 && self.flow_speed > 0.001 {
+            let dt_sub = dt_sec.clamp(0.004, 0.033) * 0.45 * 0.5;
+            self.write_particle_uniforms(assets, dt_sub);
+            for _ in 0..2 {
+                let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("tde-particles-step"),
+                    timestamp_writes: None,
+                });
+                step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
+                step_pass.set_bind_group(0, &self.particles_bg, &[]);
+                step_pass.dispatch_workgroups(wg_part, 1, 1);
+            }
+            self.encode_splat_sequence(encoder);
         }
     }
 
@@ -1273,6 +1608,14 @@ impl Simulation for TdeSim {
 
     fn post_tuning(&self) -> PostTuning {
         PostTuning::tde()
+    }
+
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::from_basis9(
+            self.camera.basis,
+            self.camera.pos,
+            self.camera.fov,
+        ))
     }
 
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
@@ -1576,6 +1919,10 @@ impl Simulation for TdeSim {
         self.bind_group = assets.build_standard_bind_group("tde-bg", &self.ubo, None);
     }
 
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1585,21 +1932,35 @@ impl Simulation for TdeSim {
         render_height: u32,
         frame_index: u32,
         jitter: [f32; 2],
-        _dt: f32,
+        dt: f32,
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        self.dispatch_particles_and_splat(assets, encoder, dt);
         let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "tde-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bind_group,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tde-raytrace"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
             timestamp_writes,
-        );
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipes.render_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &self.extra_bg, &[]);
+        pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
     }
 }

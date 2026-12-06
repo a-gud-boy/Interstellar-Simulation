@@ -19,6 +19,7 @@ export const DEFAULT_STATE = Object.freeze({
   turbulence: 1.1,
   orbitSpeed: 0.9,
   jetIntensity: 0.0,
+  polarizationMode: 0,
 
   // Optics, sky & render quality
   exposure: 1.05,

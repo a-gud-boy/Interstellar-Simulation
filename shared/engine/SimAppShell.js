@@ -12,7 +12,9 @@ import { mountSimSwitcher } from '../ui/simSwitcher.js';
 import { initLiquidGlass } from '../ui/liquidGlass.js';
 import { createPhysicsTour } from '../ui/physicsTour.js';
 import { createGpuProfilerOverlay } from '../ui/gpuProfilerOverlay.js';
+import { createCursorProbeOverlay } from '../ui/cursorProbeOverlay.js';
 import { createHelpMenu } from '../ui/helpMenu.js';
+import { MAX_PROGRESSIVE_SAMPLES } from './SharedPostPipeline.js';
 import { createSonificationEngine } from './sonification.js';
 import { registerObservatorySw } from './pwaRegister.js';
 import { buildShareableUrl, parseUrlState } from './urlState.js';
@@ -32,7 +34,13 @@ import {
   createCinemaRecorder,
 } from './cinemaRecorder.js';
 
-const DEFAULT_POST_ONLY_KEYS = new Set(['exposure', 'bloomIntensity', 'anamorphicIntensity']);
+const DEFAULT_POST_ONLY_KEYS = new Set([
+  'exposure',
+  'autoExposure',
+  'exposureEvBias',
+  'bloomIntensity',
+  'anamorphicIntensity',
+]);
 const TELEMETRY_INTERVAL_MS = 85;
 const FPS_RING_SIZE = 128;
 
@@ -221,6 +229,9 @@ export function applyCameraPoseCompat(cam, camPatch, duration = 0) {
 
 export function resetRendererAccumulationCompat(targetRenderer, hard = true) {
   if (!targetRenderer) return;
+  if (hard) {
+    targetRenderer.post?.resetReprojection?.();
+  }
   if (typeof targetRenderer.resetAccumulation === 'function') {
     targetRenderer.resetAccumulation(hard);
   } else if (typeof targetRenderer.markReset === 'function') {
@@ -283,6 +294,11 @@ export async function createSimApp(config) {
   const baseDefaults = createInitialState();
   const state = createInitialState();
   if (typeof initState === 'function') initState(state);
+  if (!('autoExposure' in baseDefaults)) baseDefaults.autoExposure = false;
+  if (!('exposureEvBias' in baseDefaults)) baseDefaults.exposureEvBias = 0.0;
+  if (!('autoExposure' in state)) state.autoExposure = false;
+  if (!('exposureEvBias' in state)) state.exposureEvBias = 0.0;
+  const effectivePostOnlyKeys = new Set([...postOnlyKeys, 'autoExposure', 'exposureEvBias']);
 
   const urlState =
     typeof window !== 'undefined'
@@ -341,6 +357,7 @@ export async function createSimApp(config) {
   let isPointerDragging = false;
   let perfDragCheckbox = null;
   let perfGlassCheckbox = null;
+  let syncAutoExposureUi = null;
   let profileControlBinding = null;
   let dprControlBinding = null;
   let tourBtn = null;
@@ -353,8 +370,22 @@ export async function createSimApp(config) {
   let audioBtn = null;
   let drawerAudioBtn = null;
   let audioStatusEl = null;
+  let cinemaBtn = null;
+  let drawerCinemaBtn = null;
+  let cinemaPillEl = null;
+  let cinemaPillTextEl = null;
   let toastEl = null;
   let toastTimer = null;
+  const cinemaCapture = {
+    active: false,
+    finalizing: false,
+    targetSamples: MAX_PROGRESSIVE_SAMPLES,
+    collectedSamples: 0,
+    download: true,
+    prevPaused: false,
+    prevAutoOrbit: false,
+    resolve: null,
+  };
   const frameRenderOpts = { dt: 0, effectiveResolutionScale: 1.0 };
   const runtimeErrors = [];
 
@@ -513,6 +544,7 @@ export async function createSimApp(config) {
     renderImmediate: (options = {}) => {
       if (!renderer || !camera) return;
       const camData = getCameraMatricesCompat(camera);
+      renderer.post?.setCameraFrame?.(camData);
       const effScale = Number(options.effectiveResolutionScale ?? state.resolutionScale) || 1.0;
       const merged = { forceComposite: true, effectiveResolutionScale: effScale, ...options };
       if (typeof renderFrame === 'function') {
@@ -608,6 +640,14 @@ export async function createSimApp(config) {
 
       renderer.resize(state.resolutionScale, dprCap);
       renderer.setProfilerEnabled?.(profilerOpen);
+      const hasProbe = typeof renderer.setCursorProbeEnabled === 'function';
+      if (perfProbeRow) perfProbeRow.hidden = !hasProbe;
+      if (hasProbe) {
+        renderer.setCursorProbeEnabled(cursorProbeOpen);
+      } else if (cursorProbeOpen) {
+        cursorProbeOpen = false;
+        cursorProbeOverlay.setVisible(false);
+      }
       ctx.renderImmediate({ dt: 0, isMotion: false });
       skyLoadPromise =
         typeof attachSky === 'function'
@@ -674,17 +714,19 @@ export async function createSimApp(config) {
     } else if (typeof state[key] === 'number') {
       const num = Number(value);
       if (!Number.isFinite(num)) return;
-      state[key] = num;
+      state[key] = key === 'exposureEvBias' ? Math.min(3.0, Math.max(-3.0, num)) : num;
     } else {
       state[key] = value;
     }
 
     if (renderer) {
       if (key === 'resolutionScale') {
+        if (cinemaCapture.active) cancelCinemaCapture('Cinema Capture cancelled (resolution changed)');
         renderer.resize(state.resolutionScale, dprCap);
-      } else if (postOnlyKeys.has(key)) {
+      } else if (effectivePostOnlyKeys.has(key)) {
         renderer.markPostDirty?.();
       } else if (key !== 'paused' && key !== 'autoOrbit') {
+        if (cinemaCapture.active) cancelCinemaCapture('Cinema Capture cancelled (parameter changed)');
         resetRendererAccumulationCompat(renderer, true);
       }
     }
@@ -696,11 +738,18 @@ export async function createSimApp(config) {
     if (syncUi && hud) {
       hud.syncState({ [key]: state[key] });
     }
+    if (key === 'autoExposure' || key === 'exposureEvBias') {
+      syncAutoExposureUi?.();
+    }
   }
 
   function selectPreset(presetId, { instant = false, preserveDisplayPrefs = false } = {}) {
     const preset = getPresetById(presetId);
     if (!preset) return false;
+
+    if (cinemaCapture.active) {
+      cancelCinemaCapture(null);
+    }
 
     const prevQuality = state.quality;
     const prevResScale = state.resolutionScale;
@@ -741,6 +790,7 @@ export async function createSimApp(config) {
       hud.syncState(state);
       hud.setActivePreset(preset.id);
     }
+    syncAutoExposureUi?.();
 
     if (instant && renderer && camera) {
       ctx.renderImmediate({ dt: 0, isMotion: false });
@@ -760,6 +810,137 @@ export async function createSimApp(config) {
       console.error(`${logPrefix} Screenshot failed:`, err);
       runtimeErrors.push(String(err?.message || err));
     }
+  }
+
+  function syncCinemaCaptureUi() {
+    const active = cinemaCapture.active;
+    const count = cinemaCapture.collectedSamples;
+    const target = cinemaCapture.targetSamples;
+    if (cinemaBtn) {
+      cinemaBtn.classList.toggle('is-capturing', active);
+      cinemaBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (drawerCinemaBtn) {
+      drawerCinemaBtn.classList.toggle('is-active', active);
+      drawerCinemaBtn.textContent = active
+        ? cinemaCapture.finalizing
+          ? `Encoding PNG (${target}/${target})…`
+          : `Cancel Cinema Capture (${count}/${target})`
+        : `Cinema Capture ${MAX_PROGRESSIVE_SAMPLES}× PNG (Shift+P)`;
+    }
+    if (cinemaPillEl && cinemaPillTextEl) {
+      cinemaPillEl.hidden = !active;
+      if (active) {
+        cinemaPillTextEl.textContent = cinemaCapture.finalizing
+          ? `CINEMA ${target}/${target} · Encoding PNG…`
+          : `CINEMA ${count}/${target} · rgba32float`;
+      }
+    }
+  }
+
+  function cancelCinemaCapture(reason = 'Cinema Capture cancelled') {
+    if (!cinemaCapture.active) return false;
+    const resolve = cinemaCapture.resolve;
+    const prevPaused = cinemaCapture.prevPaused;
+    const prevAutoOrbit = cinemaCapture.prevAutoOrbit;
+    cinemaCapture.active = false;
+    cinemaCapture.finalizing = false;
+    cinemaCapture.collectedSamples = 0;
+    cinemaCapture.resolve = null;
+
+    state.paused = prevPaused;
+    state.autoOrbit = prevAutoOrbit;
+    hud?.syncState({ paused: state.paused, autoOrbit: state.autoOrbit });
+    if (!state.paused) {
+      renderer?.post?.releaseCinemaAccum?.();
+    }
+    syncCinemaCaptureUi();
+    if (reason) showToast(reason);
+    resolve?.(null);
+    return true;
+  }
+
+  async function finalizeCinemaCapture() {
+    if (!cinemaCapture.active) return;
+    const resolve = cinemaCapture.resolve;
+    const prevPaused = cinemaCapture.prevPaused;
+    const prevAutoOrbit = cinemaCapture.prevAutoOrbit;
+    const targetSamples = cinemaCapture.targetSamples;
+    const shouldDownload = cinemaCapture.download;
+    const losslessF32 = Boolean(renderer?.post?.cinemaAccumActive);
+
+    let result = null;
+    try {
+      const blob = await renderer.capturePNG(state, getCameraMatricesCompat(camera), simTime);
+      if (shouldDownload && blob) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        downloadBlob(blob, `${screenshotPrefix}-${state.presetId}-cinema-${targetSamples}spp-${stamp}.png`);
+      }
+      result = {
+        blob,
+        samples: targetSamples,
+        width: renderer?.width || 0,
+        height: renderer?.height || 0,
+        losslessF32,
+      };
+      showToast(
+        `Cinema Capture saved (${targetSamples}× ${losslessF32 ? 'rgba32float' : 'TAA'} PNG)`
+      );
+    } catch (err) {
+      console.error(`${logPrefix} Cinema Capture failed:`, err);
+      runtimeErrors.push(String(err?.message || err));
+      showToast(`Cinema Capture failed: ${err?.message || err}`);
+    } finally {
+      cinemaCapture.active = false;
+      cinemaCapture.finalizing = false;
+      cinemaCapture.collectedSamples = 0;
+      cinemaCapture.resolve = null;
+      state.paused = prevPaused;
+      state.autoOrbit = prevAutoOrbit;
+      hud?.syncState({ paused: state.paused, autoOrbit: state.autoOrbit });
+      if (!state.paused) {
+        renderer?.post?.releaseCinemaAccum?.();
+      }
+      syncCinemaCaptureUi();
+      resolve?.(result);
+    }
+  }
+
+  function startCinemaCapture({ samples = MAX_PROGRESSIVE_SAMPLES, download = true } = {}) {
+    if (cinemaRecorder.isRecording()) {
+      showToast('Stop Cinema Recorder before Cinema Capture');
+      return Promise.resolve(null);
+    }
+    if (!renderer || !camera || contextLost) {
+      return Promise.resolve(null);
+    }
+    if (cinemaCapture.active) {
+      if (!cinemaCapture.finalizing) {
+        cancelCinemaCapture('Cinema Capture cancelled');
+      }
+      return Promise.resolve(null);
+    }
+
+    const parsedSamples = Math.round(Number(samples) || MAX_PROGRESSIVE_SAMPLES);
+    const targetSamples = Math.max(1, Math.min(MAX_PROGRESSIVE_SAMPLES, parsedSamples));
+    cinemaCapture.active = true;
+    cinemaCapture.finalizing = false;
+    cinemaCapture.targetSamples = targetSamples;
+    cinemaCapture.collectedSamples = 0;
+    cinemaCapture.download = Boolean(download);
+    cinemaCapture.prevPaused = Boolean(state.paused);
+    cinemaCapture.prevAutoOrbit = Boolean(state.autoOrbit);
+
+    state.paused = true;
+    state.autoOrbit = false;
+    hud?.syncState({ paused: true, autoOrbit: false });
+    resetRendererAccumulationCompat(renderer, true);
+    renderer.post?.releaseCinemaAccum?.();
+    syncCinemaCaptureUi();
+
+    return new Promise((resolve) => {
+      cinemaCapture.resolve = resolve;
+    });
   }
 
   let physicsTour = null;
@@ -782,6 +963,31 @@ export async function createSimApp(config) {
       profilerOverlay.update(renderer.getProfilerMetrics());
     }
     return profilerOpen;
+  }
+
+  let cursorProbeOpen = false;
+  let perfProbeCheckbox = null;
+  let perfProbeRow = null;
+  const cursorProbeOverlay = createCursorProbeOverlay(document.body, { simId });
+  cursorProbeOverlay.onClose(() => {
+    cursorProbeOpen = false;
+    if (perfProbeCheckbox) perfProbeCheckbox.checked = false;
+    renderer?.setCursorProbeEnabled?.(false);
+  });
+
+  function toggleCursorProbe(forceVisible) {
+    const supported = typeof renderer?.setCursorProbeEnabled === 'function';
+    const next = typeof forceVisible === 'boolean' ? forceVisible : !cursorProbeOpen;
+    cursorProbeOpen = supported ? next : false;
+    if (perfProbeCheckbox) perfProbeCheckbox.checked = cursorProbeOpen;
+    cursorProbeOverlay.setVisible(cursorProbeOpen);
+    if (supported) {
+      renderer.setCursorProbeEnabled(cursorProbeOpen);
+      if (cursorProbeOpen && renderer.getCursorProbeReading) {
+        cursorProbeOverlay.update(renderer.getCursorProbeReading());
+      }
+    }
+    return cursorProbeOpen;
   }
 
   const audioEngine = sonification
@@ -922,6 +1128,7 @@ export async function createSimApp(config) {
         break;
 
       case 'resetCamera': {
+        if (cinemaCapture.active) cancelCinemaCapture(null);
         const active = getPresetById(state.presetId) || presets[0];
         applyCameraPoseCompat(camera, active.camera, 1.0);
         break;
@@ -931,11 +1138,16 @@ export async function createSimApp(config) {
         handleScreenshot();
         break;
 
+      case 'cinemaCapture':
+        void startCinemaCapture(payload && typeof payload === 'object' ? payload : {});
+        break;
+
       case 'toggleHud': {
         const hudVisible = hud?.toggleHud();
         if (typeof hudVisible === 'boolean') {
           const isHidden = !hudVisible;
           profilerOverlay.setHudHidden(isHidden);
+          cursorProbeOverlay.setHudHidden(isHidden);
           if (isHidden) {
             helpMenu?.close({ returnFocus: false });
           }
@@ -959,6 +1171,10 @@ export async function createSimApp(config) {
 
       case 'toggleProfiler':
         toggleProfiler(typeof payload === 'boolean' ? payload : undefined);
+        break;
+
+      case 'toggleCursorProbe':
+        toggleCursorProbe(typeof payload === 'boolean' ? payload : undefined);
         break;
 
       case 'togglePhysicsTour':
@@ -1043,6 +1259,7 @@ export async function createSimApp(config) {
           const hudVisible = hud?.toggleHud(true);
           if (typeof hudVisible === 'boolean') {
             profilerOverlay.setHudHidden(!hudVisible);
+            cursorProbeOverlay.setHudHidden(!hudVisible);
           }
         }
       }
@@ -1129,6 +1346,26 @@ export async function createSimApp(config) {
       hudChromeEl.appendChild(recPillEl);
     }
 
+    if (hudChromeEl && !document.getElementById('cinema-capture-indicator')) {
+      cinemaPillEl = document.createElement('div');
+      cinemaPillEl.id = 'cinema-capture-indicator';
+      cinemaPillEl.className = 'cinema-capture-indicator glass-surface';
+      cinemaPillEl.hidden = true;
+      const dot = document.createElement('span');
+      dot.className = 'cinema-capture-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      cinemaPillTextEl = document.createElement('span');
+      cinemaPillTextEl.className = 'tabular';
+      cinemaPillTextEl.textContent = `CINEMA 0/${MAX_PROGRESSIVE_SAMPLES} · rgba32float`;
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'cinema-capture-cancel-btn';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', () => cancelCinemaCapture('Cinema Capture cancelled'));
+      cinemaPillEl.append(dot, cinemaPillTextEl, cancelBtn);
+      hudChromeEl.appendChild(cinemaPillEl);
+    }
+
     const transportStrip = document.querySelector('.transport-strip');
     const screenshotBtn = document.getElementById('btn-screenshot');
     if (transportStrip && !document.getElementById('btn-physics-tour')) {
@@ -1169,6 +1406,15 @@ export async function createSimApp(config) {
       );
       recBtn = recDock.btn;
 
+      const cinemaDock = makeDockIconBtn(
+        'btn-cinema-capture',
+        'Cinema',
+        `Cinema Capture ${MAX_PROGRESSIVE_SAMPLES}× rgba32float PNG (Shift+P)`,
+        '<rect x="2.8" y="4.2" width="14.4" height="11.6" rx="2" /><circle cx="10" cy="10" r="2.7" /><path d="M5.4 6.6h.8M13.8 6.6h.8" stroke-linecap="round" />',
+        'cinemaCapture'
+      );
+      cinemaBtn = cinemaDock.btn;
+
       const shareDock = makeDockIconBtn(
         'btn-share-link',
         'Share',
@@ -1193,17 +1439,89 @@ export async function createSimApp(config) {
       if (hideBtn && hideBtn.parentElement === transportStrip) {
         if (audioDock) transportStrip.insertBefore(audioDock.wrap, hideBtn);
         transportStrip.insertBefore(tourDock.wrap, hideBtn);
+        transportStrip.insertBefore(cinemaDock.wrap, hideBtn);
         transportStrip.insertBefore(recDock.wrap, hideBtn);
         transportStrip.insertBefore(shareDock.wrap, hideBtn);
       } else if (screenshotBtn && screenshotBtn.nextSibling) {
         if (audioDock) transportStrip.insertBefore(audioDock.wrap, screenshotBtn.nextSibling);
-        transportStrip.insertBefore(tourDock.wrap, screenshotBtn.nextSibling);
+        transportStrip.insertBefore(cinemaDock.wrap, screenshotBtn.nextSibling);
+        transportStrip.insertBefore(tourDock.wrap, cinemaDock.wrap.nextSibling);
         transportStrip.insertBefore(recDock.wrap, tourDock.wrap.nextSibling);
         transportStrip.insertBefore(shareDock.wrap, recDock.wrap.nextSibling);
       } else {
         if (audioDock) transportStrip.appendChild(audioDock.wrap);
-        transportStrip.append(tourDock.wrap, recDock.wrap, shareDock.wrap);
+        transportStrip.append(cinemaDock.wrap, tourDock.wrap, recDock.wrap, shareDock.wrap);
       }
+    }
+
+    const exposureInputEl = document.getElementById('ctrl-exposure');
+    const exposureRowEl = exposureInputEl?.closest?.('.control-row') || null;
+    if (exposureRowEl && !document.getElementById('ctrl-auto-exposure')) {
+      const autoRow = document.createElement('label');
+      autoRow.id = 'row-auto-exposure';
+      autoRow.className = 'control-label-row';
+      autoRow.style.cursor = 'pointer';
+      autoRow.htmlFor = 'ctrl-auto-exposure';
+      const autoSpan = document.createElement('span');
+      autoSpan.className = 'control-label';
+      autoSpan.textContent = 'Auto Exposure';
+      const autoCheckbox = document.createElement('input');
+      autoCheckbox.type = 'checkbox';
+      autoCheckbox.id = 'ctrl-auto-exposure';
+      autoCheckbox.checked = Boolean(state.autoExposure);
+      autoCheckbox.style.accentColor = 'var(--accent)';
+      autoCheckbox.style.cursor = 'pointer';
+      autoCheckbox.addEventListener('change', () => {
+        applyParamChange('autoExposure', autoCheckbox.checked, { syncUi: false });
+      });
+      autoRow.append(autoSpan, autoCheckbox);
+
+      const evRow = document.createElement('div');
+      evRow.id = 'row-exposure-ev-bias';
+      evRow.className = 'control-row';
+      const evLabelRow = document.createElement('div');
+      evLabelRow.className = 'control-label-row';
+      const evLabel = document.createElement('label');
+      evLabel.className = 'control-label';
+      evLabel.htmlFor = 'ctrl-exposure-ev-bias';
+      evLabel.textContent = 'Auto EV Bias';
+      const evOut = document.createElement('output');
+      evOut.className = 'control-value tabular';
+      evOut.htmlFor = 'ctrl-exposure-ev-bias';
+      const evSlider = document.createElement('input');
+      evSlider.type = 'range';
+      evSlider.id = 'ctrl-exposure-ev-bias';
+      evSlider.className = 'hud-slider';
+      evSlider.min = '-3';
+      evSlider.max = '3';
+      evSlider.step = '0.05';
+      evLabelRow.append(evLabel, evOut);
+      evRow.append(evLabelRow, evSlider);
+
+      const formatEv = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} EV`;
+      syncAutoExposureUi = () => {
+        const autoOn = Boolean(state.autoExposure);
+        const evVal = Number.isFinite(Number(state.exposureEvBias))
+          ? Math.min(3.0, Math.max(-3.0, Number(state.exposureEvBias)))
+          : 0.0;
+        autoCheckbox.checked = autoOn;
+        evSlider.value = String(evVal);
+        evSlider.style.setProperty('--attr-min', '-3');
+        evSlider.style.setProperty('--attr-max', '3');
+        evSlider.style.setProperty('--control-value', String(evVal));
+        evSlider.setAttribute('aria-valuetext', formatEv(evVal));
+        evOut.textContent = formatEv(evVal);
+        exposureRowEl.style.opacity = autoOn ? '0.52' : '';
+        evRow.style.opacity = autoOn ? '' : '0.52';
+      };
+
+      evSlider.addEventListener('input', () => {
+        const v = Number(evSlider.value);
+        applyParamChange('exposureEvBias', v, { syncUi: false });
+      });
+
+      exposureRowEl.after(autoRow, evRow);
+      syncAutoExposureUi();
     }
 
     const sectionsEl = document.getElementById('controls-sections');
@@ -1273,6 +1591,14 @@ export async function createSimApp(config) {
         profilerOpen,
         (v) => toggleProfiler(v)
       );
+      perfProbeCheckbox = makeToggleRow(
+        'ctrl-cursor-probe',
+        'Cursor Probe (X)',
+        cursorProbeOpen,
+        (v) => toggleCursorProbe(v)
+      );
+      perfProbeRow = perfProbeCheckbox.closest('.control-label-row');
+      if (perfProbeRow) perfProbeRow.hidden = true;
 
       const actionRow = document.createElement('div');
       actionRow.className = 'drawer-action-row';
@@ -1343,13 +1669,19 @@ export async function createSimApp(config) {
 
       const recActRow = document.createElement('div');
       recActRow.className = 'drawer-action-row';
+      drawerCinemaBtn = document.createElement('button');
+      drawerCinemaBtn.type = 'button';
+      drawerCinemaBtn.id = 'btn-drawer-cinema-capture';
+      drawerCinemaBtn.className = 'drawer-action-btn is-full';
+      drawerCinemaBtn.textContent = `Cinema Capture ${MAX_PROGRESSIVE_SAMPLES}× PNG (Shift+P)`;
+      drawerCinemaBtn.addEventListener('click', () => handleAction('cinemaCapture'));
       drawerRecBtn = document.createElement('button');
       drawerRecBtn.type = 'button';
       drawerRecBtn.id = 'btn-drawer-record';
       drawerRecBtn.className = 'drawer-action-btn is-full';
       drawerRecBtn.textContent = 'Start Recording (V)';
       drawerRecBtn.addEventListener('click', () => handleAction('toggleRecording'));
-      recActRow.appendChild(drawerRecBtn);
+      recActRow.append(drawerCinemaBtn, drawerRecBtn);
       recBody.appendChild(recActRow);
 
       recStatusEl = document.createElement('p');
@@ -1446,12 +1778,44 @@ export async function createSimApp(config) {
     return null;
   }
 
+  if (typeof canvas.addEventListener === 'function') {
+    canvas.addEventListener(
+      'pointermove',
+      (ev) => {
+        if (!cursorProbeOpen || !renderer || contextLost) return;
+        const rect = canvas.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) return;
+        const nx = (ev.clientX - rect.left) / rect.width;
+        const ny = (ev.clientY - rect.top) / rect.height;
+        renderer.setCursorProbeTarget?.(nx, ny, true);
+        cursorProbeOverlay.setReticle(ev.clientX, ev.clientY, true);
+      },
+      { passive: true }
+    );
+    canvas.addEventListener(
+      'pointerleave',
+      () => {
+        if (!cursorProbeOpen || !renderer) return;
+        renderer.setCursorProbeTarget?.(0.5, 0.5, false);
+        cursorProbeOverlay.setReticle(0, 0, false);
+      },
+      { passive: true }
+    );
+  }
+
   window.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(e.target)) return;
 
     if (e.key === '?' || e.code === 'F1') {
       e.preventDefault();
       handleAction('toggleHelp');
+      return;
+    }
+
+    if (e.key === 'Escape' && cinemaCapture.active && !cinemaCapture.finalizing) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelCinemaCapture('Cinema Capture cancelled');
       return;
     }
 
@@ -1494,7 +1858,11 @@ export async function createSimApp(config) {
         break;
       case 'KeyP':
         e.preventDefault();
-        handleAction('screenshot');
+        if (e.shiftKey) {
+          handleAction('cinemaCapture');
+        } else {
+          handleAction('screenshot');
+        }
         break;
       case 'KeyR':
         e.preventDefault();
@@ -1521,6 +1889,12 @@ export async function createSimApp(config) {
       case 'KeyG':
         e.preventDefault();
         handleAction('toggleProfiler');
+        break;
+      case 'KeyX':
+        if (typeof renderer?.setCursorProbeEnabled === 'function') {
+          e.preventDefault();
+          handleAction('toggleCursorProbe');
+        }
         break;
       case 'BracketLeft':
         if (physicsTour?.isOpen()) {
@@ -1551,6 +1925,7 @@ export async function createSimApp(config) {
         reducedGlass,
         physicsTourOpen: Boolean(physicsTour?.isOpen()),
         helpOpen: Boolean(helpMenu?.isOpen()),
+        cursorProbeOpen,
         recording: cinemaRecorder.isRecording(),
         camera: camera ? camera.getState() : null,
       };
@@ -1707,6 +2082,7 @@ export async function createSimApp(config) {
       if (typeof hudVisible === 'boolean') {
         const isHidden = !hudVisible;
         profilerOverlay.setHudHidden(isHidden);
+        cursorProbeOverlay.setHudHidden(isHidden);
         if (isHidden) {
           helpMenu?.close({ returnFocus: false });
         }
@@ -1722,6 +2098,18 @@ export async function createSimApp(config) {
       return renderer?.getProfilerMetrics ? renderer.getProfilerMetrics() : null;
     },
 
+    toggleCursorProbe(visible) {
+      return toggleCursorProbe(visible);
+    },
+
+    setCursorProbeTarget(nx, ny, active = true) {
+      renderer?.setCursorProbeTarget?.(nx, ny, active);
+    },
+
+    getCursorProbeReading() {
+      return renderer?.getCursorProbeReading ? renderer.getCursorProbeReading() : null;
+    },
+
     renderNow() {
       if (!renderer || !camera) return;
       ctx.renderImmediate({ dt: 0, isMotion: false });
@@ -1733,6 +2121,24 @@ export async function createSimApp(config) {
         return Promise.reject(new Error('Renderer is currently unavailable.'));
       }
       return renderer.capturePNG(state, getCameraMatricesCompat(camera), simTime);
+    },
+
+    captureCinemaPNG(opts = {}) {
+      return startCinemaCapture(opts);
+    },
+
+    cancelCinemaCapture() {
+      return cancelCinemaCapture('Cinema Capture cancelled');
+    },
+
+    getCinemaCaptureState() {
+      return {
+        active: cinemaCapture.active,
+        finalizing: cinemaCapture.finalizing,
+        collectedSamples: cinemaCapture.collectedSamples,
+        targetSamples: cinemaCapture.targetSamples,
+        losslessF32: Boolean(renderer?.post?.cinemaAccumActive),
+      };
     },
 
     waitForSky() {
@@ -1752,6 +2158,10 @@ export async function createSimApp(config) {
         adapterInfo: renderer?.adapterInfo ? { ...renderer.adapterInfo } : null,
         canvasFormat: renderer?.canvasFormat || 'default',
         hdrFormat: renderer ? renderer.hdrFormat : 'Unavailable',
+        shaderF16: Boolean(renderer?.post?.shaderF16),
+        shaderF16Supported: Boolean(
+          renderer?.adapter?.features?.has?.('shader-f16') ?? renderer?.post?.shaderF16
+        ),
         volumeBaked: renderer ? Boolean(renderer.volumeBaked) : false,
         skyMapLoaded: renderer ? Boolean(renderer.skyMapLoaded) : false,
         skyDimensions: renderer?.skyDimensions ? [...renderer.skyDimensions] : [0, 0],
@@ -1768,6 +2178,8 @@ export async function createSimApp(config) {
         physicsTourOpen: Boolean(physicsTour?.isOpen()),
         helpOpen: Boolean(helpMenu?.isOpen()),
         recording: cinemaRecorder.isRecording(),
+        cinemaCapture: api.getCinemaCaptureState(),
+        cursorProbeOpen,
         profiler: renderer?.getProfilerMetrics ? renderer.getProfilerMetrics() : { enabled: profilerOpen },
         ...(audioEngine ? { audio: audioEngine.getState() } : {}),
         runtimeErrors: [...runtimeErrors],
@@ -1817,12 +2229,15 @@ export async function createSimApp(config) {
       return;
     }
 
-    const dt = Math.min(Math.max(rawDt, 0), 0.05);
+    const capturingCinema = cinemaCapture.active;
+    const dt = capturingCinema ? 0 : Math.min(Math.max(rawDt, 0), 0.05);
     let tickMeta = null;
-    if (typeof onTick === 'function') {
-      tickMeta = onTick(dt, ctx) || null;
-    } else if (!state.paused) {
-      simTime += dt;
+    if (!capturingCinema) {
+      if (typeof onTick === 'function') {
+        tickMeta = onTick(dt, ctx) || null;
+      } else if (!state.paused) {
+        simTime += dt;
+      }
     }
 
     if (typeof updateCamera === 'function') {
@@ -1830,8 +2245,21 @@ export async function createSimApp(config) {
     } else {
       camera.update(dt, { paused: state.paused, autoOrbit: state.autoOrbit });
     }
-    cinemaRecorder.tick(dt);
+    if (!capturingCinema) {
+      cinemaRecorder.tick(dt);
+    }
     const camData = getCameraMatricesCompat(camera);
+    renderer.post?.setCameraFrame?.(camData);
+    const isDraggingCanvas =
+      isPointerDragging ||
+      Boolean(camera && ((camera._pointers && camera._pointers.size > 0) || camera._dragMode));
+    if (
+      capturingCinema &&
+      !cinemaCapture.finalizing &&
+      (camData?.moved || isDraggingCanvas || Boolean(camera?._keys && camera._keys.size > 0))
+    ) {
+      cancelCinemaCapture('Cinema Capture cancelled (camera moved)');
+    }
     if (audioEngine) {
       const audioPayload = sonification?.getFramePayload?.(ctx, camData) || { state, camData };
       audioEngine.update(audioPayload);
@@ -1839,12 +2267,12 @@ export async function createSimApp(config) {
         audioStatusEl.textContent = audioEngine.getState().readout;
       }
     }
-    const isDraggingCanvas =
-      isPointerDragging ||
-      Boolean(camera && ((camera._pointers && camera._pointers.size > 0) || camera._dragMode));
     const baseScale = Number(state.resolutionScale) || 1.0;
     const effectiveResolutionScale =
-      interactiveDragScale && isDraggingCanvas && !cinemaRecorder.isRecording()
+      interactiveDragScale &&
+      isDraggingCanvas &&
+      !cinemaRecorder.isRecording() &&
+      !cinemaCapture.active
         ? Math.max(0.25, baseScale * 0.75)
         : baseScale;
 
@@ -1862,6 +2290,19 @@ export async function createSimApp(config) {
         ? renderFrame(renderer, state, camData, simTime, renderOpts, ctx)
         : renderer.render(state, camData, simTime, renderOpts)
     );
+
+    if (cinemaCapture.active && !cinemaCapture.finalizing) {
+      cinemaCapture.collectedSamples = Math.min(
+        cinemaCapture.targetSamples,
+        Number(renderer.sampleCount) || 0
+      );
+      syncCinemaCaptureUi();
+      if (cinemaCapture.collectedSamples >= cinemaCapture.targetSamples) {
+        cinemaCapture.finalizing = true;
+        syncCinemaCaptureUi();
+        void finalizeCinemaCapture();
+      }
+    }
 
     if (submitted) {
       lastSubmitTime = now;
@@ -1902,6 +2343,9 @@ export async function createSimApp(config) {
       ctx.pushTelemetry();
       if (profilerOpen && renderer?.getProfilerMetrics) {
         profilerOverlay.update(renderer.getProfilerMetrics());
+      }
+      if (cursorProbeOpen && renderer?.getCursorProbeReading) {
+        cursorProbeOverlay.update(renderer.getCursorProbeReading());
       }
     }
 

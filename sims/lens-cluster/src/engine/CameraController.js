@@ -38,6 +38,7 @@ export class LensClusterCamera {
    *   onUserInteract?: () => void,
    *   getDragMode?: () => number,
    *   onSourceDrag?: (dsx: number, dsy: number) => void,
+   *   onMassPlace?: (x: number, y: number, z: number) => void,
    * }} [callbacks]
    */
   constructor(canvas, initialCamera = {}, callbacks = {}) {
@@ -46,6 +47,7 @@ export class LensClusterCamera {
     this.onUserInteract = callbacks.onUserInteract || null;
     this.getDragMode = callbacks.getDragMode || null;
     this.onSourceDrag = callbacks.onSourceDrag || null;
+    this.onMassPlace = callbacks.onMassPlace || null;
 
     this._initialCam = { ...initialCamera };
 
@@ -227,8 +229,37 @@ export class LensClusterCamera {
         if (e.button === 2) {
           this._dragMode = 'roll';
         } else {
-          const isSourceMode = Boolean(this.getDragMode?.()) || e.shiftKey;
-          this._dragMode = isSourceMode ? 'source' : 'orbit';
+          const dm = Number(this.getDragMode?.()) | 0;
+          if (!e.shiftKey && dm === 2 && this.onMassPlace) {
+            this._dragMode = 'place';
+            const rect = this._rectCache.getRect();
+            const w = Math.max(rect.width || 1280, 1);
+            const h = Math.max(rect.height || 720, 1);
+            const px = Number.isFinite(e.offsetX) ? e.offsetX : w * 0.5;
+            const py = Number.isFinite(e.offsetY) ? e.offsetY : h * 0.5;
+            const ndcX = (px / w) * 2.0 - 1.0;
+            const ndcY = 1.0 - (py / h) * 2.0;
+            const aspect = w / h;
+            const tanHalfFov = Math.tan(0.5 * this.fov);
+            const b = this._basis;
+            const rdx = b[6] + b[0] * ndcX * aspect * tanHalfFov + b[3] * ndcY * tanHalfFov;
+            const rdy = b[7] + b[1] * ndcX * aspect * tanHalfFov + b[4] * ndcY * tanHalfFov;
+            const rdz = b[8] + b[2] * ndcX * aspect * tanHalfFov + b[5] * ndcY * tanHalfFov;
+            const rdLen = Math.max(Math.hypot(rdx, rdy, rdz), 1e-6);
+            const rd0 = rdx / rdLen;
+            const rd1 = rdy / rdLen;
+            const rd2 = rdz / rdLen;
+            const ro = this._pos;
+            const tImpact = -(ro[0] * rd0 + ro[1] * rd1 + ro[2] * rd2);
+            this.onMassPlace(
+              ro[0] + rd0 * tImpact,
+              ro[1] + rd1 * tImpact,
+              ro[2] + rd2 * tImpact
+            );
+          } else {
+            const isSourceMode = dm === 1 || e.shiftKey;
+            this._dragMode = isSourceMode ? 'source' : 'orbit';
+          }
         }
       } else if (this._pointers.size === 2) {
         this._dragMode = 'pinch';
@@ -276,6 +307,10 @@ export class LensClusterCamera {
         const dsy = vx * sinR + vy * cosR;
         this.onSourceDrag(dsx, dsy);
         this._markUserInteraction();
+        return;
+      }
+
+      if (this._dragMode === 'place') {
         return;
       }
 

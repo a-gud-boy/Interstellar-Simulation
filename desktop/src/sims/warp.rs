@@ -1,11 +1,9 @@
 use std::f32::consts::PI;
-use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::renderer::post::{PostFrameParams, PostTuning, run_fs_pass_timed};
-use crate::renderer::{SharedGpuAssets, SimBglKind};
-use crate::shaders;
+use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::{SharedGpuAssets, WarpPipelines};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
     SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
@@ -490,7 +488,7 @@ pub fn compute_warp_telemetry(metric_type: i32, big_r: f64, sigma: f64, vs: f64)
             }
         }
         ("Natário", 0.0, peak_t00)
-    } else {
+    } else if metric_type == 2 {
         let samples = [
             [big_r, 0.0, 0.0],
             [0.0, 0.0, big_r],
@@ -511,6 +509,13 @@ pub fn compute_warp_telemetry(metric_type: i32, big_r: f64, sigma: f64, vs: f64)
             }
         }
         ("Lentz", peak_y, peak_t00)
+    } else {
+        let wall = eval_shape(0.68 * big_r, 0.68 * big_r, sigma * 1.15);
+        (
+            "Twin",
+            vs * wall.df.abs() * 0.85,
+            -vs * vs * wall.df * wall.df * INV_32_PI * 0.72,
+        )
     };
 
     let g_forward = 1.0 + vs;
@@ -1191,6 +1196,9 @@ impl WarpCamera {
     }
 }
 
+const METRIC_GRID_SIZE: u32 = 96;
+const REDUCE_PARTIALS_COUNT: u64 = 216;
+
 pub struct WarpDriveSim {
     active_preset: Option<usize>,
 
@@ -1204,6 +1212,7 @@ pub struct WarpDriveSim {
     caustic_glow: f32,
     star_streaks: f32,
     flow_speed: f32,
+    energy_slice_overlay: i32,
 
     exposure: f32,
     bloom_intensity: f32,
@@ -1219,20 +1228,30 @@ pub struct WarpDriveSim {
     sim_time: f32,
 
     camera: WarpCamera,
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipelines: WarpPipelines,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+
+    bake_ubo: wgpu::Buffer,
+    vol_meta_ubo: wgpu::Buffer,
+    _shift_vol_tex: wgpu::Texture,
+    _energy_vol_tex: wgpu::Texture,
+    vol_bg: wgpu::BindGroup,
+    bake_bg: wgpu::BindGroup,
+    _reduce_partials_buf: wgpu::Buffer,
+    reduce_result_buf: wgpu::Buffer,
+    reduce_staging_buf: wgpu::Buffer,
+    reduce_bg: wgpu::BindGroup,
+    last_metric_sig: Option<[f32; 4]>,
+    last_slice_overlay: i32,
+    staging_copy_submitted: bool,
+    last_integral: [f32; 4],
 }
 
 impl WarpDriveSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[2]; // Default preset is 'superluminal' (index 2)
-        let pipeline = assets.get_or_create_sim_pipeline(
-            SimId::WarpDrive,
-            "warp",
-            SimBglKind::Standard,
-            shaders::WARP,
-        );
+        let pipelines = assets.get_or_create_warp_pipelines();
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("warp-ubo"),
             size: std::mem::size_of::<WarpUniforms>() as u64,
@@ -1240,6 +1259,126 @@ impl WarpDriveSim {
             mapped_at_creation: false,
         });
         let bind_group = assets.build_standard_bind_group("warp-bg", &ubo, None);
+
+        let bake_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("warp-bake-ubo"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vol_meta_ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("warp-vol-meta-ubo"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let make_vol = |label: &str| {
+            assets.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: METRIC_GRID_SIZE,
+                    height: METRIC_GRID_SIZE,
+                    depth_or_array_layers: METRIC_GRID_SIZE,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let shift_vol_tex = make_vol("warp-shift-vol-3d");
+        let shift_vol_view = shift_vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let energy_vol_tex = make_vol("warp-energy-vol-3d");
+        let energy_vol_view = energy_vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let reduce_partials_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("warp-reduce-partials"),
+            size: REDUCE_PARTIALS_COUNT * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let reduce_result_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("warp-reduce-result"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let reduce_staging_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("warp-reduce-staging"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let vol_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("warp-vol-bg"),
+            layout: &pipelines.vol_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: vol_meta_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shift_vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&energy_vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+                },
+            ],
+        });
+        let bake_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("warp-bake-bg"),
+            layout: &pipelines.bake_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bake_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shift_vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&energy_vol_view),
+                },
+            ],
+        });
+        let reduce_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("warp-reduce-bg"),
+            layout: &pipelines.reduce_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bake_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shift_vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&energy_vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: reduce_partials_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: reduce_result_buf.as_entire_binding(),
+                },
+            ],
+        });
 
         Self {
             active_preset: Some(2),
@@ -1253,6 +1392,7 @@ impl WarpDriveSim {
             caustic_glow: p.caustic_glow,
             star_streaks: p.star_streaks,
             flow_speed: p.flow_speed,
+            energy_slice_overlay: 0,
             exposure: p.exposure,
             bloom_intensity: p.bloom,
             anamorphic_intensity: p.anamorphic,
@@ -1265,10 +1405,45 @@ impl WarpDriveSim {
             auto_orbit: p.auto_orbit,
             sim_time: 0.0,
             camera: WarpCamera::from_preset(p),
-            pipeline,
+            pipelines,
             ubo,
             bind_group,
+            bake_ubo,
+            vol_meta_ubo,
+            _shift_vol_tex: shift_vol_tex,
+            _energy_vol_tex: energy_vol_tex,
+            vol_bg,
+            bake_bg,
+            _reduce_partials_buf: reduce_partials_buf,
+            reduce_result_buf,
+            reduce_staging_buf,
+            reduce_bg,
+            last_metric_sig: None,
+            last_slice_overlay: -1,
+            staging_copy_submitted: false,
+            last_integral: [0.0; 4],
         }
+    }
+
+    pub fn last_energy_integral(&self) -> [f32; 4] {
+        self.last_integral
+    }
+
+    pub fn poll_energy_integral(&mut self, assets: &SharedGpuAssets) -> [f32; 4] {
+        if self.staging_copy_submitted {
+            let slice = self.reduce_staging_buf.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = assets.device.poll(wgpu::PollType::wait_indefinitely());
+            if let Ok(view) = slice.get_mapped_range() {
+                let vals: &[f32] = bytemuck::cast_slice(&view);
+                if vals.len() >= 4 {
+                    self.last_integral.copy_from_slice(&vals[..4]);
+                }
+            }
+            self.reduce_staging_buf.unmap();
+            self.staging_copy_submitted = false;
+        }
+        self.last_integral
     }
 
     fn build_uniforms(
@@ -1342,6 +1517,16 @@ impl Simulation for WarpDriveSim {
         SimId::WarpDrive
     }
 
+    fn taa_camera_frame(&self) -> Option<TaaCameraFrame> {
+        Some(TaaCameraFrame::from_axes(
+            self.camera.basis.right,
+            self.camera.basis.up,
+            self.camera.basis.forward,
+            self.camera.pos,
+            self.camera.fov,
+        ))
+    }
+
     fn post_params(&self, camera_moved: bool, sim_time: f32) -> PostFrameParams {
         PostFrameParams {
             exposure: self.exposure,
@@ -1406,7 +1591,12 @@ impl Simulation for WarpDriveSim {
                         key: "metricType",
                         label: "Spacetime Metric",
                         kind: ControlKind::Segmented {
-                            options: &[(0, "Alcubierre"), (1, "Natário"), (2, "Lentz")],
+                            options: &[
+                                (0, "Alcubierre"),
+                                (1, "Natário"),
+                                (2, "Lentz"),
+                                (3, "Twin"),
+                            ],
                         },
                     },
                     ControlItem {
@@ -1501,6 +1691,13 @@ impl Simulation for WarpDriveSim {
                             max: 2.5,
                             step: 0.05,
                             hints: None,
+                        },
+                    },
+                    ControlItem {
+                        key: "energySliceOverlay",
+                        label: "3D T₀₀ Slice",
+                        kind: ControlKind::Segmented {
+                            options: &[(0, "Off"), (1, "Equatorial T₀₀")],
                         },
                     },
                 ],
@@ -1635,6 +1832,7 @@ impl Simulation for WarpDriveSim {
         match key {
             "metricType" => self.metric_type,
             "cameraMode" => self.camera_mode,
+            "energySliceOverlay" => self.energy_slice_overlay,
             "skyMode" => self.sky_mode,
             "quality" => self.quality,
             "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
@@ -1645,13 +1843,16 @@ impl Simulation for WarpDriveSim {
     fn set_i32(&mut self, key: &str, val: i32) -> bool {
         match key {
             "metricType" => {
-                self.metric_type = val;
+                self.metric_type = val.clamp(0, 3);
                 self.active_preset = None;
             }
             "cameraMode" => {
                 self.camera_mode = if val == 1 { 1 } else { 0 };
                 self.camera.set_mode(self.camera_mode);
                 self.active_preset = None;
+            }
+            "energySliceOverlay" => {
+                self.energy_slice_overlay = if val != 0 { 1 } else { 0 };
             }
             "skyMode" => self.sky_mode = val,
             "quality" => self.quality = val,
@@ -1741,10 +1942,29 @@ impl Simulation for WarpDriveSim {
         } else {
             "None".to_string()
         };
-        let t00_str = if tel.peak_energy_density.abs() < 1e-12 {
+        let peak_t00 = if self.last_integral[2] > 1e-6 {
+            if self.last_integral[0] < -self.last_integral[1] {
+                -(self.last_integral[2] as f64)
+            } else {
+                self.last_integral[2] as f64
+            }
+        } else {
+            tel.peak_energy_density
+        };
+        let t00_str = if peak_t00.abs() < 1e-12 {
             "0.00e+0".to_string()
         } else {
-            format!("{:.2e}", tel.peak_energy_density)
+            format!("{:.2e}", peak_t00)
+        };
+        let int_str = if self.last_integral[0].abs() > 1e-4 {
+            format!(" · ∫T₀₀⁻ {:.1}", self.last_integral[0])
+        } else {
+            String::new()
+        };
+        let haz_str = if self.last_integral[3] > 1e-3 {
+            format!(" · Blueshift {:.2}", self.last_integral[3])
+        } else {
+            String::new()
         };
 
         HudMetadata {
@@ -1753,7 +1973,10 @@ impl Simulation for WarpDriveSim {
             secondary_badge,
             secondary_badge_warm: false,
             drawer_title: "WARP PHYSICS & OPTICS",
-            drawer_subtitle: format!("{} · T00 {}", tel.metric_label, t00_str),
+            drawer_subtitle: format!(
+                "{} · T00 {}{}{}",
+                tel.metric_label, t00_str, int_str, haz_str
+            ),
             hint_text: "Drag to orbit/look · Scroll to zoom · T Bridge/Chase · Space Still · H HUD",
             telemetry: [
                 TelemetryCell {
@@ -1820,6 +2043,10 @@ impl Simulation for WarpDriveSim {
         self.bind_group = assets.build_standard_bind_group("warp-bg", &self.ubo, None);
     }
 
+    fn supports_cursor_probe(&self) -> bool {
+        true
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1833,18 +2060,100 @@ impl Simulation for WarpDriveSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        let _ = self.poll_energy_integral(assets);
+
+        let r = self.bubble_radius.max(0.5);
+        let sigma = self.wall_thickness.max(0.3);
+        let v_s = self.warp_velocity.max(0.0);
+        let metric_f = (self.metric_type.clamp(0, 3)) as f32;
+        let metric_sig = [metric_f, r, sigma, v_s];
+        let metric_changed = self
+            .last_metric_sig
+            .is_none_or(|prev| (0..4).any(|k| (prev[k] - metric_sig[k]).abs() > 1e-5));
+        let extent = (r * 1.9 + 4.0 / sigma.max(0.35)).max(6.6);
+        let slice_on = if self.energy_slice_overlay != 0 { 1 } else { 0 };
+
+        if metric_changed || slice_on != self.last_slice_overlay {
+            let meta: [f32; 8] = [
+                extent,
+                r,
+                sigma,
+                v_s,
+                slice_on as f32,
+                metric_f,
+                METRIC_GRID_SIZE as f32,
+                0.0,
+            ];
+            assets
+                .queue
+                .write_buffer(&self.vol_meta_ubo, 0, bytemuck::cast_slice(&meta));
+            self.last_slice_overlay = slice_on;
+        }
+
+        if metric_changed {
+            let bake_u: [f32; 8] = [extent, r, sigma, v_s, METRIC_GRID_SIZE as f32, metric_f, 0.0, 0.0];
+            assets
+                .queue
+                .write_buffer(&self.bake_ubo, 0, bytemuck::cast_slice(&bake_u));
+            self.last_metric_sig = Some(metric_sig);
+
+            {
+                let mut bp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("warp-metric-bake"),
+                    timestamp_writes: None,
+                });
+                bp.set_pipeline(&self.pipelines.bake_pipeline);
+                bp.set_bind_group(0, &self.bake_bg, &[]);
+                let wg = METRIC_GRID_SIZE / 4;
+                bp.dispatch_workgroups(wg, wg, wg);
+            }
+            {
+                let mut rp1 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("warp-energy-reduce-tiles"),
+                    timestamp_writes: None,
+                });
+                rp1.set_pipeline(&self.pipelines.reduce_tiles_pipeline);
+                rp1.set_bind_group(0, &self.reduce_bg, &[]);
+                rp1.dispatch_workgroups(6, 6, 6);
+            }
+            {
+                let mut rp2 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("warp-energy-reduce-final"),
+                    timestamp_writes: None,
+                });
+                rp2.set_pipeline(&self.pipelines.reduce_final_pipeline);
+                rp2.set_bind_group(0, &self.reduce_bg, &[]);
+                rp2.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&self.reduce_result_buf, 0, &self.reduce_staging_buf, 0, 16);
+            self.staging_copy_submitted = true;
+        }
+
         let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        run_fs_pass_timed(
-            encoder,
-            "warp-raytrace",
-            scene_view,
-            &self.pipeline,
-            &self.bind_group,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("warp-raytrace"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
             timestamp_writes,
-        );
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipelines.render_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &self.vol_bg, &[]);
+        pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 

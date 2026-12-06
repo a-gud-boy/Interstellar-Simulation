@@ -19,6 +19,7 @@ export const DEFAULT_STATE = Object.freeze({
   causticGlow: 1.35,
   starStreaks: 1.25,
   flowSpeed: 1.15,
+  energySliceOverlay: 0,
 
   // Optics, sky & render quality
   exposure: 1.05,

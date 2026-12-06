@@ -109,6 +109,16 @@ const CONTROL_SECTIONS = [
         step: 0.05,
         format: (v) => v.toFixed(2),
       },
+      {
+        type: 'select',
+        key: 'polarizationMode',
+        label: 'Synchrotron Polarization (EHT)',
+        options: [
+          { value: 0, label: 'Off (Thermal Continuum)' },
+          { value: 1, label: 'B-Field Ticks Overlay' },
+          { value: 2, label: 'Stokes EVPA + B-Ticks' },
+        ],
+      },
     ],
   },
   {

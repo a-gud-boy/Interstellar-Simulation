@@ -1,19 +1,3 @@
-struct VSOut {
-  @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
-  // Single oversized triangle covering NDC [-1, 1]^2 with uv in [0, 1]^2 (top-left origin)
-  let x = f32((vid & 1u) << 2u) - 1.0;
-  let y = f32((vid & 2u) << 1u) - 1.0;
-  var out: VSOut;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
-  return out;
-}
-
 struct BlackholeUniforms {
   resolution_time_frame : vec4f, // x=res.x, y=res.y, z=time, w=f32(frameIndex)
   jitter_fov_spin       : vec4f, // x=jitterX, y=jitterY, z=fovY, w=spin
@@ -23,7 +7,7 @@ struct BlackholeUniforms {
   camForward_diskDens   : vec4f, // xyz=camBasis[2], w=diskDensity
   diskParams            : vec4f, // x=diskThickness, y=diskOuterRadius, z=turbulence, w=orbitSpeed
   jet_skyParams         : vec4f, // x=jetIntensity, y=skyIntensity, z=skyRotation.x, w=skyRotation.y
-  modes_pad             : vec4i, // x=frameIndex, y=skyMode, z=quality, w=0
+  modes_pad             : vec4i, // x=frameIndex, y=skyMode, z=quality, w=polarizationMode (0=Off,1=Ticks,2=Stokes+Ticks)
   zamoE0                : vec4f, // CPU-precomputed ZAMO timelike basis vector e0
   zamoE1                : vec4f, // CPU-precomputed ZAMO right basis vector e1
   zamoE2                : vec4f, // CPU-precomputed ZAMO up basis vector e2
@@ -45,6 +29,23 @@ struct BlackholeUniforms {
 @group(0) @binding(6) var uBlackbodyLut: texture_2d<f32>;
 @group(0) @binding(7) var sLut: sampler;
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
+
+struct CursorProbeData {
+  metrics0  : vec4f, // x=redshift g, y=impact b (M), z=plasma T_local (K), w=optical depth tau
+  metrics1  : vec4f, // x=r_min (M), y=deflection (deg), z=observed T_obs (K), w=r_hit (M)
+  world_hit  : vec4f, // xyz=world hit pos, w=hitCode (0=sky, 1=disk, 2=horizon, 3=jet)
+  probe_meta : vec4f, // x=pixelX, y=pixelY, z=valid, w=frameIndex
+};
+
+@group(1) @binding(0) var<uniform> uProbeReq: vec4f;
+@group(1) @binding(1) var<storage, read_write> uProbeOut: CursorProbeData;
+
+@group(2) @binding(0) var uSceneOut: texture_storage_2d<rgba16float, write>;
+@group(2) @binding(1) var<storage, read> uTileWorklist: array<u32>;
+@group(2) @binding(2) var uMriDiskVol: texture_3d<f32>;
+@group(2) @binding(3) var sMriDisk: sampler;
+
+var<workgroup> sQuadDir : array<vec4f, 64>; // xyz = rotSkyDir, w = escFlag
 
 const PI       : f32 = 3.14159265359;
 const TAU      : f32 = 6.28318530718;
@@ -351,6 +352,9 @@ fn sampleDiskPlasmaNoise(
 struct DiskSample {
   emission   : vec3f,
   extinction : f32,
+  tempLocal  : f32,
+  tempObs    : f32,
+  magField   : vec2f, // x=B_phi, y=B_r from sheared 3D MRI disk volume
 };
 
 fn evalDiskVolume(
@@ -369,6 +373,9 @@ fn evalDiskVolume(
   var outDisk: DiskSample;
   outDisk.emission = vec3f(0.0);
   outDisk.extinction = 0.0;
+  outDisk.tempLocal = 0.0;
+  outDisk.tempObs = 0.0;
+  outDisk.magField = vec2f(0.85, 0.20);
 
   if (r <= rPlus * 1.03 || r >= rOuter * 1.07) {
     return outDisk;
@@ -385,6 +392,13 @@ fn evalDiskVolume(
   let phi = atan2(pos.z, pos.x);
   let log2R = log2(max(r, 0.6));
   let logR = log2R * 0.69314718056;
+
+  // Persistent compute-evolved 3D sheared MRI volume lookup (cylindrical sqrt-r, yNorm, phi)
+  let rMinSim = rPlus * 1.04;
+  let rFrac = clamp((r - rMinSim) / max(rOuter - rMinSim, 1.0), 0.0, 1.0);
+  let mriUvw = vec3f(sqrt(rFrac), clamp(yNorm * 0.5 + 0.5, 0.01, 0.99), fract(phi * INV_TAU));
+  let mri = textureSampleLevel(uMriDiskVol, sMriDisk, mriUvw, 0.0);
+  outDisk.magField = mri.ba;
 
   let n = sampleDiskPlasmaNoise(r, logR, log2R, phi, yNorm, a, lowDetail || absYNorm > 1.32);
   let turb = clamp(u.diskParams.z, 0.0, 2.2);
@@ -444,7 +458,8 @@ fn evalDiskVolume(
   let hotThread = ht * ht * sqrt(ht);
   let mriFilaments = mix(0.68, 0.18 + 1.15 * ridgeSharp + 0.62 * microSharp + 0.85 * hotThread, clamp(turb, 0.0, 1.65));
   let eddyBoost = mix(1.0, 0.64 + 0.82 * n.z, clamp(turb * 0.80, 0.0, 1.2));
-  let plasmaStructure = concentricLanes * mriFilaments * eddyBoost;
+  let mriShearGain = mix(1.0, clamp(mri.r, 0.28, 2.15), 0.42);
+  let plasmaStructure = concentricLanes * mriFilaments * eddyBoost * mriShearGain;
 
   let riftSignal = n.x * 0.50 + n.y * 0.35 + n.z * 0.15;
   let riftMask = smoothstep(0.24, 0.74, riftSignal);
@@ -462,7 +477,8 @@ fn evalDiskVolume(
   let tempRadial = exp2(-tempExp * max(log2R - log2RPeak, -0.94341647));
   let plungeCool = mix(0.76, 1.0, mainInner);
   let filamentHeat = clamp(ridgeSharp * 0.46 + microSharp * 0.24 + laneFine * 0.22 + hotThread * 0.42, 0.0, 1.0);
-  let T_local = u.camUp_diskTemp.w * tempRadial * plungeCool * mix(0.72, 1.34, filamentHeat);
+  let mriHeatGain = mix(1.0, clamp(mri.g, 0.72, 1.65), 0.28);
+  let T_local = u.camUp_diskTemp.w * tempRadial * plungeCool * mix(0.72, 1.34, filamentHeat) * mriHeatGain;
 
   let T_obs = clamp(T_local * gColor, T_MIN, T_MAX);
   let bbColor = sampleBlackbody(T_obs);
@@ -487,6 +503,8 @@ fn evalDiskVolume(
 
   let extPeakComp = u.optConsts.y;
   outDisk.extinction = (coolDustExt * 1.45 + plasmaSelfExt * 0.40) * diskDensity * heightComp * extPeakComp * camDistFade * slabWindow;
+  outDisk.tempLocal = T_local;
+  outDisk.tempObs = T_obs;
   return outDisk;
 }
 
@@ -603,73 +621,48 @@ fn evalMicroStarLayer(dir: vec3f, scale: f32, densityThresh: f32, boost: f32, pi
   return col * (core * lum);
 }
 
-fn sampleSkyBackground(rawDir: vec3f, escaped: bool, edgeMask: f32) -> vec3f {
-  let dir = normalize(rotateSkyDir(rawDir));
-
-  // Wrap-safe & pole-safe equirectangular coordinates (MUST run in uniform control flow!)
-  let u1 = atan2(dir.z, dir.x) * INV_TAU + 0.5;
-  let v  = acos(clamp(dir.y, -1.0, 1.0)) * INV_PI;
-  let uv1 = vec2f(u1, v);
-  let uv2 = vec2f(fract(u1 + 0.5), v);
-
-  let dx1 = dpdx(uv1);
-  let dy1 = dpdy(uv1);
-  let dx2 = dpdx(uv2);
-  let dy2 = dpdy(uv2);
-
-  var dUVdx = vec2f(select(dx2.x, dx1.x, abs(dx1.x) < abs(dx2.x)), dx1.y);
-  var dUVdy = vec2f(select(dy2.x, dy1.x, abs(dy1.x) < abs(dy2.x)), dy1.y);
-
-  if (edgeMask > 0.01) {
-    dUVdx = vec2f(1.0 / 4096.0, 0.0);
-    dUVdy = vec2f(0.0, 1.0 / 2048.0);
-  } else {
-    dUVdx = clamp(dUVdx, vec2f(-0.045), vec2f(0.045));
-    dUVdy = clamp(dUVdy, vec2f(-0.045), vec2f(0.045));
-  }
-
-  var dirFw = length(fwidth(dir));
-  if (edgeMask > 0.01) {
-    dirFw = 0.0012;
-  }
-
-  if (!escaped) {
-    return vec3f(0.0);
-  }
-
-  let sampleUv = vec2f(uv1.x, clamp(uv1.y, 0.005, 0.995));
-  let skyMode = u.modes_pad.y;
-  var mapSrgb: vec3f;
-  // Uniform branch on u.modes_pad.y ensures only the active 4K/2K sky map is fetched
-  if (skyMode == 2) {
-    mapSrgb = textureSampleGrad(uProcSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
-  } else {
-    mapSrgb = textureSampleGrad(uSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
-  }
-  var skyLin = pow(max(mapSrgb, vec3f(0.0)), vec3f(2.2));
-
-  let brightCores = max(skyLin - vec3f(0.32), vec3f(0.0));
-  skyLin += brightCores * brightCores * 2.4;
-
-  if (skyMode == 0 || skyMode == 2) {
-    let starGain = select(0.95, 0.55, skyMode == 0);
-    let microStars = evalMicroStarLayer(dir, 105.0, 0.915, 0.95 * starGain, dirFw)
-                   + evalMicroStarLayer(dir, 225.0, 0.885, 0.42 * starGain, dirFw);
-    skyLin += microStars;
-  }
-
-  return skyLin * max(u.jet_skyParams.y, 0.0);
+fn equirectUv(dir: vec3f) -> vec2f {
+  return vec2f(
+    atan2(dir.z, dir.x) * INV_TAU + 0.5,
+    acos(clamp(dir.y, -1.0, 1.0)) * INV_PI
+  );
 }
+
+fn equirectDiff(d1: vec3f, d0: vec3f) -> vec2f {
+  let uv1 = equirectUv(d1);
+  let uv0 = equirectUv(d0);
+  var du = uv1.x - uv0.x;
+  if (du > 0.5) {
+    du -= 1.0;
+  } else if (du < -0.5) {
+    du += 1.0;
+  }
+  return vec2f(du, uv1.y - uv0.y);
+}
+
+struct BhTraceResult {
+  radiance      : vec3f,
+  transmittance : f32,
+  rotSkyDir     : vec3f,
+  escaped       : bool,
+  curvHint      : f32,
+  stokesQ       : f32,
+  stokesU       : f32,
+  stokesI       : f32,
+};
 
 // ============================================================================
 // 6. MAIN RELATIVISTIC GEODESIC RAY-MARCHER & RADIATIVE TRANSFER
 // ============================================================================
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4f {
-  let res = max(u.resolution_time_frame.xy, vec2f(1.0));
-  // WebGPU pos.xy has Y=0 at top, Y=res.y at bottom; flip Y and jitter.y so +Y matches WebGL up
-  let pixelCoord = in.pos.xy + vec2f(u.jitter_fov_spin.x, -u.jitter_fov_spin.y);
+fn traceBlackholeGeodesic(
+  pixelCoord: vec2f,
+  probePx: vec2u,
+  res: vec2f,
+  bnCoord: vec2i,
+  jitterShift: f32,
+  writeProbe: bool
+) -> BhTraceResult {
   let ndc = vec2f(
     (pixelCoord.x / res.x) * 2.0 - 1.0,
     1.0 - (pixelCoord.y / res.y) * 2.0
@@ -694,10 +687,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var p  = pUp.yzw + twoHL * u.camKS_l_2H.xyz;
   var pos = u.camPos_relMode.xyz;
 
-  let bnCoord = vec2i(in.pos.xy) & vec2i(127);
   let bnRaw = textureLoad(uBlueNoise, bnCoord, 0);
   let fIdx = f32(u.modes_pad.x & 1023);
-  let bn = fract(bnRaw + fIdx * vec4f(0.75487766, 0.56984029, 0.43015971, 0.61803399));
+  let bn = fract(bnRaw + (fIdx + jitterShift * 17.0) * vec4f(0.75487766, 0.56984029, 0.43015971, 0.61803399));
 
   let quality = u.modes_pad.z;
   var maxSteps : i32 = 240;
@@ -715,6 +707,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let maxDiskSlabY = u.rayConsts.z;
   let hasDisk = (u.camForward_diskDens.w > 0.001);
   let hasJet  = (u.jet_skyParams.x > 0.001);
+  let trackPol = (u.modes_pad.w > 0);
   let lowDetailBase = (quality <= 0);
   let rel = clamp(u.camPos_relMode.w, 0.0, 1.0);
   let log2RPeak = log2(max(u.rayConsts.w, 1e-4));
@@ -725,6 +718,28 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var captured = false;
   var escaped  = false;
   var finalVel = localRay;
+  var rayRMin  = evalKerrR(pos, a2);
+  var accumTau : f32 = 0.0;
+  var accumQ   : f32 = 0.0;
+  var accumU   : f32 = 0.0;
+  var accumI   : f32 = 0.0;
+
+  let isProbePixel = writeProbe && (uProbeReq.z > 0.5)
+    && (abs(f32(probePx.x) - floor(uProbeReq.x)) < 0.5)
+    && (abs(f32(probePx.y) - floor(uProbeReq.y)) < 0.5);
+  var probeImpactB : f32 = 0.0;
+  var probeTau : f32 = 0.0;
+  var probeDiskWeight : f32 = 0.0;
+  var probeDiskG : f32 = 0.0;
+  var probeDiskTLocal : f32 = 0.0;
+  var probeDiskTObs : f32 = 0.0;
+  var probeDiskR : f32 = 0.0;
+  var probeDiskPos : vec3f = vec3f(0.0);
+  var probeJetWeight : f32 = 0.0;
+  var probeJetPos : vec3f = vec3f(0.0);
+  if (isProbePixel) {
+    probeImpactB = length(cross(pos, p)) / max(abs(pt), 1e-5);
+  }
 
   for (var step: i32 = 0; step < 360; step++) {
     if (step >= maxSteps) { break; }
@@ -732,6 +747,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let k1 = evalGeodesicRHS(pos, p, pt, a, a2, lensing);
     let r = k1.r;
     finalVel = k1.dpos;
+    rayRMin = min(rayRMin, r);
 
     if (r <= captureR) {
       captured = true;
@@ -867,7 +883,39 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
                   emit * ((1.0 - stepT) / max(ext, 1e-5)),
                   tau > 1e-4
                 );
+                let lumStep = transmittance * dot(stepRad, vec3f(0.2126, 0.7152, 0.0722));
                 radiance += transmittance * stepRad;
+                accumTau += tau;
+
+                if (trackPol && lumStep > 1e-6) {
+                  let rhoDisk = max(length(sPos.xz), 0.15);
+                  let phiHat = vec3f(sPos.z / rhoDisk, 0.0, -sPos.x / rhoDisk);
+                  let rHat = vec3f(sPos.x / rhoDisk, 0.0, sPos.z / rhoDisk);
+                  let bWorld = phiHat * dsamp.magField.x + rHat * dsamp.magField.y;
+                  let bx = dot(bWorld, u.camRight_lensing.xyz);
+                  let by = dot(bWorld, u.camUp_diskTemp.xyz);
+                  // Synchrotron EVPA E is perpendicular to projected B + Kerr spin frame-dragging twist
+                  let evpaX = -by;
+                  let evpaY = bx;
+                  let spinTwist = -0.38 * a / max(sR, rPlus * 1.02);
+                  let chi = atan2(evpaY, evpaX) + spinTwist;
+                  let polFrac = clamp(length(dsamp.magField) * 0.55, 0.1, 0.72);
+                  accumQ += lumStep * polFrac * cos(2.0 * chi);
+                  accumU += lumStep * polFrac * sin(2.0 * chi);
+                  accumI += lumStep;
+                }
+
+                if (isProbePixel) {
+                  probeTau += tau;
+                  if (lumStep > 1e-7) {
+                    probeDiskWeight += lumStep;
+                    probeDiskG += lumStep * gSeg;
+                    probeDiskTLocal += lumStep * dsamp.tempLocal;
+                    probeDiskTObs += lumStep * dsamp.tempObs;
+                    probeDiskR += lumStep * sR;
+                    probeDiskPos += lumStep * sPos;
+                  }
+                }
                 transmittance *= stepT;
                 if (transmittance < 0.008) { break; }
               }
@@ -882,6 +930,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       let jPos = mix(pos, posNext, jFrac);
       let jetEmit = evalPolarJet(jPos, k1.dpos, rPlus, a, camDistFade);
       radiance += transmittance * jetEmit * segLen;
+      if (isProbePixel) {
+        let wJet = transmittance * dot(jetEmit * segLen, vec3f(0.2126, 0.7152, 0.0722));
+        if (wJet > 1e-7) {
+          probeJetWeight += wJet;
+          probeJetPos += wJet * jPos;
+        }
+      }
     }
 
     pos = posNext;
@@ -902,15 +957,224 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     }
   }
 
-  let escFlag = select(0.0, 1.0, escaped && !captured && transmittance > 0.008);
-  let edgeMask = fwidth(escFlag);
+  let escBool = escaped && !captured && transmittance > 0.008;
   let safeSkyDir = select(localRay, normalize(finalVel), dot(finalVel, finalVel) > 1e-10);
-  let skyColor = sampleSkyBackground(safeSkyDir, escFlag > 0.5, edgeMask);
+  let rotSkyDir = normalize(rotateSkyDir(safeSkyDir));
 
-  if (escFlag > 0.5) {
-    radiance += transmittance * skyColor;
+  let initWorldDir = normalize(
+    localRay.x * u.camRight_lensing.xyz +
+    localRay.y * u.camUp_diskTemp.xyz +
+    localRay.z * u.camForward_diskDens.xyz
+  );
+  let bendAngle = acos(clamp(dot(initWorldDir, safeSkyDir), -1.0, 1.0));
+  let photonProx = exp(-pow(max(rayRMin - rPlus * 1.05, 0.0) / max(0.85 * rPlus, 0.35), 2.0));
+  let bendHint = smoothstep(0.22, 1.15, bendAngle);
+  let curvHint = clamp(max(photonProx * 0.92, bendHint * (0.55 + 0.45 * clamp(accumTau, 0.0, 1.0))), 0.0, 1.0);
+
+  if (isProbePixel) {
+    var hitCode : f32 = 0.0;
+    var hitPos : vec3f = pos;
+    var outG : f32 = 1.0;
+    var outTLocal : f32 = 0.0;
+    var outTObs : f32 = 0.0;
+    var outRHit : f32 = length(pos);
+
+    if ((captured || !escBool) && probeTau < 0.25) {
+      hitCode = 2.0;
+      outG = 0.0;
+      outRHit = evalKerrR(pos, a2);
+    } else if (probeDiskWeight > 1e-4) {
+      hitCode = 1.0;
+      let invW = 1.0 / probeDiskWeight;
+      outG = probeDiskG * invW;
+      outTLocal = probeDiskTLocal * invW;
+      outTObs = probeDiskTObs * invW;
+      outRHit = probeDiskR * invW;
+      hitPos = probeDiskPos * invW;
+    } else if (probeJetWeight > 1e-4) {
+      hitCode = 3.0;
+      hitPos = probeJetPos / probeJetWeight;
+      outRHit = length(hitPos);
+    }
+
+    let deflectionDeg = degrees(bendAngle);
+    uProbeOut.metrics0 = vec4f(outG, probeImpactB, outTLocal, probeTau);
+    uProbeOut.metrics1 = vec4f(rayRMin, deflectionDeg, outTObs, outRHit);
+    uProbeOut.world_hit = vec4f(hitPos, hitCode);
+    uProbeOut.probe_meta = vec4f(f32(probePx.x), f32(probePx.y), 1.0, uProbeReq.w);
   }
 
-  radiance = clamp(sanitizeVec3Zero(radiance), vec3f(0.0), vec3f(28.0));
-  return vec4f(radiance, 1.0);
+  var tr: BhTraceResult;
+  tr.radiance = radiance;
+  tr.transmittance = transmittance;
+  tr.rotSkyDir = rotSkyDir;
+  tr.escaped = escBool;
+  tr.curvHint = curvHint;
+  tr.stokesQ = accumQ;
+  tr.stokesU = accumU;
+  tr.stokesI = accumI;
+  return tr;
+}
+
+fn shadeBlackholeSky(
+  tr: BhTraceResult,
+  px: vec2f,
+  dirX0: vec3f,
+  dirX1: vec3f,
+  dirY0: vec3f,
+  dirY1: vec3f,
+  edgeMask: f32,
+  gradScale: f32
+) -> vec3f {
+  var dUVdx = equirectDiff(dirX1, dirX0) * gradScale;
+  var dUVdy = equirectDiff(dirY1, dirY0) * gradScale;
+  var dirFw = length(abs(dirX1 - dirX0) + abs(dirY1 - dirY0)) * gradScale;
+
+  if (edgeMask > 0.01) {
+    dUVdx = vec2f(1.0 / 4096.0, 0.0) * gradScale;
+    dUVdy = vec2f(0.0, 1.0 / 2048.0) * gradScale;
+    dirFw = 0.0012 * gradScale;
+  } else {
+    dUVdx = clamp(dUVdx, vec2f(-0.045), vec2f(0.045));
+    dUVdy = clamp(dUVdy, vec2f(-0.045), vec2f(0.045));
+  }
+
+  let uv1 = equirectUv(tr.rotSkyDir);
+  let sampleUv = vec2f(uv1.x, clamp(uv1.y, 0.005, 0.995));
+  let skyMode = u.modes_pad.y;
+
+  var total = tr.radiance;
+  if (tr.escaped) {
+    var mapSrgb: vec3f;
+    if (skyMode == 2) {
+      mapSrgb = textureSampleGrad(uProcSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
+    } else {
+      mapSrgb = textureSampleGrad(uSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
+    }
+    var skyLin = pow(max(mapSrgb, vec3f(0.0)), vec3f(2.2));
+    let brightCores = max(skyLin - vec3f(0.32), vec3f(0.0));
+    skyLin += brightCores * brightCores * 2.4;
+
+    if (skyMode == 0 || skyMode == 2) {
+      let starGain = select(0.95, 0.55, skyMode == 0);
+      let microStars = evalMicroStarLayer(tr.rotSkyDir, 105.0, 0.915, 0.95 * starGain, dirFw)
+                     + evalMicroStarLayer(tr.rotSkyDir, 225.0, 0.885, 0.42 * starGain, dirFw);
+      skyLin += microStars;
+    }
+    total += tr.transmittance * skyLin * max(u.jet_skyParams.y, 0.0);
+  }
+
+  let polMode = u.modes_pad.w;
+  if (polMode > 0 && tr.stokesI > 0.035) {
+    let chi = 0.5 * atan2(tr.stokesU, tr.stokesQ);
+    let polDeg = clamp(sqrt(tr.stokesQ * tr.stokesQ + tr.stokesU * tr.stokesU) / tr.stokesI, 0.0, 1.0);
+    if (polMode >= 2) {
+      let evpaHue = 0.5 + 0.5 * vec3f(cos(2.0 * chi), cos(2.0 * chi - 2.094395), cos(2.0 * chi + 2.094395));
+      total = mix(total, evpaHue * max(dot(total, vec3f(0.3333)), 0.35) * 1.45, 0.38 * smoothstep(0.04, 0.25, polDeg));
+    }
+    // EHT-style magnetic-field ticks (B_perp is orthogonal to synchrotron EVPA)
+    let cellSz : f32 = 24.0;
+    let localP = (px - floor(px / cellSz) * cellSz) - vec2f(0.5 * cellSz);
+    let bDir = vec2f(-sin(chi), cos(chi));
+    let along = abs(dot(localP, bDir));
+    let perp = abs(localP.x * bDir.y - localP.y * bDir.x);
+    let tickMask = (1.0 - smoothstep(0.7, 1.5, perp)) * (1.0 - smoothstep(6.5, 8.5, along)) * smoothstep(0.03, 0.20, polDeg);
+    let tickCol = mix(vec3f(0.25, 0.82, 1.0), vec3f(1.0, 0.72, 0.24), clamp(0.5 + 0.5 * cos(2.0 * chi), 0.0, 1.0));
+    total += tickCol * (tickMask * 1.25);
+  }
+
+  return clamp(sanitizeVec3Zero(total), vec3f(0.0), vec3f(28.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_primary(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
+  let w = max(u32(u.resolution_time_frame.x), 1u);
+  let h = max(u32(u.resolution_time_frame.y), 1u);
+  let res = vec2f(f32(w), f32(h));
+  let inBounds = gid.x < w && gid.y < h;
+  let clamped = min(gid.xy, vec2u(w - 1u, h - 1u));
+  let pixelCoord = vec2f(clamped) + vec2f(0.5) + vec2f(u.jitter_fov_spin.x, -u.jitter_fov_spin.y);
+  let bnCoord = vec2i(clamped) & vec2i(127);
+
+  let tr = traceBlackholeGeodesic(pixelCoord, clamped, res, bnCoord, 0.0, inBounds);
+
+  let lIdx = lid.y * 8u + lid.x;
+  let escF = select(0.0, 1.0, tr.escaped);
+  sQuadDir[lIdx] = vec4f(tr.rotSkyDir, escF);
+  workgroupBarrier();
+
+  let qx0 = lid.x & 6u;
+  let qy0 = lid.y & 6u;
+  let qxA = sQuadDir[lid.y * 8u + qx0];
+  let qxB = sQuadDir[lid.y * 8u + qx0 + 1u];
+  let qyA = sQuadDir[qy0 * 8u + lid.x];
+  let qyB = sQuadDir[(qy0 + 1u) * 8u + lid.x];
+  let sideEdge = abs(qxB.w - qxA.w) + abs(qyB.w - qyA.w) + select(1.0, 0.0, tr.escaped);
+
+  let finalRgb = shadeBlackholeSky(tr, vec2f(clamped) + vec2f(0.5), qxA.xyz, qxB.xyz, qyA.xyz, qyB.xyz, sideEdge, 1.0);
+  let curvOut = clamp(max(tr.curvHint, clamp(sideEdge, 0.0, 1.0)), 0.0, 1.0);
+
+  if (inBounds) {
+    textureStore(uSceneOut, vec2i(gid.xy), vec4f(finalRgb, curvOut));
+  }
+}
+
+const RGSS_OFFSETS = array<vec2f, 4>(
+  vec2f(-0.125, -0.375),
+  vec2f( 0.375, -0.125),
+  vec2f(-0.375,  0.125),
+  vec2f( 0.125,  0.375)
+);
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_refine(
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
+  if (wid.x >= arrayLength(&uTileWorklist)) {
+    return;
+  }
+
+  let packed = uTileWorklist[wid.x];
+  let tileXY = vec2u(packed & 0xFFFFu, packed >> 16u);
+  let px = tileXY * 8u + lid.xy;
+
+  let w = max(u32(u.resolution_time_frame.x), 1u);
+  let h = max(u32(u.resolution_time_frame.y), 1u);
+  let res = vec2f(f32(w), f32(h));
+  let inBounds = px.x < w && px.y < h;
+  let clamped = min(px, vec2u(w - 1u, h - 1u));
+  let baseCoord = vec2f(clamped) + vec2f(0.5) + 0.5 * vec2f(u.jitter_fov_spin.x, -u.jitter_fov_spin.y);
+  let bnCoord = vec2i(clamped) & vec2i(127);
+
+  let lIdx = lid.y * 8u + lid.x;
+  let qx0 = lid.x & 6u;
+  let qy0 = lid.y & 6u;
+
+  var accumRgb = vec3f(0.0);
+  var accumCurv : f32 = 0.0;
+
+  for (var s: u32 = 0u; s < 4u; s++) {
+    let tr = traceBlackholeGeodesic(baseCoord + RGSS_OFFSETS[s], clamped, res, bnCoord, f32(s) * 0.25, false);
+    sQuadDir[lIdx] = vec4f(tr.rotSkyDir, select(0.0, 1.0, tr.escaped));
+    workgroupBarrier();
+
+    let qxA = sQuadDir[lid.y * 8u + qx0];
+    let qxB = sQuadDir[lid.y * 8u + qx0 + 1u];
+    let qyA = sQuadDir[qy0 * 8u + lid.x];
+    let qyB = sQuadDir[(qy0 + 1u) * 8u + lid.x];
+    workgroupBarrier();
+
+    let sideEdge = abs(qxB.w - qxA.w) + abs(qyB.w - qyA.w) + select(1.0, 0.0, tr.escaped);
+    let sampleRgb = shadeBlackholeSky(tr, baseCoord + RGSS_OFFSETS[s], qxA.xyz, qxB.xyz, qyA.xyz, qyB.xyz, sideEdge, 0.5);
+    accumRgb += sampleRgb;
+    accumCurv = max(accumCurv, max(tr.curvHint, clamp(sideEdge, 0.0, 1.0)));
+  }
+
+  if (inBounds) {
+    textureStore(uSceneOut, vec2i(px), vec4f(accumRgb * 0.25, clamp(accumCurv, 0.0, 1.0)));
+  }
 }

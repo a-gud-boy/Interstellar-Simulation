@@ -305,6 +305,7 @@ const postWgslMod = await import(path.join(REPO_ROOT, 'shared/shaders/post.wgsl.
 globalThis.GPUTextureUsage = globalThis.GPUTextureUsage || {
   TEXTURE_BINDING: 4,
   COPY_DST: 2,
+  STORAGE_BINDING: 8,
   RENDER_ATTACHMENT: 16,
 };
 const gpuCalls = [];
@@ -347,11 +348,45 @@ assert(
   'physicalLuts.js and skyLoader.js support placeholders + single- and dual-universe WebGPU uploads'
 );
 
+assert(
+  Array.isArray(postWgslMod.SHADER_F16_POST_KEYS) &&
+    postWgslMod.SHADER_F16_POST_KEYS.length === 4 &&
+    typeof postWgslMod.applyShaderF16Variant === 'function',
+  'post.wgsl.js exports SHADER_F16_POST_KEYS (4) and applyShaderF16Variant'
+);
+
 const forbiddenGlsl = /\b(isnan|isinf|inversesqrt|dFdx|dFdy|gl_FragCoord|gl_VertexID|texelFetch|textureGrad)\s*\(/;
+const computePostKeys = new Set([
+  'HISTOGRAM_WGSL',
+  'EXPOSURE_WGSL',
+  'BLOOM_PREFILTER_WGSL',
+  'BLOOM_DOWNSAMPLE_WGSL',
+  'BLOOM_UPSAMPLE_WGSL',
+  'ANAMORPHIC_WGSL',
+  'CINEMA_ACCUM_WGSL',
+]);
+const f16KeySet = new Set(postWgslMod.SHADER_F16_POST_KEYS);
 for (const profileName of Object.keys(POST_OPTICS_PROFILES)) {
   const p = POST_OPTICS_PROFILES[profileName];
-  const wg = postWgslMod.createPostShadersWGSL(profileName);
-  const wgOk = Object.values(wg).every((s) => s.includes('@fragment') && !forbiddenGlsl.test(s));
+  const wg = postWgslMod.createPostShadersWGSL(profileName, { shaderF16: false });
+  const wgOk = Object.entries(wg).every(([k, s]) => {
+    const expectedEntry = computePostKeys.has(k) ? '@compute' : '@fragment';
+    const f16AliasOk = !f16KeySet.has(k) || (s.includes('alias Half = f32;') && !s.includes('enable f16;'));
+    return typeof s === 'string' && s.includes(expectedEntry) && !forbiddenGlsl.test(s) && f16AliasOk;
+  });
+  const wg16 = postWgslMod.createPostShadersWGSL(profileName, { shaderF16: true });
+  const wg16Ok = Object.entries(wg16).every(([k, s]) => {
+    const expectedEntry = computePostKeys.has(k) ? '@compute' : '@fragment';
+    const isPromoted = f16KeySet.has(k);
+    const hasEnableF16 = s.includes('enable f16;');
+    const f16BlockOk = isPromoted
+      ? s.trimStart().startsWith('enable f16;\n') &&
+        s.includes('alias Half = f16;') &&
+        s.includes('alias Half3 = vec3<f16>;') &&
+        s.includes('alias Half4 = vec4<f16>;')
+      : !hasEnableF16;
+    return typeof s === 'string' && s.includes(expectedEntry) && !forbiddenGlsl.test(s) && f16BlockOk;
+  });
   const profileOk =
     Array.isArray(p.coreTint) &&
     p.coreTint.length === 3 &&
@@ -370,8 +405,49 @@ for (const profileName of Object.keys(POST_OPTICS_PROFILES)) {
     wg.COMPOSITE_WGSL.includes('u.weights_pad.x') &&
     wg.COMPOSITE_WGSL.includes('u.weights_pad.y');
   assert(
-    wgOk && profileOk && uniformOk,
-    `Post shader profile '${profileName}' passes WGSL uniform & syntax contract`
+    wgOk && wg16Ok && profileOk && uniformOk,
+    `Post shader profile '${profileName}' passes f32 & f16 WGSL uniform & syntax contract`
+  );
+}
+
+{
+  const adapterWithF16 = {
+    features: new Set(['rg11b10ufloat-renderable', 'timestamp-query', 'shader-f16']),
+  };
+  const adapterNoF16 = {
+    features: new Set(['rg11b10ufloat-renderable']),
+  };
+  const f16List = postPipeMod.collectOptionalDeviceFeatures(adapterWithF16);
+  const f32OptOutList = postPipeMod.collectOptionalDeviceFeatures(adapterWithF16, { allowShaderF16: false });
+  const noF16List = postPipeMod.collectOptionalDeviceFeatures(adapterNoF16);
+
+  const reqCalls = [];
+  const flakyAdapter = {
+    features: new Set(['rg11b10ufloat-renderable', 'shader-f16']),
+    async requestDevice(desc) {
+      reqCalls.push(desc?.requiredFeatures || []);
+      if (desc?.requiredFeatures?.includes('shader-f16')) {
+        throw new Error('Simulated shader-f16 device rejection');
+      }
+      return { features: new Set(desc?.requiredFeatures || []) };
+    },
+  };
+  const fallbackDev = await postPipeMod.requestDeviceWithOptionalFeatures(flakyAdapter);
+
+  assert(
+    typeof postPipeMod.collectOptionalDeviceFeatures === 'function' &&
+      typeof postPipeMod.supportsShaderF16 === 'function' &&
+      typeof postPipeMod.requestDeviceWithOptionalFeatures === 'function' &&
+      f16List.includes('shader-f16') &&
+      !f32OptOutList.includes('shader-f16') &&
+      !noF16List.includes('shader-f16') &&
+      postPipeMod.supportsShaderF16(adapterWithF16) &&
+      !postPipeMod.supportsShaderF16(adapterNoF16) &&
+      reqCalls.length === 2 &&
+      !postPipeMod.supportsShaderF16(fallbackDev) &&
+      appShellSrc.includes('shaderF16') &&
+      appShellSrc.includes('shaderF16Supported'),
+    'SharedPostPipeline shader-f16 feature collection, fallback retry, and SimAppShell diagnostics valid'
   );
 }
 
@@ -380,9 +456,47 @@ const postContractOk =
   !postWgDefault.ANAMORPHIC_WGSL.includes('exp(') &&
   postWgDefault.COMPOSITE_WGSL.includes('r2 > 0.04') &&
   !postWgDefault.BLOOM_DOWNSAMPLE_WGSL.includes('isBadFloat');
+const workgroupPostKeys = [
+  'BLOOM_PREFILTER_WGSL',
+  'BLOOM_DOWNSAMPLE_WGSL',
+  'BLOOM_UPSAMPLE_WGSL',
+  'ANAMORPHIC_WGSL',
+];
+const workgroupPostOk = workgroupPostKeys.every((k) => {
+  const s = postWgDefault[k];
+  return (
+    typeof s === 'string' &&
+    s.includes('@compute') &&
+    s.includes('var<workgroup>') &&
+    s.includes('workgroupBarrier') &&
+    s.includes('texture_storage_2d<rgba16float, write>')
+  );
+});
 assert(
-  postContractOk,
-  'Post WGSL shaders eliminate anamorphic exp(), guard composite CA (r2 > 0.04), and drop redundant downsample NaN guards'
+  postContractOk &&
+    workgroupPostOk &&
+    postWgDefault.HISTOGRAM_WGSL.includes('var<workgroup>') &&
+    postWgDefault.HISTOGRAM_WGSL.includes('atomicAdd') &&
+    postWgDefault.HISTOGRAM_WGSL.includes('array<atomic<u32>, 256>') &&
+    postWgDefault.EXPOSURE_WGSL.includes('var<workgroup>') &&
+    postWgDefault.EXPOSURE_WGSL.includes('workgroupBarrier') &&
+    postWgDefault.EXPOSURE_WGSL.includes('ExposureState') &&
+    postWgDefault.COMPOSITE_WGSL.includes('uExposure') &&
+    postWgDefault.COMPOSITE_WGSL.includes('@binding(5)') &&
+    postWgDefault.CINEMA_ACCUM_WGSL.includes('array<vec4f>') &&
+    postWgDefault.CINEMA_ACCUM_WGSL.includes('texture_storage_2d<rgba16float, write>') &&
+    postWgDefault.CINEMA_ACCUM_WGSL.includes('textureLoad') &&
+    postWgDefault.CINEMA_ACCUM_WGSL.includes('CinemaAccumUniforms') &&
+    fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/SharedPostPipeline.js'), 'utf8').includes('encodeCinemaAccum') &&
+    fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/SharedPostPipeline.js'), 'utf8').includes('releaseCinemaAccum') &&
+    appShellSrc.includes('captureCinemaPNG') &&
+    appShellSrc.includes('btn-cinema-capture') &&
+    appShellSrc.includes('cinema-capture-indicator') &&
+    appShellSrc.includes('autoExposure') &&
+    appShellSrc.includes('exposureEvBias') &&
+    appShellSrc.includes('ctrl-auto-exposure') &&
+    appShellSrc.includes('ctrl-exposure-ev-bias'),
+  'Post WGSL shaders & SimAppShell enforce compute auto-exposure, workgroup bloom/anamorphic, and cinema accum contracts'
 );
 
 const expectedGradTable = [
@@ -404,10 +518,16 @@ assert(
     commonWgsl.NOISE_BAKE_COMPUTE_WGSL.includes('@compute') &&
     commonWgsl.NOISE_BAKE_COMPUTE_WGSL.includes('0x52552222u') &&
     commonWgsl.SKY_BAKE_WGSL.includes('@fragment') &&
+    commonWgsl.TILE_CLASSIFY_WGSL.includes('@compute') &&
+    commonWgsl.TILE_CLASSIFY_WGSL.includes('var<workgroup>') &&
+    commonWgsl.TILE_CLASSIFY_WGSL.includes('workgroupBarrier') &&
+    commonWgsl.TILE_CLASSIFY_WGSL.includes('atomicAdd') &&
+    commonWgsl.TILE_CLASSIFY_WGSL.includes('DispatchIndirectArgs') &&
     !forbiddenGlsl.test(commonWgsl.NOISE_BAKE_COMPUTE_WGSL) &&
     !forbiddenGlsl.test(commonWgsl.SKY_BAKE_WGSL) &&
+    !forbiddenGlsl.test(commonWgsl.TILE_CLASSIFY_WGSL) &&
     gradMaskOk,
-  'Shared common.wgsl.js shader contracts + branchless grad masks valid'
+  'Shared common.wgsl.js shader contracts (including TILE_CLASSIFY_WGSL) valid'
 );
 
 console.log('\n=== 5. Observatory Homepage Contract, Catalog & Preview Assets ===');
@@ -584,7 +704,7 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
   });
   assert(
     typeof helpMod.createHelpMenu === 'function' &&
-      helpMod.HELP_VERSION_LABEL === '0.1.5.0 beta' &&
+      helpMod.HELP_VERSION_LABEL === '0.1.5.1 beta' &&
       allSimsHaveHelpProfile,
     `helpMenu.js exports createHelpMenu & covers all ${SIMULATORS.length} simulators in SIM_HELP_PROFILES`
   );
@@ -727,6 +847,8 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
 console.log('\n=== 7. Sonification, GPU Pass Profiler, Parity Diff, PWA & Packaging ===');
 const sonificationMod = await import(path.join(REPO_ROOT, 'shared/engine/sonification.js'));
 const gpuProfilerMod = await import(path.join(REPO_ROOT, 'shared/engine/gpuProfiler.js'));
+const cursorProbeMod = await import(path.join(REPO_ROOT, 'shared/engine/cursorProbe.js'));
+const cursorProbeUiMod = await import(path.join(REPO_ROOT, 'shared/ui/cursorProbeOverlay.js'));
 const pwaMod = await import(path.join(REPO_ROOT, 'shared/engine/pwaRegister.js'));
 const parityMod = await import(path.join(REPO_ROOT, 'scripts/parity-diff.mjs'));
 
@@ -767,6 +889,46 @@ const parityMod = await import(path.join(REPO_ROOT, 'scripts/parity-diff.mjs'));
       typeof gpuProfilerMod.createPassProfiler === 'function' &&
       allExposeProfiler,
     `gpuProfiler.js CPU fallback + rolling history work and all ${SIMULATORS.length} Renderer.js expose getProfilerMetrics()`
+  );
+}
+
+{
+  const probe = cursorProbeMod.createCursorProbe(null);
+  probe.setEnabled(true);
+  probe.setCursorNormalized(0.35, 0.5, true);
+  probe.prepareFrame(1280, 720, 1);
+  const reading = probe.getReading();
+  probe.dispose();
+
+  const diskFmt = cursorProbeUiMod.formatCursorProbeReading('blackhole', {
+    valid: true,
+    metrics0: [1.18, 6.42, 6800, 0.45],
+    metrics1: [5.9, 24.5, 8024, 6.4],
+    worldHit: [1.0, 0.0, 6.3, 1.0],
+    pixelX: 435,
+    pixelY: 360,
+    frameIndex: 1,
+  });
+  const horFmt = cursorProbeUiMod.formatCursorProbeReading('blackhole', {
+    valid: true,
+    metrics0: [0.0, 1.1, 0.0, 0.0],
+    metrics1: [1.06, 90.0, 0.0, 1.09],
+    worldHit: [0.0, 0.0, 1.09, 2.0],
+    pixelX: 640,
+    pixelY: 360,
+    frameIndex: 2,
+  });
+  assert(
+    cursorProbeMod.CURSOR_PROBE_BYTES === 64 &&
+      cursorProbeMod.CURSOR_PROBE_REQ_BYTES === 16 &&
+      reading.enabled === true &&
+      reading.active === true &&
+      diskFmt.region === 'ACCRETION DISK' &&
+      diskFmt.cells[0].value === '1.180' &&
+      diskFmt.cells[2].value.includes('6,800') &&
+      horFmt.region === 'EVENT HORIZON' &&
+      horFmt.cells[0].value.includes('∞'),
+    'cursorProbe.js & cursorProbeOverlay.js enforce 64-byte contract and blackhole formatting'
   );
 }
 
@@ -886,6 +1048,255 @@ const parityMod = await import(path.join(REPO_ROOT, 'scripts/parity-diff.mjs'));
     packOk && fs.existsSync(appImageScript),
     'Desktop packaging manifests (AppImage, Flatpak, Homebrew Cask, Winget) match Cargo.toml version',
     packDetail
+  );
+}
+
+// Verify Phase 5 Motion-Vector Reprojected TAA contracts & projection math
+{
+  const taaWg = postWgDefault.TAA_WGSL;
+  const taaWgslOk =
+    taaWg.includes('struct TaaUniforms') &&
+    taaWg.includes('reproj_params') &&
+    taaWg.includes('reproj_col0_dx') &&
+    taaWg.includes('projectPrevRay') &&
+    taaWg.includes('sampleHistoryCatmullRomComp') &&
+    taaWg.includes('clipDist') &&
+    taaWg.includes('disocc');
+  const postJsSrc = fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/SharedPostPipeline.js'), 'utf8');
+  const plumbingOk =
+    typeof postPipeMod.computeTaaReprojection === 'function' &&
+    postJsSrc.includes('setCameraFrame(') &&
+    postJsSrc.includes('resetReprojection(') &&
+    postJsSrc.includes("makeUbo('taa-ubo', 80)") &&
+    appShellSrc.includes('setCameraFrame?.(camData)') &&
+    appShellSrc.includes('resetReprojection?.()');
+
+  const out = new Float32Array(20);
+  const theta = Math.atan(0.25);
+  const sinT = Math.sin(theta);
+  const cosT = Math.cos(theta);
+  const fovY = Math.PI * 0.5;
+  const camPrev = {
+    valid: true,
+    basis: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]),
+    pos: new Float32Array([0, 0, -10]),
+    hasPos: true,
+    fovY,
+  };
+  const camYawOnly = {
+    valid: true,
+    basis: new Float32Array([cosT, 0, -sinT, 0, 1, 0, sinT, 0, cosT]),
+    pos: new Float32Array([0, 0, -10]),
+    hasPos: false,
+    fovY,
+  };
+  postPipeMod.computeTaaReprojection(out, 128, 128, 0.28, false, camYawOnly, camPrev);
+  const yawOk =
+    out[7] === 1.0 &&
+    Math.abs(out[4] - 1.0) < 1e-5 &&
+    Math.abs(out[5] - 1.0) < 1e-5 &&
+    Math.abs(out[6] - 1.0) < 1e-5 &&
+    Math.abs(out[16] - sinT) < 1e-5 &&
+    Math.abs(out[18] - cosT) < 1e-5 &&
+    Math.abs(out[11]) < 1e-6 &&
+    Math.abs(out[19]) < 1e-6;
+
+  // Orbital motion around origin: focus-plane offset cancels yaw rotation at center (col2 + uDelta == [0, 0, 1])
+  const camOrbit = {
+    valid: true,
+    basis: new Float32Array([cosT, 0, -sinT, 0, 1, 0, sinT, 0, cosT]),
+    pos: new Float32Array([-10 * sinT, 0, -10 * cosT]),
+    hasPos: true,
+    fovY,
+  };
+  postPipeMod.computeTaaReprojection(out, 128, 128, 0.28, false, camOrbit, camPrev);
+  const orbitOk =
+    out[7] === 1.0 &&
+    Math.abs(out[16] + out[11]) < 1e-5 &&
+    Math.abs(out[17] + out[15]) < 1e-5 &&
+    Math.abs(out[18] + out[19] - 1.0) < 1e-5;
+
+  // Hard reset & camera cut (>75 deg flip) disable reprojection cleanly
+  postPipeMod.computeTaaReprojection(out, 128, 128, 1.0, false, camOrbit, camPrev);
+  const resetDisabled = out[7] === 0.0;
+  const camFlip = {
+    valid: true,
+    basis: new Float32Array([-1, 0, 0, 0, 1, 0, 0, 0, -1]),
+    pos: new Float32Array([0, 0, 10]),
+    hasPos: true,
+    fovY,
+  };
+  postPipeMod.computeTaaReprojection(out, 128, 128, 0.28, false, camFlip, camPrev);
+  const cutDisabled = out[7] === 0.0;
+
+  assert(
+    taaWgslOk && plumbingOk && yawOk && orbitOk && resetDisabled && cutDisabled,
+    'Motion-vector reprojected TAA shader, camera plumbing, yaw/orbit math & cut guards pass'
+  );
+}
+
+// Verify Phase 7 AdaptiveTilePass & SharedPostPipeline sceneStorage contracts
+{
+  const { AdaptiveTilePass, ADAPTIVE_TILE_SIZE, createAdaptiveTilePass } = await import(
+    path.join(REPO_ROOT, 'shared/engine/adaptiveTilePass.js')
+  );
+  globalThis.GPUShaderStage = globalThis.GPUShaderStage || { COMPUTE: 4, FRAGMENT: 2, VERTEX: 1 };
+  globalThis.GPUBufferUsage = globalThis.GPUBufferUsage || {
+    MAP_READ: 1,
+    COPY_SRC: 4,
+    COPY_DST: 8,
+    UNIFORM: 64,
+    STORAGE: 128,
+    INDIRECT: 256,
+  };
+  globalThis.GPUTextureUsage = {
+    COPY_SRC: 1,
+    COPY_DST: 2,
+    TEXTURE_BINDING: 4,
+    STORAGE_BINDING: 8,
+    RENDER_ATTACHMENT: 16,
+    ...(globalThis.GPUTextureUsage || {}),
+  };
+
+  const createdBuffers = [];
+  const writtenBuffers = [];
+  const dispatched = [];
+  const copied = [];
+  const mockDevice = {
+    features: new Set(['rg11b10ufloat-renderable']),
+    createShaderModule: (d) => ({ d }),
+    createBindGroupLayout: (d) => ({ d }),
+    createPipelineLayout: (d) => ({ d }),
+    createComputePipeline: (d) => ({ d }),
+    createBindGroup: (d) => ({ d }),
+    createBuffer: (desc) => {
+      const b = { ...desc, destroy() {} };
+      createdBuffers.push(b);
+      return b;
+    },
+    queue: {
+      writeBuffer: (buf, offset, data) => {
+        writtenBuffers.push({ label: buf.label, offset, byteLength: data.byteLength });
+      },
+    },
+  };
+  const mockEncoder = {
+    copyBufferToBuffer: (src, _so, dst, _do, size) => copied.push({ src: src.label, dst: dst.label, size }),
+    beginComputePass: () => ({
+      setPipeline() {},
+      setBindGroup() {},
+      dispatchWorkgroups: (x, y, z) => dispatched.push([x, y, z]),
+      end() {},
+    }),
+  };
+
+  const tilePass = createAdaptiveTilePass(mockDevice);
+  const initOk = await tilePass.init(async () => ({ ok: true }));
+  tilePass.resize(130, 65, { mockView: true });
+  const encodedOk = tilePass.encodeClassify(mockEncoder);
+  const metrics = tilePass.getMetrics();
+
+  const argsBuf = createdBuffers.find((b) => b.label === 'adaptive-tile-dispatch-args');
+  const argsUsageOk =
+    Boolean(argsBuf) &&
+    (argsBuf.usage & globalThis.GPUBufferUsage.INDIRECT) !== 0 &&
+    (argsBuf.usage & globalThis.GPUBufferUsage.STORAGE) !== 0 &&
+    (argsBuf.usage & globalThis.GPUBufferUsage.COPY_DST) !== 0;
+
+  const postWithStorage = new postPipeMod.SharedPostPipeline({
+    device: mockDevice,
+    context: {},
+    canvasFormat: 'bgra8unorm',
+    hdrFormat: 'rg11b10ufloat',
+    sceneStorage: true,
+    sLinearClamp: {},
+  });
+  const createdTextures = [];
+  mockDevice.createTexture = (desc) => {
+    const tex = { desc, createView: () => ({ viewOf: desc.label }), destroy() {} };
+    createdTextures.push(tex);
+    return tex;
+  };
+  mockDevice.createCommandEncoder = () => ({
+    beginRenderPass: () => ({ end() {} }),
+    finish: () => ({}),
+  });
+  mockDevice.queue.submit = () => {};
+  postWithStorage.resize(128, 64);
+  const sceneTex = createdTextures.find((t) => t.desc.label === 'scene-rt');
+
+  assert(
+    AdaptiveTilePass &&
+      ADAPTIVE_TILE_SIZE === 8 &&
+      initOk &&
+      encodedOk &&
+      argsUsageOk &&
+      metrics.tilesX === 17 &&
+      metrics.tilesY === 9 &&
+      metrics.totalTiles === 153 &&
+      copied.some((c) => c.dst === 'adaptive-tile-dispatch-args' && c.size === 16) &&
+      dispatched.some(([x, y, z]) => x === 17 && y === 9 && z === 1) &&
+      postWithStorage.sceneFormat === 'rgba16float' &&
+      sceneTex?.desc?.format === 'rgba16float' &&
+      (sceneTex?.desc?.usage & globalThis.GPUTextureUsage.STORAGE_BINDING) !== 0,
+    'AdaptiveTilePass (dispatchWorkgroupsIndirect worklist) & SharedPostPipeline sceneStorage contracts valid'
+  );
+}
+
+console.log('\n=== 8. Fleet-Wide WebGPU f16, Cursor Probe, Bloom Parity & Warp HUD Contracts ===');
+{
+  const missingF16Req = [];
+  const brokenProbeTarget = [];
+  for (const sim of SIMULATORS) {
+    const rendererPath = path.join(REPO_ROOT, `sims/${sim.id}/src/engine/Renderer.js`);
+    const rendererSrc = fs.readFileSync(rendererPath, 'utf8');
+    if (!rendererSrc.includes('requestDeviceWithOptionalFeatures(adapter)')) {
+      missingF16Req.push(sim.id);
+    }
+    if (
+      !rendererSrc.includes('cursorProbe?.setCursorNormalized(') ||
+      rendererSrc.includes('cursorProbe?.setTarget(')
+    ) {
+      brokenProbeTarget.push(sim.id);
+    }
+  }
+  assert(
+    missingF16Req.length === 0,
+    'All 9 WebGPU Renderer.js modules request optional features (including shader-f16) via requestDeviceWithOptionalFeatures',
+    missingF16Req.length ? `missing=[${missingF16Req.join(',')}]` : '9/9 OK'
+  );
+  assert(
+    brokenProbeTarget.length === 0,
+    'All 9 WebGPU Renderer.js modules wire setCursorProbeTarget to cursorProbe.setCursorNormalized (zero setTarget typos)',
+    brokenProbeTarget.length ? `broken=[${brokenProbeTarget.join(',')}]` : '9/9 OK'
+  );
+
+  const postRs = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/renderer/post.rs'), 'utf8');
+  const postRsUpsampleOk =
+    postRs.includes('pub upsample_radius: f32') &&
+    postRs.includes('pub upsample_weight: f32') &&
+    postRs.includes('upsample_radius: 0.88') &&
+    postRs.includes('upsample_weight: 0.52') &&
+    postRs.includes('upsample_radius: 1.00') &&
+    postRs.includes('upsample_weight: 0.62') &&
+    postRs.includes('upsample_radius: 1.02') &&
+    postRs.includes('upsample_weight: 0.64') &&
+    postRs.includes('tuning.upsample_radius') &&
+    postRs.includes('tuning.upsample_weight');
+  assert(
+    postRsUpsampleOk,
+    'Desktop PostTuning bloom upsample_radius/upsample_weight profiles match shared/shaders/postConfig.js'
+  );
+
+  const warpHudSrc = fs.readFileSync(path.join(REPO_ROOT, 'sims/warp/src/ui/ControlsHUD.js'), 'utf8');
+  const warpRsSrc = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/sims/warp.rs'), 'utf8');
+  const sliceCount = (warpHudSrc.match(/key:\s*'energySliceOverlay'/g) || []).length;
+  assert(
+    sliceCount === 1 &&
+      warpHudSrc.includes('energyIntegral?.peakHazard') &&
+      warpRsSrc.includes('self.last_integral[3]'),
+    'Warp HUD declares energySliceOverlay once and displays live horizon blueshift hazard on Web & Desktop',
+    `sliceCount=${sliceCount}`
   );
 }
 

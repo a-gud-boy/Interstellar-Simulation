@@ -49,6 +49,16 @@ struct BinaryUniforms {
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
 @group(0) @binding(9) var uTidalField: texture_2d<f32>;
 
+struct CursorProbeData {
+  metrics0   : vec4f, // (gEff, rMin, tidalK, flux)
+  metrics1   : vec4f, // (sep, deflectionDeg, tau, phase)
+  world_hit  : vec4f, // (pos.xyz, hitCode: 0=sky, 1=circumbinary disk, 2=BH horizon)
+  probe_meta : vec4f, // (px, py, valid, frameIdx)
+};
+
+@group(1) @binding(0) var<uniform> uProbeReq             : vec4f;
+@group(1) @binding(1) var<storage, read_write> uProbeOut : CursorProbeData;
+
 const PI       : f32 = 3.14159265359;
 const TAU      : f32 = 6.28318530718;
 const INV_PI   : f32 = 0.31830988618;
@@ -606,6 +616,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var prevRotXZ = vec2f(0.0);
   var hasPrevSig = false;
   var prevSig : f32 = 0.0;
+  var probeMinR : f32 = 1e6;
+  var probeBestTau : f32 = 0.0;
+  var probeBestPos : vec3f = pos;
+  var probeHitDisk = false;
 
   for (var step: i32 = 0; step < 400; step++) {
     if (step >= maxSteps) { break; }
@@ -634,6 +648,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let clear2 = select(1e6, k1.r2 - 0.82 * rH2, m2 > 0.0);
     let minClear = min(clear1, clear2);
     let minMassR = min(select(1e6, k1.r1, m1 > 0.0), select(1e6, k1.r2, m2 > 0.0));
+    probeMinR = min(probeMinR, minMassR);
     let minH = max(0.0012, 0.055 * minMassR) * qualScale;
     let farOut = outbound && rCom > max(rOuter * 1.15, d * 2.5) && k1.phi < 0.02;
     var h = clamp(select(0.15, 0.36, farOut) * max(minClear, 0.005) * qualScale, minH, select(5.2, 13.0, farOut));
@@ -844,6 +859,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
                   }
                   radiance += transmittance * stepRad;
                   transmittance *= stepT;
+                  probeBestTau += tau;
+                  probeBestPos = sPos;
+                  probeHitDisk = true;
                   if (transmittance < 0.008) { break; }
                 }
               }
@@ -885,6 +903,22 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   if (escFlag > 0.5) {
     radiance += transmittance * skyColor;
+  }
+
+  if (uProbeReq.z > 0.5 &&
+      abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
+      abs(floor(in.pos.y) - uProbeReq.y) < 0.5) {
+    let rSafeMin = select(rOuter, probeMinR, probeMinR < 1e5);
+    let phiMin = 0.5 * (m1 + m2) / max(rSafeMin, 0.25);
+    let gApprox = sqrt(max(1.0 - min(phiMin * 0.85, 0.96), 0.02));
+    let tidalK = (m1 + m2) / pow(max(rSafeMin, 0.35), 3.0);
+    let deflDeg = degrees(acos(clamp(dot(normalize(camBasis * localRay), safeSkyDir), -1.0, 1.0)));
+    let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
+    let hitCode = select(select(0.0, 1.0, probeHitDisk), 2.0, captured);
+    uProbeOut.metrics0 = vec4f(select(gApprox, 0.0, captured), rSafeMin, tidalK, flux);
+    uProbeOut.metrics1 = vec4f(d, deflDeg, probeBestTau, u.jitter_fov_phase.w);
+    uProbeOut.world_hit = vec4f(probeBestPos, hitCode);
+    uProbeOut.probe_meta = vec4f(floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w);
   }
 
   radiance = clamp(sanitizeVec3Zero(radiance), vec3f(0.0), vec3f(28.0));

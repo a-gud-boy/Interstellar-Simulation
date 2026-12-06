@@ -473,17 +473,19 @@ for (const rel of jsFiles) {
 // WGSL shader exports, entry points, zero GLSL-isms, UBO layout & bindings
 const commonWgsl = await import(path.resolve(ROOT, '../../shared/shaders/common.wgsl.js'));
 const bhWgsl = await import(path.join(ROOT, 'src/shaders/blackhole.wgsl.js'));
+const bhDiskSimWgsl = await import(path.join(ROOT, 'src/shaders/blackhole_disk_sim.wgsl.js'));
 const postWgsl = await import(path.resolve(ROOT, '../../shared/shaders/post.wgsl.js'));
 
 const wgslStages = [
   { name: 'NOISE_BAKE_COMPUTE_WGSL', code: commonWgsl.NOISE_BAKE_COMPUTE_WGSL, entry: '@compute' },
   { name: 'MIPMAP_WGSL', code: commonWgsl.MIPMAP_WGSL, entry: '@fragment' },
-  { name: 'BLACKHOLE_WGSL', code: bhWgsl.BLACKHOLE_WGSL, entry: '@fragment' },
+  { name: 'BLACKHOLE_WGSL', code: bhWgsl.BLACKHOLE_WGSL, entry: '@compute' },
+  { name: 'BLACKHOLE_DISK_SIM_WGSL', code: bhDiskSimWgsl.BLACKHOLE_DISK_SIM_WGSL, entry: '@compute' },
   { name: 'TAA_WGSL', code: postWgsl.TAA_WGSL, entry: '@fragment' },
-  { name: 'BLOOM_PREFILTER_WGSL', code: postWgsl.BLOOM_PREFILTER_WGSL, entry: '@fragment' },
-  { name: 'BLOOM_DOWNSAMPLE_WGSL', code: postWgsl.BLOOM_DOWNSAMPLE_WGSL, entry: '@fragment' },
-  { name: 'BLOOM_UPSAMPLE_WGSL', code: postWgsl.BLOOM_UPSAMPLE_WGSL, entry: '@fragment' },
-  { name: 'ANAMORPHIC_WGSL', code: postWgsl.ANAMORPHIC_WGSL, entry: '@fragment' },
+  { name: 'BLOOM_PREFILTER_WGSL', code: postWgsl.BLOOM_PREFILTER_WGSL, entry: '@compute' },
+  { name: 'BLOOM_DOWNSAMPLE_WGSL', code: postWgsl.BLOOM_DOWNSAMPLE_WGSL, entry: '@compute' },
+  { name: 'BLOOM_UPSAMPLE_WGSL', code: postWgsl.BLOOM_UPSAMPLE_WGSL, entry: '@compute' },
+  { name: 'ANAMORPHIC_WGSL', code: postWgsl.ANAMORPHIC_WGSL, entry: '@compute' },
   { name: 'COMPOSITE_WGSL', code: postWgsl.COMPOSITE_WGSL, entry: '@fragment' },
 ];
 
@@ -518,10 +520,38 @@ assert(
   `bindings=[${bhBindings.join(',')}]`
 );
 
+const probeBindings = [...bhWgsl.BLACKHOLE_WGSL.matchAll(/@group\(1\)\s*@binding\((\d+)\)/g)].map((m) => Number(m[1]));
+assert(
+  probeBindings.length === 2 &&
+    probeBindings[0] === 0 &&
+    probeBindings[1] === 1 &&
+    bhWgsl.BLACKHOLE_WGSL.includes('uProbeReq') &&
+    bhWgsl.BLACKHOLE_WGSL.includes('uProbeOut') &&
+    bhWgsl.BLACKHOLE_WGSL.includes('CursorProbeData') &&
+    bhWgsl.BLACKHOLE_WGSL.includes('var<storage, read_write>'),
+  'BLACKHOLE_WGSL declares @group(1) cursor probe uniform + 64-byte read_write storage bindings',
+  `probeBindings=[${probeBindings.join(',')}]`
+);
+
+const g2Bindings = [...bhWgsl.BLACKHOLE_WGSL.matchAll(/@group\(2\)\s*@binding\((\d+)\)/g)].map((m) => Number(m[1]));
+assert(
+  g2Bindings.length === 4 &&
+    g2Bindings.every((b, idx) => b === idx) &&
+    bhWgsl.BLACKHOLE_WGSL.includes('fn cs_primary(') &&
+    bhWgsl.BLACKHOLE_WGSL.includes('fn cs_refine(') &&
+    bhWgsl.BLACKHOLE_WGSL.includes('uMriDiskVol'),
+  'BLACKHOLE_WGSL exposes cs_primary + cs_refine with @group(2) indirect tiles & 3D MRI disk volume',
+  `g2Bindings=[${g2Bindings.join(',')}]`
+);
+
 const gpuRenSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');
 assert(
-  gpuRenSrc.includes('304') && gpuRenSrc.includes('bhUniformBuf') && gpuRenSrc.includes('noisePipeline'),
-  'Renderer.js allocates 304-byte Blackhole UBO and compute noise pipeline'
+  gpuRenSrc.includes('304') &&
+    gpuRenSrc.includes('bhUniformBuf') &&
+    gpuRenSrc.includes('noisePipeline') &&
+    gpuRenSrc.includes('diskStepPipe') &&
+    gpuRenSrc.includes('adaptiveTiles'),
+  'Renderer.js allocates 304-byte Blackhole UBO, 3D MRI disk compute sim, and indirect adaptive tiles'
 );
 
 // Presets & ControlsHUD checks
@@ -539,12 +569,12 @@ assert(
 const controlKeys = [
   'spin', 'relativisticMode', 'lensingStrength', 'diskTemp', 'diskDensity',
   'diskThickness', 'diskOuterRadius', 'turbulence', 'orbitSpeed', 'jetIntensity',
-  'exposure', 'bloomIntensity', 'anamorphicIntensity', 'skyIntensity', 'skyMode',
-  'quality', 'resolutionScale',
+  'polarizationMode', 'exposure', 'bloomIntensity', 'anamorphicIntensity', 'skyIntensity',
+  'skyMode', 'quality', 'resolutionScale',
 ];
 assert(
   controlKeys.every((k) => k in DEFAULT_STATE) && controlKeys.every((k) => hudSrc.includes(k)),
-  'DEFAULT_STATE and ControlsHUD.js share all 17 physics/optics parameters'
+  'DEFAULT_STATE and ControlsHUD.js share all 18 physics/optics parameters'
 );
 assert(
   !hudSrc.includes("key: 'backend'") && !htmlSrc.includes('ctrl-backend') && htmlSrc.includes('id="webgpu-error"'),

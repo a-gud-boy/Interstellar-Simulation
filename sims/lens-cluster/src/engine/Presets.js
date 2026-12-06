@@ -12,6 +12,8 @@ export const DEFAULT_STATE = Object.freeze({
   lensAngleDeg: -22.0,
   shearAngleDeg: 34.0,
   subhaloStrength: 1.15,
+  subhaloCount: 64,
+  customClumps: Object.freeze([]),
 
   sourceX: 0.42,
   sourceY: -0.26,
@@ -280,6 +282,7 @@ export function createInitialState(presetId = DEFAULT_STATE.presetId) {
   return {
     ...DEFAULT_STATE,
     ...preset.params,
+    customClumps: [],
     skyRotation: [...DEFAULT_STATE.skyRotation],
     presetId: preset.id,
   };

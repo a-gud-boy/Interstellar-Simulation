@@ -530,6 +530,21 @@ async function main() {
     const hudRestoredAfterH = await evalJS(`!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
     await waitFrames(4);
 
+    // 6b. Real Astronomical 3D Star Catalog toggle (Real Catalog <-> Procedural)
+    console.log('6b. Verifying Real 3D Star Catalog diagnostics and mode toggle...');
+    const rawCatalogDiag = await evalJS(`window.__STARFLIGHT__.getDiagnostics()`);
+    const catalogDiag = rawCatalogDiag?.rendererDiag || rawCatalogDiag;
+    await evalJS(`window.__STARFLIGHT__.setState({ paused: true, catalogMode: 0 })`);
+    await waitFrames(6);
+    const sCatOff = await captureShot('05b_procedural_stars_webgpu.png');
+    const statsCatOff = await analyzePng(sCatOff.base64);
+    await evalJS(`window.__STARFLIGHT__.setState({ paused: true, catalogMode: 1 })`);
+    await waitFrames(6);
+    const sCatOn = await captureShot('05c_real_catalog_webgpu.png');
+    const statsCatOn = await analyzePng(sCatOn.base64);
+    const catalogToggleDiff = imageMeanAbsDiff(statsCatOn, statsCatOff);
+    console.log(`Catalog check: loaded=${catalogDiag?.catalogLoaded}, stars=${catalogDiag?.catalogStarCount}, toggleDiff=${catalogToggleDiff}`);
+
     // 7. Cross-Simulator Switcher E2E Loop + Root ?sim=starflight redirect
     console.log(`7. Testing ${SIMULATORS.length}-simulator switcher E2E loop & root redirect...`);
     const switcherCheck = await evalJS(`(() => {
@@ -667,6 +682,15 @@ async function main() {
 
     check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
     check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
+    check(
+      catalogDiag?.catalogLoaded === true &&
+        catalogDiag?.catalogStarCount === 65536 &&
+        catalogToggleDiff > 0.2 &&
+        statsCatOn.meanLuma > 2.5 &&
+        statsCatOff.meanLuma > 2.5,
+      'Real 3D Astronomical Star Catalog (65,536 Hipparcos/Gaia stars) loaded and toggles cleanly',
+      `stars=${catalogDiag?.catalogStarCount}, diff=${catalogToggleDiff}`
+    );
     check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
     check(skyRequests === 1, '4K Milky Way sky fetched once', `skyRequests=${skyRequests}`);
     check(

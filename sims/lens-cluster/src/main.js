@@ -4,7 +4,7 @@
 
 import { PRESETS, DEFAULT_STATE, createInitialState, getPresetById } from './engine/Presets.js';
 import { LensClusterCamera } from './engine/CameraController.js';
-import { computeLensTelemetry } from './engine/Physics.js';
+import { LENS_CONSTANTS, computeLensTelemetry } from './engine/Physics.js';
 import { Renderer } from './engine/Renderer.js';
 import { createHUD } from './ui/ControlsHUD.js';
 import {
@@ -36,13 +36,35 @@ async function bootstrap() {
     createCamera: (canvas, camPreset, ctx) =>
       new LensClusterCamera(canvas, camPreset, {
         onResetRequest: () => ctx.handleAction('resetCamera'),
-        getDragMode: () => (ctx.state.dragMode ? 1 : 0),
+        getDragMode: () => Number(ctx.state.dragMode) | 0,
         onSourceDrag: (dsx, dsy) => {
           const s = ctx.state;
           s.sourceOrbitSpeed = 0.0;
           s.sourceX = clamp((Number(s.sourceX) || 0) + dsx, -3.2, 3.2);
           s.sourceY = clamp((Number(s.sourceY) || 0) + dsy, -3.2, 3.2);
           ctx.hud?.syncState({ sourceX: s.sourceX, sourceY: s.sourceY });
+          resetRendererAccumulationCompat(ctx.renderer, true);
+          ctx.pushTelemetry();
+        },
+        onMassPlace: (x, y, z = 0) => {
+          const s = ctx.state;
+          if (!Array.isArray(s.customClumps)) s.customClumps = [];
+          if (s.customClumps.length >= LENS_CONSTANTS.MAX_CUSTOM_CLUMPS) {
+            s.customClumps.shift();
+          }
+          s.customClumps = [
+            ...s.customClumps,
+            {
+              x: clamp(x, -8.0, 8.0),
+              y: clamp(y, -8.0, 8.0),
+              z: clamp(z, -4.0, 4.0),
+              bFrac: 0.28,
+              coreFrac: 0.10,
+              ellip: 0.14,
+              angleRad: (s.customClumps.length * 0.72) % Math.PI,
+              tempK: 4400.0,
+            },
+          ];
           resetRendererAccumulationCompat(ctx.renderer, true);
           ctx.pushTelemetry();
         },
@@ -85,6 +107,8 @@ async function bootstrap() {
           state.shearAngleDeg = clamp(num, -90, 90);
         } else if (key === 'subhaloStrength') {
           state.subhaloStrength = clamp(num, 0.0, 2.2);
+        } else if (key === 'subhaloCount') {
+          state.subhaloCount = Math.max(0, Math.min(LENS_CONSTANTS.MAX_SUBHALOS, Math.round(num)));
         } else if (key === 'sourceX') {
           state.sourceX = clamp(num, -3.2, 3.2);
           if (!syncUi) state.sourceOrbitSpeed = 0.0;
@@ -100,10 +124,12 @@ async function bootstrap() {
         } else if (key === 'showFermat') {
           state.showFermat = (num | 0) ? 1 : 0;
         } else if (key === 'dragMode') {
-          state.dragMode = (num | 0) ? 1 : 0;
+          state.dragMode = Math.max(0, Math.min(2, num | 0));
         } else {
           state[key] = num;
         }
+      } else if (key === 'customClumps' && Array.isArray(value)) {
+        state.customClumps = value.slice(0, LENS_CONSTANTS.MAX_CUSTOM_CLUMPS);
       } else {
         state[key] = value;
       }
@@ -124,12 +150,23 @@ async function bootstrap() {
     onPresetBeforeParams: (_preset, _opts, { state }) => {
       state.shearAngleDeg = DEFAULT_STATE.shearAngleDeg;
       state.dragMode = 0;
+      state.customClumps = [];
       orbitAngle = 0.0;
       lastAutoOrbitSourceX = null;
     },
     onExtraAction: (actionName, _payload, ctx) => {
       if (actionName === 'toggleDragMode') {
         app?.api?.toggleDragMode?.();
+        return true;
+      }
+      if (actionName === 'togglePlaceMass') {
+        ctx.state.dragMode = ctx.state.dragMode === 2 ? 0 : 2;
+        ctx.hud?.syncState({ dragMode: ctx.state.dragMode });
+        ctx.pushTelemetry();
+        return true;
+      }
+      if (actionName === 'clearClumps') {
+        app?.api?.clearMassClumps?.();
         return true;
       }
       if (actionName === 'resetCamera') {
@@ -142,6 +179,16 @@ async function bootstrap() {
       if (e.code === 'KeyT') {
         e.preventDefault();
         handleAction('toggleDragMode');
+        return true;
+      }
+      if (e.code === 'KeyM') {
+        e.preventDefault();
+        handleAction('togglePlaceMass');
+        return true;
+      }
+      if (e.code === 'KeyX') {
+        e.preventDefault();
+        handleAction('clearClumps');
         return true;
       }
       return false;
@@ -157,10 +204,41 @@ async function bootstrap() {
         return selectPreset(id, { instant: Boolean(instant) });
       },
       toggleDragMode() {
-        ctx.state.dragMode = ctx.state.dragMode ? 0 : 1;
+        ctx.state.dragMode = ctx.state.dragMode === 1 ? 0 : 1;
         ctx.hud?.syncState({ dragMode: ctx.state.dragMode });
         ctx.pushTelemetry();
         return ctx.state.dragMode;
+      },
+      addMassClump(x, y, bFrac = 0.28, z = 0) {
+        if (!Array.isArray(ctx.state.customClumps)) ctx.state.customClumps = [];
+        if (ctx.state.customClumps.length >= LENS_CONSTANTS.MAX_CUSTOM_CLUMPS) {
+          ctx.state.customClumps.shift();
+        }
+        ctx.state.customClumps = [
+          ...ctx.state.customClumps,
+          {
+            x: clamp(Number(x) || 0, -8.0, 8.0),
+            y: clamp(Number(y) || 0, -8.0, 8.0),
+            z: clamp(Number(z) || 0, -4.0, 4.0),
+            bFrac: clamp(Number(bFrac) || 0.28, 0.05, 1.5),
+            coreFrac: 0.10,
+            ellip: 0.14,
+            angleRad: (ctx.state.customClumps.length * 0.72) % Math.PI,
+            tempK: 4400.0,
+          },
+        ];
+        resetRendererAccumulationCompat(ctx.renderer, true);
+        ctx.pushTelemetry();
+        return ctx.state.customClumps.length;
+      },
+      clearMassClumps() {
+        ctx.state.customClumps = [];
+        resetRendererAccumulationCompat(ctx.renderer, true);
+        ctx.pushTelemetry();
+        return 0;
+      },
+      getMassClumps() {
+        return Array.isArray(ctx.state.customClumps) ? ctx.state.customClumps.map((c) => ({ ...c })) : [];
       },
       resetCamera(instant = false) {
         const active = getPresetById(ctx.state.presetId) || PRESETS[2];

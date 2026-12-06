@@ -39,6 +39,26 @@ struct WarpUniforms {
 @group(0) @binding(7) var sLut: sampler;
 @group(0) @binding(8) var uBlueNoise: texture_2d<f32>;
 
+struct WarpVolMeta {
+  extent_R_sigma_vs : vec4<f32>, // (gridExtent, R, sigma, v_s)
+  slice_metric_grid : vec4<f32>, // (float(energySliceOverlay), float(metricType), float(gridSize), 0.0)
+};
+
+@group(1) @binding(0) var<uniform> uVolMeta : WarpVolMeta;
+@group(1) @binding(1) var uShiftVol         : texture_3d<f32>;
+@group(1) @binding(2) var uEnergyVol        : texture_3d<f32>;
+@group(1) @binding(3) var sWarpVol          : sampler;
+
+struct CursorProbeData {
+  metrics0   : vec4f, // (t00, theta, gEff, betaMag)
+  metrics1   : vec4f, // (rEff, bendDeg, f32(metricType), f32(probeHitMask))
+  world_hit  : vec4f, // (posX, posY, posZ, hitCode: 0=sky, 1=exotic wall, 2=causal horizon, 3=T00 slice)
+  probe_meta : vec4f, // (floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w)
+};
+
+@group(2) @binding(0) var<uniform> uProbeReq             : vec4f;
+@group(2) @binding(1) var<storage, read_write> uProbeOut : CursorProbeData;
+
 const PI               : f32 = 3.14159265359;
 const TAU              : f32 = 6.28318530718;
 const INV_PI           : f32 = 0.31830988618;
@@ -139,114 +159,72 @@ struct MetricSample {
 
 fn evalMetric(pos: vec3f, wc: WarpConsts) -> MetricSample {
   var m: MetricSample;
-  let r2 = dot(pos, pos);
-  let r = sqrt(r2);
+  let ext = max(uVolMeta.extent_R_sigma_vs.x, 2.0);
+  let maxC = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
 
-  if (wc.metricType == 0) {
-    let sh = evalShape(r, wc, false);
-    m.beta = vec3f(0.0, 0.0, wc.v_s * (1.0 - sh.f));
-    m.dBdx = vec3f(0.0, 0.0, -wc.v_s * sh.dfOverR * pos.x);
-    m.dBdy = vec3f(0.0, 0.0, -wc.v_s * sh.dfOverR * pos.y);
-    m.dBdz = vec3f(0.0, 0.0, -wc.v_s * sh.dfOverR * pos.z);
-    m.theta = -m.dBdz.z;
-    m.t00 = -(m.dBdx.z * m.dBdx.z + m.dBdy.z * m.dBdy.z) / (32.0 * PI);
-    m.rEff = r;
-  } else if (wc.metricType == 1) {
-    let sh = evalShape(r, wc, true);
-    let h = sh.dfOverR;
-    var dhOverR : f32;
-    if (r < 2e-3) {
-      dhOverR = wc.dhOverR0;
-    } else {
-      dhOverR = (sh.d2f - h) / (r * r);
-    }
-    let halfVs = 0.5 * wc.v_s;
-    let rho2 = pos.x * pos.x + pos.y * pos.y;
-
-    m.beta = vec3f(
-      halfVs * h * pos.x * pos.z,
-      halfVs * h * pos.y * pos.z,
-      wc.v_s * (1.0 - sh.f) - halfVs * h * rho2
-    );
-
-    m.dBdx = vec3f(
-      halfVs * (dhOverR * pos.x * pos.x * pos.z + h * pos.z),
-      halfVs * (dhOverR * pos.x * pos.y * pos.z),
-      -2.0 * wc.v_s * h * pos.x - halfVs * dhOverR * pos.x * rho2
-    );
-    m.dBdy = vec3f(
-      halfVs * (dhOverR * pos.y * pos.x * pos.z),
-      halfVs * (dhOverR * pos.y * pos.y * pos.z + h * pos.z),
-      -2.0 * wc.v_s * h * pos.y - halfVs * dhOverR * pos.y * rho2
-    );
-    m.dBdz = vec3f(
-      halfVs * (dhOverR * pos.z * pos.x * pos.z + h * pos.x),
-      halfVs * (dhOverR * pos.z * pos.y * pos.z + h * pos.y),
-      -wc.v_s * h * pos.z - halfVs * dhOverR * pos.z * rho2
-    );
-
+  if (maxC >= ext * 0.96) {
+    m.beta = vec3f(0.0, 0.0, -wc.extShiftZ);
+    m.dBdx = vec3f(0.0);
+    m.dBdy = vec3f(0.0);
+    m.dBdz = vec3f(0.0);
     m.theta = 0.0;
-    let k01 = 0.5 * (m.dBdx.y + m.dBdy.x);
-    let k02 = 0.5 * (m.dBdx.z + m.dBdz.x);
-    let k12 = 0.5 * (m.dBdy.z + m.dBdz.y);
-    let sumK2 =
-      m.dBdx.x * m.dBdx.x +
-      m.dBdy.y * m.dBdy.y +
-      m.dBdz.z * m.dBdz.z +
-      2.0 * (k01 * k01 + k02 * k02 + k12 * k12);
-    m.t00 = -sumK2 / (16.0 * PI);
-    m.rEff = r;
-  } else {
-    const p : f32 = 1.38;
-    const halfP : f32 = 0.69;
-    let rho2 = pos.x * pos.x + pos.y * pos.y;
-    let uVal = rho2 + wc.lentzEps2;
-    let vVal = pos.z * pos.z + wc.lentzEps2;
-    let aTerm = pow(uVal, halfP);
-    let bTerm = pow(vVal, halfP);
-    let sTerm = aTerm + bTerm;
-    let rL = pow(sTerm, 1.0 / p);
-
-    let kRho = (rL / sTerm) * (aTerm / uVal);
-    let kZ = (rL / sTerm) * (bTerm / vVal);
-    let drdx = kRho * pos.x;
-    let drdy = kRho * pos.y;
-    let drdz = kZ * pos.z;
-
-    let sh = evalShape(rL, wc, true);
-    let invRL = 1.0 / max(rL, 1e-3);
-    let c = -0.28 * wc.v_s;
-    let zArg = 2.0 * pos.z * wc.invR;
-    let tz = safeTanh(zArg);
-    let dtz = 2.0 * wc.invR * max(1.0 - tz * tz, 0.0);
-    let gL = sh.df * invRL;
-    let dgL = (sh.d2f - gL) * invRL;
-
-    let sc = c * gL * tz;
-    let dscdx = c * tz * dgL * drdx;
-    let dscdy = c * tz * dgL * drdy;
-    let dscdz = c * (tz * dgL * drdz + gL * dtz);
-
-    m.beta = vec3f(sc * pos.x, sc * pos.y, wc.v_s * (1.0 - sh.f));
-    m.dBdx = vec3f(sc + pos.x * dscdx, pos.y * dscdx, -wc.v_s * sh.df * drdx);
-    m.dBdy = vec3f(pos.x * dscdy, sc + pos.y * dscdy, -wc.v_s * sh.df * drdy);
-    m.dBdz = vec3f(pos.x * dscdz, pos.y * dscdz, -wc.v_s * sh.df * drdz);
-
-    m.theta = -(m.dBdx.x + m.dBdy.y + m.dBdz.z);
-    let k01 = 0.5 * (m.dBdx.y + m.dBdy.x);
-    let k02 = 0.5 * (m.dBdx.z + m.dBdz.x);
-    let k12 = 0.5 * (m.dBdy.z + m.dBdz.y);
-    let sumK2 =
-      m.dBdx.x * m.dBdx.x +
-      m.dBdy.y * m.dBdy.y +
-      m.dBdz.z * m.dBdz.z +
-      2.0 * (k01 * k01 + k02 * k02 + k12 * k12);
-    m.t00 = (m.theta * m.theta - sumK2) / (16.0 * PI);
-    m.rEff = rL;
+    m.t00 = 0.0;
+    m.rEff = length(pos);
+    return m;
   }
 
-  m.beta.z -= wc.extShiftZ;
+  let invSpan = 0.5 / ext;
+  let uvw = pos * invSpan + vec3f(0.5);
+  let sv = textureSampleLevel(uShiftVol, sWarpVol, uvw, 0.0);
+  let ev = textureSampleLevel(uEnergyVol, sWarpVol, uvw, 0.0);
+
+  let gridN = max(uVolMeta.slice_metric_grid.z, 96.0);
+  let duv = 0.5 / gridN;
+  let inv2h = 0.5 / (duv * 2.0 * ext);
+
+  let sxP = textureSampleLevel(uShiftVol, sWarpVol, uvw + vec3f(duv, 0.0, 0.0), 0.0).xyz;
+  let sxM = textureSampleLevel(uShiftVol, sWarpVol, uvw - vec3f(duv, 0.0, 0.0), 0.0).xyz;
+  let syP = textureSampleLevel(uShiftVol, sWarpVol, uvw + vec3f(0.0, duv, 0.0), 0.0).xyz;
+  let syM = textureSampleLevel(uShiftVol, sWarpVol, uvw - vec3f(0.0, duv, 0.0), 0.0).xyz;
+  let szP = textureSampleLevel(uShiftVol, sWarpVol, uvw + vec3f(0.0, 0.0, duv), 0.0).xyz;
+  let szM = textureSampleLevel(uShiftVol, sWarpVol, uvw - vec3f(0.0, 0.0, duv), 0.0).xyz;
+
+  m.beta = sv.xyz - vec3f(0.0, 0.0, wc.extShiftZ);
+  m.dBdx = (sxP - sxM) * inv2h;
+  m.dBdy = (syP - syM) * inv2h;
+  m.dBdz = (szP - szM) * inv2h;
+  m.t00 = ev.x;
+  m.theta = ev.y;
+  m.rEff = sv.w;
   return m;
+}
+
+fn evalEquatorialT00Slice(pCross: vec3f, E: f32) -> vec4f {
+  let maxXZ = max(abs(pCross.x), abs(pCross.z));
+  if (maxXZ >= E * 0.92) {
+    return vec4f(0.0);
+  }
+  let uvw = vec3f(pCross.x, 0.0, pCross.z) / (2.0 * E) + vec3f(0.5);
+  let ev = textureSampleLevel(uEnergyVol, sWarpVol, uvw, 0.0);
+  let t00 = ev.x;
+  let absT = abs(t00);
+  let amp = absT / (absT + 0.04);
+  let isoWave = 0.5 + 0.5 * cos(log(max(absT, 1e-5)) * 9.0);
+  let contour = smoothstep(0.90, 0.99, isoWave);
+
+  let negCol = mix(vec3f(0.04, 0.46, 1.00), vec3f(0.45, 0.95, 1.00), contour);
+  let posCol = mix(vec3f(1.00, 0.58, 0.12), vec3f(1.00, 0.92, 0.55), contour);
+  var col = select(negCol, posCol, t00 > 0.0);
+
+  let gx = abs(fract(pCross.x + 0.5) - 0.5);
+  let gz = abs(fract(pCross.z + 0.5) - 0.5);
+  let gridLine = 1.0 - smoothstep(0.014, 0.042, min(gx, gz));
+  col = mix(col, vec3f(0.52, 0.72, 0.95), gridLine * 0.25);
+
+  let edgeFade = 1.0 - smoothstep(0.72 * E, 0.92 * E, maxXZ);
+  let alpha = clamp((amp * 0.80 + gridLine * 0.08) * edgeFade, 0.0, 0.85);
+  let emit = col * (amp * (0.95 + 0.65 * contour) + gridLine * 0.10) * edgeFade;
+  return vec4f(emit, alpha);
 }
 
 struct GeodesicDeriv {
@@ -582,7 +560,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   let simTime = u.resolution_time_frame.z;
   let frameIndex = i32(round(u.resolution_time_frame.w));
-  let metricType = clamp(i32(round(u.camPos_metric.w)), 0, 2);
+  let metricType = clamp(i32(round(u.camPos_metric.w)), 0, 3);
+  let volExtent = max(uVolMeta.extent_R_sigma_vs.x, 2.0);
+  let sliceOverlayOn = uVolMeta.slice_metric_grid.x > 0.5;
   let v_s = max(u.camRight_vs.w, 0.0);
   let R = max(u.camUp_R.w, 0.5);
   let sigma = max(u.camFwd_sigma.w, 0.3);
@@ -664,16 +644,59 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var escaped = false;
   var runLoop = true;
 
+  var probeBestPos = pos;
+  var probeBestT00 : f32 = 0.0;
+  var probeBestTheta : f32 = 0.0;
+  var probeBestBeta = vec3f(0.0);
+  var probeBestREff : f32 = length(pos);
+  var probeHitMask : u32 = 0u;
+
   if (frameBlend < 0.01 && length(pos) > escapeR) {
     let tClose = -dot(pos, rayDir);
     if (tClose <= 0.0) {
       escaped = true;
       runLoop = false;
+      if (sliceOverlayOn && abs(rayDir.y) > 1e-5) {
+        let tPlane = -pos.y / rayDir.y;
+        if (tPlane > 0.0) {
+          let pPlane = pos + rayDir * tPlane;
+          let sl = evalEquatorialT00Slice(pPlane, volExtent);
+          if (sl.a > 1e-4) {
+            radiance += transmittance * sl.rgb;
+            transmittance *= (1.0 - sl.a);
+            let evPl = evalMetric(pPlane, wc);
+            probeBestPos = pPlane;
+            probeBestT00 = evPl.t00;
+            probeBestTheta = evPl.theta;
+            probeBestBeta = evPl.beta;
+            probeBestREff = evPl.rEff;
+            probeHitMask |= 8u;
+          }
+        }
+      }
     } else {
       let b2 = dot(pos, pos) - tClose * tClose;
       if (b2 >= escapeR * escapeR) {
         escaped = true;
         runLoop = false;
+        if (sliceOverlayOn && abs(rayDir.y) > 1e-5) {
+          let tPlane = -pos.y / rayDir.y;
+          if (tPlane > 0.0) {
+            let pPlane = pos + rayDir * tPlane;
+            let sl = evalEquatorialT00Slice(pPlane, volExtent);
+            if (sl.a > 1e-4) {
+              radiance += transmittance * sl.rgb;
+              transmittance *= (1.0 - sl.a);
+              let evPl = evalMetric(pPlane, wc);
+              probeBestPos = pPlane;
+              probeBestT00 = evPl.t00;
+              probeBestTheta = evPl.theta;
+              probeBestBeta = evPl.beta;
+              probeBestREff = evPl.rEff;
+              probeHitMask |= 8u;
+            }
+          }
+        }
         if (starStreaks > 0.001 && b2 < dustR * dustR) {
           let halfChord = sqrt(dustR * dustR - b2);
           let tStart = max(0.0, tClose - halfChord);
@@ -687,6 +710,24 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         }
       } else {
         let tEntEsc = tClose - sqrt(escapeR * escapeR - b2);
+        if (sliceOverlayOn && abs(rayDir.y) > 1e-5) {
+          let tPlane = -pos.y / rayDir.y;
+          if (tPlane > 0.0 && tPlane < tEntEsc) {
+            let pPlane = pos + rayDir * tPlane;
+            let sl = evalEquatorialT00Slice(pPlane, volExtent);
+            if (sl.a > 1e-4) {
+              radiance += transmittance * sl.rgb;
+              transmittance *= (1.0 - sl.a);
+              let evPl = evalMetric(pPlane, wc);
+              probeBestPos = pPlane;
+              probeBestT00 = evPl.t00;
+              probeBestTheta = evPl.theta;
+              probeBestBeta = evPl.beta;
+              probeBestREff = evPl.rEff;
+              probeHitMask |= 8u;
+            }
+          }
+        }
         if (starStreaks > 0.001 && b2 < dustR * dustR) {
           let tEntDust = max(0.0, tClose - sqrt(dustR * dustR - b2));
           if (tEntEsc > tEntDust) {
@@ -713,8 +754,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     }
 
     let r = length(pos);
-    // Flat-space inner core analytic jump (skipped for Lentz, stays strictly inside rFlatIn < rDustInner)
-    if (metricType != 2 && wc.rFlatIn > 0.25 && r < wc.rFlatIn - 0.05) {
+    // Flat-space inner core analytic jump (skipped for Lentz & Twin, stays strictly inside rFlatIn < rDustInner)
+    if (metricType < 2 && wc.rFlatIn > 0.25 && r < wc.rFlatIn - 0.05) {
       let kHat = k / max(kLen, 1e-6);
       let vFlat = -kHat + vec3f(0.0, 0.0, -wc.extShiftZ);
       let vFlatLen = length(vFlat);
@@ -770,6 +811,33 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let segLen = length(posNext - pos);
     let bnStep = fract(bn.y + f32(step) * 0.61803399);
     let kNextLen = length(kNext);
+
+    if (abs(k1.t00) > abs(probeBestT00)) {
+      let pm = evalMetric(pos, wc);
+      probeBestPos = pos;
+      probeBestT00 = pm.t00;
+      probeBestTheta = pm.theta;
+      probeBestBeta = pm.beta;
+      probeBestREff = pm.rEff;
+      if (abs(pm.t00) > 1e-4) { probeHitMask |= 4u; }
+    }
+
+    if (sliceOverlayOn && transmittance > 0.01 && pos.y * posNext.y <= 0.0 && abs(posNext.y - pos.y) > 1e-6) {
+      let tCross = clamp(-pos.y / (posNext.y - pos.y), 0.0, 1.0);
+      let pCross = mix(pos, posNext, tCross);
+      let sl = evalEquatorialT00Slice(pCross, volExtent);
+      if (sl.a > 1e-4) {
+        radiance += transmittance * sl.rgb;
+        transmittance *= (1.0 - sl.a);
+        probeBestPos = pCross;
+        let sm = evalMetric(pCross, wc);
+        probeBestT00 = sm.t00;
+        probeBestTheta = sm.theta;
+        probeBestBeta = sm.beta;
+        probeBestREff = sm.rEff;
+        probeHitMask |= 8u;
+      }
+    }
 
     let hasWall = (wallShimmer > 0.001) && (max(abs(k1.t00), abs(endT00)) > 1e-5 || max(abs(k1.theta), abs(endTheta)) > 1e-3);
     if (hasWall) {
@@ -883,6 +951,29 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     radiance += transmittance * skyColor;
   } else if (captured) {
     radiance = radiance * 0.12;
+  }
+
+  let probeEnabled = uProbeReq.z > 0.5;
+  if (probeEnabled) {
+    let pxF = floor(in.pos.x);
+    let pyF = floor(in.pos.y);
+    if (abs(pxF - uProbeReq.x) < 0.5 && abs(pyF - uProbeReq.y) < 0.5) {
+      if (escaped) { probeHitMask |= 1u; }
+      if (captured) { probeHitMask |= 2u; }
+      let hitCode = select(
+        select(
+          select(0.0, 1.0, (probeHitMask & 4u) != 0u),
+          2.0,
+          captured
+        ),
+        3.0,
+        (probeHitMask & 8u) != 0u
+      );
+      uProbeOut.metrics0 = vec4f(probeBestT00, probeBestTheta, gEff, length(probeBestBeta));
+      uProbeOut.metrics1 = vec4f(probeBestREff, degrees(bendAngle), f32(metricType), f32(probeHitMask));
+      uProbeOut.world_hit = vec4f(probeBestPos, hitCode);
+      uProbeOut.probe_meta = vec4f(pxF, pyF, 1.0, uProbeReq.w);
+    }
   }
 
   radiance = clamp(sanitizeVec3Zero(radiance), vec3f(0.0), vec3f(28.0));

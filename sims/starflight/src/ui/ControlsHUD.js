@@ -88,6 +88,15 @@ const CONTROL_SECTIONS = [
         format: (v) => v.toFixed(2),
       },
       {
+        type: 'segmented',
+        key: 'catalogMode',
+        label: 'Starfield Source',
+        options: [
+          { value: 1, label: 'Real Catalog' },
+          { value: 0, label: 'Procedural' },
+        ],
+      },
+      {
         type: 'range',
         key: 'starDensity',
         label: 'Starfield Density',

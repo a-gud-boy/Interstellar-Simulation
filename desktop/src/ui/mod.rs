@@ -14,6 +14,7 @@ pub use theme::configure_fonts;
 
 use crate::recorder::RecorderMode;
 use crate::renderer::SharedGpuAssets;
+use crate::renderer::cursor_probe::CursorProbeSnapshot;
 use crate::renderer::profiler::PassTimingsSnapshot;
 use crate::settings::QualityProfile;
 use crate::sims::{HudMetadata, SimId, Simulation};
@@ -23,12 +24,17 @@ pub struct HudState {
     pub help_open: bool,
     pub help_tab: hud::HelpTab,
     pub hud_hidden: bool,
+    pub auto_exposure: bool,
+    pub exposure_ev_bias: f32,
     pub vsync: bool,
     pub quality_profile: QualityProfile,
     pub dpr_cap: f32,
     pub interactive_drag_scale: bool,
     pub profiler_open: bool,
     pub profiler_snapshot: PassTimingsSnapshot,
+    pub cursor_probe_open: bool,
+    pub cursor_probe_snapshot: CursorProbeSnapshot,
+    pub cursor_screen_pos: Option<[f32; 2]>,
     pub physics_tour_open: bool,
     pub physics_tour_step: usize,
     pub recorder_mode: RecorderMode,
@@ -37,6 +43,9 @@ pub struct HudState {
     pub recording_active: bool,
     pub recording_frame: u32,
     pub recording_total_frames: u32,
+    pub cinema_capture_active: bool,
+    pub cinema_capture_samples: u32,
+    pub cinema_capture_target: u32,
     pub switcher_open: bool,
     pub switcher_query: String,
     pub switcher_focus_search: bool,
@@ -54,12 +63,17 @@ impl Default for HudState {
             help_open: false,
             help_tab: hud::HelpTab::Controls,
             hud_hidden: false,
+            auto_exposure: false,
+            exposure_ev_bias: 0.0,
             vsync: true,
             quality_profile: QualityProfile::Balanced,
             dpr_cap: 1.5,
             interactive_drag_scale: true,
             profiler_open: false,
             profiler_snapshot: PassTimingsSnapshot::default(),
+            cursor_probe_open: false,
+            cursor_probe_snapshot: CursorProbeSnapshot::default(),
+            cursor_screen_pos: None,
             physics_tour_open: false,
             physics_tour_step: 0,
             recorder_mode: RecorderMode::Turntable,
@@ -68,6 +82,9 @@ impl Default for HudState {
             recording_active: false,
             recording_frame: 0,
             recording_total_frames: 0,
+            cinema_capture_active: false,
+            cinema_capture_samples: 0,
+            cinema_capture_target: 128,
             switcher_open: false,
             switcher_query: String::new(),
             switcher_focus_search: false,
@@ -128,14 +145,18 @@ pub enum HudAction {
     TriggerSpecial,
     ResetCamera,
     CapturePng,
+    ToggleCinemaCapture,
     ToggleHud,
     ToggleDrawer,
     ToggleHelp,
+    SetAutoExposure(bool),
+    SetExposureEvBias(f32),
     SetVsync(bool),
     SetQualityProfile(QualityProfile),
     SetDprCap(f32),
     SetInteractiveDragScale(bool),
     ToggleProfiler,
+    ToggleCursorProbe,
     TogglePhysicsTour,
     StepPhysicsTour(i32),
     SelectTourCallout(usize),
@@ -220,6 +241,19 @@ pub fn draw_hud(
         );
     }
 
+    if hud.cursor_probe_open && sim.supports_cursor_probe() {
+        hud::draw_cursor_probe_pill(
+            ctx,
+            sim.id(),
+            &hud.cursor_probe_snapshot,
+            hud.cursor_screen_pos,
+            &theme,
+            screen_size,
+            glass_tex_id,
+            &mut actions,
+        );
+    }
+
     if hud.physics_tour_open {
         let preset_id = sim
             .active_preset_index()
@@ -239,6 +273,7 @@ pub fn draw_hud(
     }
 
     hud::draw_recording_pill(ctx, hud, screen_size, glass_tex_id, &mut actions);
+    hud::draw_cinema_capture_pill(ctx, hud, &theme, screen_size, glass_tex_id, &mut actions);
     if !hud.physics_tour_open {
         hud::draw_bottom_left_hint(ctx, meta.hint_text, screen_size);
     }
@@ -247,6 +282,7 @@ pub fn draw_hud(
         sim,
         &meta,
         hud.physics_tour_open,
+        hud.cinema_capture_active,
         &theme,
         screen_size,
         glass_tex_id,
