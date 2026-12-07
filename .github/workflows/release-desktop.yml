@@ -104,6 +104,21 @@ jobs:
         with:
           workspaces: desktop
 
+      - name: Enable Windows SDK DXC (dxcompiler.dll) for wgpu DX12
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "dxcompiler.dll" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -like "*\x64" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dxc) {
+            throw "Windows SDK x64 dxcompiler.dll not found"
+          }
+          $dxcDir = $dxc.DirectoryName
+          Write-Host "Using Windows SDK DXC from $dxcDir"
+          Add-Content -Path $env:GITHUB_PATH -Value $dxcDir
+          Add-Content -Path $env:GITHUB_ENV -Value "DXC_DIR=$dxcDir"
+
       - name: Run deterministic physics parity & WGSL shader validation tests
         run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation -- --test-threads=1
 
@@ -116,8 +131,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path desktop/target/release-bundle | Out-Null
+          $files = @("desktop/target/x86_64-pc-windows-msvc/release/interstellar-desktop.exe")
+          foreach ($dll in @("dxcompiler.dll", "dxil.dll")) {
+            $dllPath = Join-Path $env:DXC_DIR $dll
+            if (Test-Path $dllPath) {
+              $files += $dllPath
+            }
+          }
+          Write-Host "Bundling Windows release files: $($files -join ', ')"
           Compress-Archive `
-            -Path desktop/target/x86_64-pc-windows-msvc/release/interstellar-desktop.exe `
+            -Path $files `
             -DestinationPath desktop/target/release-bundle/Interstellar-windows-x86_64.zip `
             -Force
 
