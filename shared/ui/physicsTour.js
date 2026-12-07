@@ -4,6 +4,7 @@
  */
 
 import { getPresetTour } from './physicsTourData.js';
+import { renderMathText } from './mathFormat.js';
 
 export function createPhysicsTour({
   simId,
@@ -142,17 +143,17 @@ export function createPhysicsTour({
     const current = tour.callouts[activeStep];
 
     eyebrowEl.textContent = `Physics tour · ${activeStep + 1} / ${count}`;
-    headlineEl.textContent = tour.headline;
-    formulaEl.textContent = tour.formula;
-    summaryEl.textContent = tour.summary;
+    renderMathText(headlineEl, tour.headline);
+    renderMathText(formulaEl, tour.formula);
+    renderMathText(summaryEl, tour.summary);
 
     const liveText = getTelemetrySummary?.() || '';
     liveNoteEl.textContent = liveText;
     liveNoteEl.hidden = !liveText;
 
-    calloutTitleEl.textContent = `${activeStep + 1}. ${current.title}`;
-    calloutMetricEl.textContent = current.metric;
-    calloutDetailEl.textContent = current.detail;
+    renderMathText(calloutTitleEl, `${activeStep + 1}. ${current.title}`);
+    renderMathText(calloutMetricEl, current.metric);
+    renderMathText(calloutDetailEl, current.detail);
 
     // Render pins
     pinsLayerEl.textContent = '';

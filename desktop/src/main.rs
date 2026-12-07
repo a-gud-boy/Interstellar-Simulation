@@ -1393,7 +1393,11 @@ impl RuntimeState {
                     if let Some(sr) = &mut self.sim_rt
                         && sr.sim.id() == SimId::LensCluster
                     {
-                        let next_mode = if sr.sim.get_i32("dragMode") == 2 { 0 } else { 2 };
+                        let next_mode = if sr.sim.get_i32("dragMode") == 2 {
+                            0
+                        } else {
+                            2
+                        };
                         let _ = sr.sim.set_i32("dragMode", next_mode);
                         self.needs_redraw = true;
                     }
@@ -1709,8 +1713,8 @@ impl RuntimeState {
             if outcome.reset_accumulation {
                 sr.post.reset_accumulation(true);
             }
-            let cancel_cinema_moved = cinema_target.is_some()
-                && (outcome.camera_moved || outcome.reset_accumulation);
+            let cancel_cinema_moved =
+                cinema_target.is_some() && (outcome.camera_moved || outcome.reset_accumulation);
 
             let mut post_params = sr.sim.post_params(outcome.camera_moved, outcome.sim_time);
             if cinema_target.is_some() {
@@ -1759,7 +1763,9 @@ impl RuntimeState {
                     self.hud.cursor_screen_pos =
                         Some([cx as f32 / ppp.max(1.0), cy as f32 / ppp.max(1.0)]);
                 } else {
-                    sr.assets.cursor_probe.set_cursor_normalized(0.5, 0.5, false);
+                    sr.assets
+                        .cursor_probe
+                        .set_cursor_normalized(0.5, 0.5, false);
                     self.hud.cursor_screen_pos = None;
                 }
             } else {
@@ -1851,8 +1857,8 @@ impl RuntimeState {
             if let Some(cap) = cinema_target {
                 self.hud.cinema_capture_samples = sample_count.min(cap);
             }
-            let cinema_ready_to_finish = cinema_target.is_some_and(|cap| sample_count >= cap)
-                && !cancel_cinema_moved;
+            let cinema_ready_to_finish =
+                cinema_target.is_some_and(|cap| sample_count >= cap) && !cancel_cinema_moved;
             let hud_max_samples = cinema_target.unwrap_or(MAX_PROGRESSIVE_SAMPLES);
             let glass_tex_id = if self.hud.hud_hidden {
                 None

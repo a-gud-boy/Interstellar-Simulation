@@ -783,7 +783,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let wallDist = abs(k1.rEff - R);
     let safeDistStep = wc.wallStep + 0.40 * max(wallDist - wc.invSigma16, 0.0);
     let maxSp = min(0.32 * R, safeDistStep) * qualScale;
-    let ds = maxSp / speedCap;
+    var ds = maxSp / speedCap;
+    if (step == 0) {
+      ds *= mix(0.20, 1.0, bn.x);
+    }
 
     var posNext: vec3f;
     var kNext: vec3f;
@@ -841,16 +844,25 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
     let hasWall = (wallShimmer > 0.001) && (max(abs(k1.t00), abs(endT00)) > 1e-5 || max(abs(k1.theta), abs(endTheta)) > 1e-3);
     if (hasWall) {
-      let nVol = clamp(i32(ceil(segLen / 0.18)), 1, 5);
+      let nVol = clamp(i32(ceil(segLen / 0.16)), 1, 5);
       let subLen = segLen / f32(nVol);
+      let invVolSpan = 0.5 / max(volExtent, 2.0);
       for (var vsIdx: i32 = 0; vsIdx < 5; vsIdx++) {
         if (vsIdx >= nVol) { break; }
         let subBn = fract(bnStep + f32(vsIdx) * 0.61803399);
         let uSub = (f32(vsIdx) + subBn) / f32(nVol);
         let sPos = mix(pos, posNext, uSub);
         let kSubLen = mix(kLen, kNextLen, uSub);
-        let t00Sub = mix(k1.t00, endT00, uSub);
-        let thetaSub = mix(k1.theta, endTheta, uSub);
+        var t00Sub = mix(k1.t00, endT00, uSub);
+        var thetaSub = mix(k1.theta, endTheta, uSub);
+        if (nVol > 1) {
+          let maxSub = max(abs(sPos.x), max(abs(sPos.y), abs(sPos.z)));
+          if (maxSub < volExtent * 0.96) {
+            let evSub = textureSampleLevel(uEnergyVol, sWarpVol, sPos * invVolSpan + vec3f(0.5), 0.0);
+            t00Sub = evSub.x;
+            thetaSub = evSub.y;
+          }
+        }
 
         let ws = evalWallShimmer(sPos, t00Sub, thetaSub, kSubLen, wc, wallShimmer);
         let volEmit = ws.emit;

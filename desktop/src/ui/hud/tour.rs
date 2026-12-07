@@ -584,11 +584,8 @@ pub(crate) fn draw_cinema_capture_pill(
                         ui.horizontal(|ui| {
                             let (dot_r, _) =
                                 ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot_r.center(),
-                                4.0,
-                                theme.accent_bright,
-                            );
+                            ui.painter()
+                                .circle_filled(dot_r.center(), 4.0, theme.accent_bright);
                             let txt = format!(
                                 "CINEMA {}/{} · rgba32float",
                                 hud.cinema_capture_samples, hud.cinema_capture_target

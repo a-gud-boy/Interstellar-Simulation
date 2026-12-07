@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "0.1.5.1 beta";
+pub const APP_VERSION: &str = "0.1.5.2 beta";
 
 pub mod assets;
 pub mod recorder;
@@ -10,10 +10,8 @@ pub mod ui;
 pub mod shaders {
     use std::borrow::Cow;
 
-    pub const SHADER_F16_ALIAS_BLOCK_F32: &str =
-        "// @shader-f16-aliases\nalias Half = f32;\nalias Half3 = vec3<f32>;\nalias Half4 = vec4<f32>;";
-    pub const SHADER_F16_ALIAS_BLOCK_F16: &str =
-        "enable f16;\n// @shader-f16-aliases (f16)\nalias Half = f16;\nalias Half3 = vec3<f16>;\nalias Half4 = vec4<f16>;";
+    pub const SHADER_F16_ALIAS_BLOCK_F32: &str = "// @shader-f16-aliases\nalias Half = f32;\nalias Half3 = vec3<f32>;\nalias Half4 = vec4<f32>;";
+    pub const SHADER_F16_ALIAS_BLOCK_F16: &str = "enable f16;\n// @shader-f16-aliases (f16)\nalias Half = f16;\nalias Half3 = vec3<f16>;\nalias Half4 = vec4<f16>;";
 
     pub const FULLSCREEN_VERT: &str = include_str!("../../shared/shaders/fullscreen_vert.wgsl");
     pub const MIPMAP: &str = include_str!("../../shared/shaders/mipmap.wgsl");
@@ -31,8 +29,7 @@ pub mod shaders {
     pub const POST_COMPOSITE: &str = include_str!("../../shared/shaders/post_composite.wgsl");
     pub const POST_HISTOGRAM: &str = include_str!("../../shared/shaders/post_histogram.wgsl");
     pub const POST_EXPOSURE: &str = include_str!("../../shared/shaders/post_exposure.wgsl");
-    pub const POST_CINEMA_ACCUM: &str =
-        include_str!("../../shared/shaders/post_cinema_accum.wgsl");
+    pub const POST_CINEMA_ACCUM: &str = include_str!("../../shared/shaders/post_cinema_accum.wgsl");
     pub const GLASS_BLUR: &str = include_str!("../shaders/glass_blur.wgsl");
     pub const BLIT: &str = include_str!("../shaders/blit.wgsl");
 
@@ -62,8 +59,7 @@ pub mod shaders {
     pub const LENS_FIELD_BAKE: &str =
         include_str!("../../sims/lens-cluster/src/shaders/lens_field_bake.wgsl");
     pub const TDE: &str = include_str!("../../sims/tde/src/shaders/tde.wgsl");
-    pub const TDE_PARTICLES: &str =
-        include_str!("../../sims/tde/src/shaders/tde_particles.wgsl");
+    pub const TDE_PARTICLES: &str = include_str!("../../sims/tde/src/shaders/tde_particles.wgsl");
     pub const TDE_SPLAT: &str = include_str!("../../sims/tde/src/shaders/tde_splat.wgsl");
 
     pub fn supports_shader_f16(src: &str) -> bool {

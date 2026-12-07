@@ -251,8 +251,8 @@ fn evalTidalDebris(
     let turb = textureSampleLevel(uVolumeNoise, sVolume, nUV, 0.0);
     let lobeScale = vec3f(1.25, 0.72 + 0.35 * phase, 1.45);
     let rPlume = length(dShock / lobeScale);
-    let nozzleCore = exp(-rPlume * rPlume * 0.65) * (0.45 + 0.95 * turb.g);
-    let reprocHalo = exp(-rShockDist * rShockDist * 0.055) * (0.35 + 0.65 * turb.r) * (0.35 + 0.65 * phase);
+    let nozzleCore = exp(-rPlume * rPlume * 0.78) * (0.45 + 0.95 * turb.g);
+    let reprocHalo = exp(-rShockDist * rShockDist * 0.115) * (0.35 + 0.65 * turb.r) * (0.35 + 0.65 * phase);
 
     let phaseShock = smoothstep(0.14, 0.45, phase) * (1.0 - 0.35 * smoothstep(0.72, 1.0, phase));
     let holeDim = select(1.0, 0.22, swallowed);
@@ -260,8 +260,8 @@ fn evalTidalDebris(
 
     let nozzleCol = sampleBlackbody(u.shockPosConsts.w) * vec3f(0.88, 0.96, 1.15);
     let haloCol   = sampleBlackbody(mix(12500.0, 21000.0, 0.5 * turb.r)) * vec3f(1.04, 0.86, 1.08);
-    outS.emission += (nozzleCol * (nozzleCore * 4.4) + haloCol * (reprocHalo * 0.95)) * sGain;
-    outS.extinction += (nozzleCore * 0.32 + reprocHalo * 0.14) * shockInt * holeDim;
+    outS.emission += (nozzleCol * (nozzleCore * 1.45) + haloCol * (reprocHalo * 0.20)) * sGain;
+    outS.extinction += (nozzleCore * 0.55 + reprocHalo * 0.24) * shockInt * holeDim;
   }
 
   // --- B. Disrupted Stellar Core (dominant at early tdePhase, Roche elongated) ---
@@ -331,10 +331,10 @@ fn evalTidalDebris(
       let col = sampleBlackbody(tempShifted);
 
       let dens = splatDens * filament * streamDens * select(1.0, 0.42, swallowed);
-      let proxBoost = 1.0 + 0.85 * clamp(rpVis / max(rKerr, rpVis * 0.7), 0.2, 1.6) + 1.45 * emergentShock * shockGate;
-      let emissiveGain = proxBoost * beaming * camDistFade * 1.15;
+      let proxBoost = 1.0 + 0.45 * clamp(rpVis / max(rKerr, rpVis * 0.7), 0.2, 1.4) + 0.65 * emergentShock * shockGate;
+      let emissiveGain = proxBoost * beaming * camDistFade * 0.36;
       outS.emission += col * (dens * emissiveGain);
-      outS.extinction += dens * (0.26 + 0.34 * filament);
+      outS.extinction += dens * (0.42 + 0.46 * filament);
     }
   }
 
@@ -413,8 +413,8 @@ fn evalCircularDisk(
 
   let swallowedDim = select(1.0, 0.18, u.modes_pad.w != 0);
   let dens = vDens * rProf * structFac * diskDens * phaseDisk * swallowedDim;
-  outD.emission = col * (dens * 1.55 * beaming * camDistFade);
-  outD.extinction = dens * 0.34;
+  outD.emission = col * (dens * 0.68 * beaming * camDistFade);
+  outD.extinction = dens * 0.42;
   return outD;
 }
 

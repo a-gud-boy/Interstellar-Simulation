@@ -706,7 +706,7 @@ async function decodeImageSource(url) {
 
   if (typeof createImageBitmap === 'function') {
     return createImageBitmap(blob, {
-      imageOrientation: 'none',
+      imageOrientation: 'from-image',
       premultiplyAlpha: 'none',
     });
   }

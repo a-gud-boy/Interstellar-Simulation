@@ -340,7 +340,10 @@ pub struct StarflightTelemetry {
     pub aberration_strength: f64,
 }
 
-fn compute_brachistochrone_full(proper_time_yr: f64, accel_g: f64) -> (f64, f64, f64, &'static str) {
+fn compute_brachistochrone_full(
+    proper_time_yr: f64,
+    accel_g: f64,
+) -> (f64, f64, f64, &'static str) {
     let tau = proper_time_yr.max(0.0);
     let safe_accel = accel_g.max(0.05);
     let half_tau = (BRACHISTOCHRONE_HALF_TAU_BASE_YR / safe_accel).max(0.25);
@@ -391,8 +394,7 @@ pub fn compute_brachistochrone_rapidity_and_coord_time(
     proper_time_yr: f64,
     accel_g: f64,
 ) -> (f64, f64, &'static str) {
-    let (rapidity, coord_time_yr, _, phase) =
-        compute_brachistochrone_full(proper_time_yr, accel_g);
+    let (rapidity, coord_time_yr, _, phase) = compute_brachistochrone_full(proper_time_yr, accel_g);
     (rapidity, coord_time_yr, phase)
 }
 
@@ -1171,7 +1173,12 @@ impl StarflightSim {
                 tel.coord_time_yr as f32,
                 tel.visual_pace as f32,
             ],
-            extra_params: [self.beaming_gain, self.cmb_temp_scale, catalog_mode_f, ship_pos_pc],
+            extra_params: [
+                self.beaming_gain,
+                self.cmb_temp_scale,
+                catalog_mode_f,
+                ship_pos_pc,
+            ],
         }
     }
 }

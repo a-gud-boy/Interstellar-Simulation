@@ -216,6 +216,29 @@ impl AdaptiveTilePass {
         false
     }
 
+    pub fn set_thresholds(
+        &mut self,
+        queue: &wgpu::Queue,
+        contrast_threshold: f32,
+        curvature_threshold: f32,
+        grad_threshold: f32,
+    ) {
+        if (self.contrast_threshold - contrast_threshold).abs() < 1e-5
+            && (self.curvature_threshold - curvature_threshold).abs() < 1e-5
+            && (self.grad_threshold - grad_threshold).abs() < 1e-5
+        {
+            return;
+        }
+        self.contrast_threshold = contrast_threshold;
+        self.curvature_threshold = curvature_threshold;
+        self.grad_threshold = grad_threshold;
+        if self.total_tiles > 0 {
+            let thresholds: [f32; 4] =
+                [contrast_threshold, curvature_threshold, grad_threshold, 0.0];
+            queue.write_buffer(&self.uniform_buf, 16, bytemuck::cast_slice(&thresholds));
+        }
+    }
+
     pub fn encode_classify(
         &self,
         device: &wgpu::Device,

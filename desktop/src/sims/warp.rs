@@ -2091,7 +2091,16 @@ impl Simulation for WarpDriveSim {
         }
 
         if metric_changed {
-            let bake_u: [f32; 8] = [extent, r, sigma, v_s, METRIC_GRID_SIZE as f32, metric_f, 0.0, 0.0];
+            let bake_u: [f32; 8] = [
+                extent,
+                r,
+                sigma,
+                v_s,
+                METRIC_GRID_SIZE as f32,
+                metric_f,
+                0.0,
+                0.0,
+            ];
             assets
                 .queue
                 .write_buffer(&self.bake_ubo, 0, bytemuck::cast_slice(&bake_u));
@@ -2125,7 +2134,13 @@ impl Simulation for WarpDriveSim {
                 rp2.set_bind_group(0, &self.reduce_bg, &[]);
                 rp2.dispatch_workgroups(1, 1, 1);
             }
-            encoder.copy_buffer_to_buffer(&self.reduce_result_buf, 0, &self.reduce_staging_buf, 0, 16);
+            encoder.copy_buffer_to_buffer(
+                &self.reduce_result_buf,
+                0,
+                &self.reduce_staging_buf,
+                0,
+                16,
+            );
             self.staging_copy_submitted = true;
         }
 

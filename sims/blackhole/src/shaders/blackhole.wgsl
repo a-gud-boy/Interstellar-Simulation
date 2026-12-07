@@ -967,9 +967,18 @@ fn traceBlackholeGeodesic(
     localRay.z * u.camForward_diskDens.xyz
   );
   let bendAngle = acos(clamp(dot(initWorldDir, safeSkyDir), -1.0, 1.0));
-  let photonProx = exp(-pow(max(rayRMin - rPlus * 1.05, 0.0) / max(0.85 * rPlus, 0.35), 2.0));
+  let isDarkShadowInterior = captured && accumTau < 0.02;
+  let photonProx = select(
+    exp(-pow(max(rayRMin - rPlus * 1.05, 0.0) / max(0.85 * rPlus, 0.35), 2.0)),
+    0.0,
+    isDarkShadowInterior
+  );
   let bendHint = smoothstep(0.22, 1.15, bendAngle);
-  let curvHint = clamp(max(photonProx * 0.92, bendHint * (0.55 + 0.45 * clamp(accumTau, 0.0, 1.0))), 0.0, 1.0);
+  let curvHint = select(
+    clamp(max(photonProx * 0.90, bendHint * (0.50 + 0.40 * clamp(accumTau, 0.0, 1.0))), 0.0, 0.90),
+    0.0,
+    isDarkShadowInterior
+  );
 
   if (isProbePixel) {
     var hitCode : f32 = 0.0;
@@ -1112,10 +1121,11 @@ fn cs_primary(
   let qxB = sQuadDir[lid.y * 8u + qx0 + 1u];
   let qyA = sQuadDir[qy0 * 8u + lid.x];
   let qyB = sQuadDir[(qy0 + 1u) * 8u + lid.x];
-  let sideEdge = abs(qxB.w - qxA.w) + abs(qyB.w - qyA.w) + select(1.0, 0.0, tr.escaped);
+  let silEdge = abs(qxB.w - qxA.w) + abs(qyB.w - qyA.w);
+  let sideEdge = silEdge + select(1.0, 0.0, tr.escaped);
 
   let finalRgb = shadeBlackholeSky(tr, vec2f(clamped) + vec2f(0.5), qxA.xyz, qxB.xyz, qyA.xyz, qyB.xyz, sideEdge, 1.0);
-  let curvOut = clamp(max(tr.curvHint, clamp(sideEdge, 0.0, 1.0)), 0.0, 1.0);
+  let curvOut = clamp(max(tr.curvHint, clamp(silEdge, 0.0, 1.0)), 0.0, 1.0);
 
   if (inBounds) {
     textureStore(uSceneOut, vec2i(gid.xy), vec4f(finalRgb, curvOut));

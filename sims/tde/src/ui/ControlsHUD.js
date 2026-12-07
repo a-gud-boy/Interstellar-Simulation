@@ -4,6 +4,7 @@
  */
 
 import { renderWebGPUErrorOverlay } from '../../../../shared/engine/SimAppShell.js';
+import { renderMathText } from '../../../../shared/ui/mathFormat.js';
 
 const CONTROL_SECTIONS = [
   {
@@ -23,7 +24,7 @@ const CONTROL_SECTIONS = [
       {
         type: 'range',
         key: 'bhMassM6',
-        label: 'SMBH Mass (M_BH)',
+        label: 'SMBH Mass (10⁶ M☉)',
         min: 0.2,
         max: 120.0,
         step: 0.2,
@@ -33,7 +34,7 @@ const CONTROL_SECTIONS = [
       {
         type: 'range',
         key: 'beta',
-        label: 'Penetration (β = r_t/r_p)',
+        label: 'Penetration (β = rₜ/rₚ)',
         min: 0.4,
         max: 6.5,
         step: 0.05,
@@ -559,7 +560,11 @@ export function createHUD({
       );
     }
     if (Number.isFinite(tel.rPeriRg)) {
-      setTextIfChanged(telPericenter, textCache, 'peri', `${tel.rPeriRg.toFixed(1)} r_g`);
+      const nextPeri = `${tel.rPeriRg.toFixed(1)} r_g`;
+      if (telPericenter && textCache.peri !== nextPeri) {
+        textCache.peri = nextPeri;
+        renderMathText(telPericenter, nextPeri);
+      }
     }
     if (Number.isFinite(tel.precessDeg)) {
       setTextIfChanged(telPrecession, textCache, 'precess', `${tel.precessDeg.toFixed(1)}°`);

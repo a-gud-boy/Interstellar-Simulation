@@ -1,4 +1,14 @@
 use interstellar_desktop::shaders;
+use std::sync::{Mutex, MutexGuard};
+
+/// Serializes headless `wgpu::Instance` / `Device` creation across integration
+/// tests so software DX12 WARP (Windows CI) and Vulkan/Lavapipe drivers never
+/// race on concurrent device lifecycles (`0xc0000005` / `SIGSEGV`).
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn gpu_test_lock() -> MutexGuard<'static, ()> {
+    GPU_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 #[test]
 fn validate_all_wgsl_shaders_with_naga() {
@@ -79,6 +89,7 @@ fn validate_all_wgsl_shaders_with_naga() {
 
 #[test]
 fn validate_all_wgsl_shaders_with_wgpu() {
+    let _gpu_guard = gpu_test_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -170,6 +181,7 @@ fn validate_all_wgsl_shaders_with_wgpu() {
 
 #[test]
 fn validate_auto_exposure_compute_pipeline() {
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::post::{ExposureState, PostPipeline};
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -320,11 +332,12 @@ fn validate_auto_exposure_compute_pipeline() {
 
 #[test]
 fn validate_blackhole_cursor_probe_readback() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::renderer::cursor_probe::CursorProbeSnapshot;
     use interstellar_desktop::sims::blackhole::BlackholeSim;
     use interstellar_desktop::sims::{SimInput, Simulation};
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -485,6 +498,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 
 #[test]
 fn validate_compute_bloom_and_anamorphic_pipeline() {
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::post::{PostFrameParams, PostPipeline, PostTuning};
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -645,7 +659,9 @@ fn validate_compute_bloom_and_anamorphic_pipeline() {
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map bloom staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map bloom staging");
         let mut out = Vec::with_capacity((w * h) as usize);
         for y in 0..h as usize {
             let row_start = y * padded as usize;
@@ -688,7 +704,11 @@ fn validate_compute_bloom_and_anamorphic_pipeline() {
         "Expected radial bloom glow around (32,32); got center={b_center}, h={b_horiz}, v={b_vert}"
     );
 
-    let ana = readback_rgba16f(&post.ana_rt_b.texture, post.ana_rt_b.width, post.ana_rt_b.height);
+    let ana = readback_rgba16f(
+        &post.ana_rt_b.texture,
+        post.ana_rt_b.width,
+        post.ana_rt_b.height,
+    );
     assert!(
         ana.iter()
             .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3].is_finite()),
@@ -703,7 +723,11 @@ fn validate_compute_bloom_and_anamorphic_pipeline() {
     let a_right = a_idx(25, 16);
     let a_top = a_idx(16, 4);
     assert!(
-        a_center > 0.002 && a_left > 0.001 && a_right > 0.001 && (a_left - a_right).abs() < 1e-4 && a_top < 1e-5,
+        a_center > 0.002
+            && a_left > 0.001
+            && a_right > 0.001
+            && (a_left - a_right).abs() < 1e-4
+            && a_top < 1e-5,
         "Expected horizontal anamorphic streak at y=16; got center={a_center}, left={a_left}, right={a_right}, top={a_top}"
     );
 
@@ -724,6 +748,7 @@ fn validate_compute_bloom_and_anamorphic_pipeline() {
 
 #[test]
 fn validate_cinema_accum_f32_precision() {
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::post::PostPipeline;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -749,7 +774,9 @@ fn validate_cinema_accum_f32_precision() {
     let adapter = match adapter {
         Ok(adapter) => adapter,
         Err(err) => {
-            eprintln!("Skipping validate_cinema_accum_f32_precision (no adapter available: {err:?})");
+            eprintln!(
+                "Skipping validate_cinema_accum_f32_precision (no adapter available: {err:?})"
+            );
             return;
         }
     };
@@ -913,7 +940,9 @@ fn validate_cinema_accum_f32_precision() {
         let slice = buf_staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map cinema buf staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map cinema buf staging");
         let words: &[f32] = bytemuck::cast_slice(&view);
         for px in words.as_chunks::<4>().0 {
             assert!(
@@ -931,7 +960,9 @@ fn validate_cinema_accum_f32_precision() {
         let slice = tex_staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map cinema tex staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map cinema tex staging");
         let words: &[u16] = bytemuck::cast_slice(&view);
         for c in words.as_chunks::<4>().0 {
             let r = f16_to_f32(c[0]);
@@ -964,7 +995,9 @@ fn validate_cinema_accum_f32_precision() {
         let slice = buf_staging.slice(0..16);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map cinema reset staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map cinema reset staging");
         let words: &[f32] = bytemuck::cast_slice(&view);
         assert!(
             (words[0] - 2.0).abs() < 1e-4
@@ -984,6 +1017,7 @@ fn validate_cinema_accum_f32_precision() {
 
 #[test]
 fn validate_reprojected_taa_motion_and_disocclusion() {
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::post::{FramePlan, PostPipeline, TaaCameraFrame};
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -1192,7 +1226,14 @@ fn validate_reprojected_taa_motion_and_disocclusion() {
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|c| [f16_to_f32(c[0]), f16_to_f32(c[1]), f16_to_f32(c[2]), f16_to_f32(c[3])])
+            .map(|c| {
+                [
+                    f16_to_f32(c[0]),
+                    f16_to_f32(c[1]),
+                    f16_to_f32(c[2]),
+                    f16_to_f32(c[3]),
+                ]
+            })
             .collect()
     };
 
@@ -1201,8 +1242,14 @@ fn validate_reprojected_taa_motion_and_disocclusion() {
     let sin_t = theta.sin();
     let cos_t = theta.cos();
 
-    let cam_prev_rot = TaaCameraFrame::rotation_only([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], fov_y);
-    let cam_cur_rot = TaaCameraFrame::rotation_only([cos_t, 0.0, -sin_t], [0.0, 1.0, 0.0], [sin_t, 0.0, cos_t], fov_y);
+    let cam_prev_rot =
+        TaaCameraFrame::rotation_only([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], fov_y);
+    let cam_cur_rot = TaaCameraFrame::rotation_only(
+        [cos_t, 0.0, -sin_t],
+        [0.0, 1.0, 0.0],
+        [sin_t, 0.0, cos_t],
+        fov_y,
+    );
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
@@ -1263,7 +1310,10 @@ fn validate_reprojected_taa_motion_and_disocclusion() {
 
     let px_rot = read_taa_px(&post);
     for c in &px_rot {
-        assert!(c.iter().all(|v| v.is_finite()), "Non-finite TAA output: {c:?}");
+        assert!(
+            c.iter().all(|v| v.is_finite()),
+            "Non-finite TAA output: {c:?}"
+        );
     }
     let shifted_val = px_rot[32 * w as usize + 24][0];
     let old_spot_val = px_rot[32 * w as usize + 32][0];
@@ -1300,7 +1350,11 @@ fn validate_reprojected_taa_motion_and_disocclusion() {
 
     // Seed Frame 1 with centered subject around (32, 32) = 4.0 (while x=40 is 0.0)
     write_scene_fn(&post.scene_rt.texture, &|x, y| {
-        if (29..=35).contains(&x) && (29..=35).contains(&y) { 4.0 } else { 0.0 }
+        if (29..=35).contains(&x) && (29..=35).contains(&y) {
+            4.0
+        } else {
+            0.0
+        }
     });
     post.set_camera_frame(Some(cam_prev_orb));
     let mut enc3 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1364,6 +1418,7 @@ fn validate_reprojected_taa_motion_and_disocclusion() {
 
 #[test]
 fn validate_shader_f16_post_pipeline_parity() {
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::post::{PostFrameParams, PostPipeline, PostTuning};
     use interstellar_desktop::renderer::{optional_device_features, readback_rgba8_texture};
 
@@ -1530,7 +1585,10 @@ fn validate_shader_f16_post_pipeline_parity() {
         queue.submit([enc.finish()]);
     }
     let val_err = pollster::block_on(scope.pop());
-    assert!(val_err.is_none(), "f16 post parity hit validation error: {val_err:?}");
+    assert!(
+        val_err.is_none(),
+        "f16 post parity hit validation error: {val_err:?}"
+    );
 
     let readback_rgba16f = |tex: &wgpu::Texture, rw: u32, rh: u32| -> Vec<[f32; 4]> {
         let unpadded = rw * 8;
@@ -1570,7 +1628,9 @@ fn validate_shader_f16_post_pipeline_parity() {
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map f16 parity staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map f16 parity staging");
         let mut out = Vec::with_capacity((rw * rh) as usize);
         for y in 0..rh as usize {
             let row_start = y * padded as usize;
@@ -1598,7 +1658,10 @@ fn validate_shader_f16_post_pipeline_parity() {
         let mut max_energy = 0.0_f32;
         for (pa, pb) in a.iter().zip(b.iter()) {
             for c in 0..3 {
-                assert!(pa[c].is_finite() && pb[c].is_finite(), "{label} produced non-finite pixel");
+                assert!(
+                    pa[c].is_finite() && pb[c].is_finite(),
+                    "{label} produced non-finite pixel"
+                );
                 max_energy = max_energy.max(pa[c]);
                 let d = (pa[c] - pb[c]).abs();
                 let rel = d / pa[c].abs().max(1.0);
@@ -1612,7 +1675,10 @@ fn validate_shader_f16_post_pipeline_parity() {
             "[{label} f16 vs f32] max_energy={max_energy:.4} max_diff={max_diff:.6} max_rel_diff={max_rel_diff:.6} mean_diff={mean_diff:.6}"
         );
         assert!(max_energy > 0.1, "{label} had trivial energy {max_energy}");
-        assert!(max_rel_diff < 0.005, "{label} max_rel_diff {max_rel_diff} >= 0.005");
+        assert!(
+            max_rel_diff < 0.005,
+            "{label} max_rel_diff {max_rel_diff} >= 0.005"
+        );
         assert!(mean_diff < 0.003, "{label} mean_diff {mean_diff} >= 0.003");
     };
 
@@ -1644,7 +1710,12 @@ fn validate_shader_f16_post_pipeline_parity() {
     let comp16 = readback_rgba8_texture(&device, &queue, &post_auto.composite_rt.texture, w, h);
     let mut max_u8_diff = 0_u8;
     let mut mse = 0.0_f64;
-    for (p32, p16) in comp32.as_chunks::<4>().0.iter().zip(comp16.as_chunks::<4>().0.iter()) {
+    for (p32, p16) in comp32
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(comp16.as_chunks::<4>().0.iter())
+    {
         for c in 0..3 {
             let d = p32[c].abs_diff(p16[c]);
             max_u8_diff = max_u8_diff.max(d);
@@ -1658,12 +1729,16 @@ fn validate_shader_f16_post_pipeline_parity() {
         10.0 * ((255.0_f64 * 255.0_f64) / mse).log10()
     };
     println!("[composite_rt f16 vs f32] max_u8_diff={max_u8_diff} PSNR={psnr:.2} dB");
-    assert!(max_u8_diff <= 2, "composite_rt max_u8_diff {max_u8_diff} > 2");
+    assert!(
+        max_u8_diff <= 2,
+        "composite_rt max_u8_diff {max_u8_diff} > 2"
+    );
     assert!(psnr > 50.0, "composite_rt PSNR {psnr:.2} <= 50.0 dB");
 }
 
 #[test]
 fn validate_adaptive_tile_classify_and_indirect_refine() {
+    let _gpu_guard = gpu_test_lock();
     use std::sync::Arc;
 
     use interstellar_desktop::renderer::SharedGpuAssets;
@@ -1700,7 +1775,8 @@ fn validate_adaptive_tile_classify_and_indirect_refine() {
         }
     };
 
-    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
+    let required_features =
+        interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("adaptive-tile-test-device"),
         required_features,
@@ -1803,15 +1879,24 @@ fn validate_adaptive_tile_classify_and_indirect_refine() {
     );
     queue.submit([enc.finish()]);
     let syn_err = pollster::block_on(scope.pop());
-    assert!(syn_err.is_none(), "Synthetic tile_classify validation error: {syn_err:?}");
+    assert!(
+        syn_err.is_none(),
+        "Synthetic tile_classify validation error: {syn_err:?}"
+    );
 
     {
         let slice = args_staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map args staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map args staging");
         let words: &[u32] = bytemuck::cast_slice(&view);
-        assert_eq!(words[0], 2, "Expected strictly 2 flagged tiles, got {}", words[0]);
+        assert_eq!(
+            words[0], 2,
+            "Expected strictly 2 flagged tiles, got {}",
+            words[0]
+        );
         assert_eq!(words[1], 1);
         assert_eq!(words[2], 1);
     }
@@ -1821,7 +1906,9 @@ fn validate_adaptive_tile_classify_and_indirect_refine() {
         let slice = worklist_staging.slice(0..8);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map worklist staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map worklist staging");
         let words: &[u32] = bytemuck::cast_slice(&view);
         let mut coords: Vec<(u32, u32)> = words
             .iter()
@@ -1837,10 +1924,24 @@ fn validate_adaptive_tile_classify_and_indirect_refine() {
     worklist_staging.unmap();
 
     // 2. End-to-end WormholeSim compute primary -> tile_classify -> dispatchWorkgroupsIndirect cs_refine
-    let mut assets = SharedGpuAssets::new(device.clone(), queue.clone(), adapter.get_info(), false, None, None);
+    let mut assets = SharedGpuAssets::new(
+        device.clone(),
+        queue.clone(),
+        adapter.get_info(),
+        false,
+        None,
+        None,
+    );
     let mut wormhole = WormholeSim::new(&mut assets);
     assert!(wormhole.requires_scene_storage());
-    let _ = wormhole.step(0.0, &SimInput { viewport_w: 128.0, viewport_h: 72.0, ..Default::default() });
+    let _ = wormhole.step(
+        0.0,
+        &SimInput {
+            viewport_w: 128.0,
+            viewport_h: 72.0,
+            ..Default::default()
+        },
+    );
 
     let mut post = PostPipeline::new(
         &assets.device,
@@ -1913,17 +2014,25 @@ fn validate_adaptive_tile_classify_and_indirect_refine() {
     );
     queue.submit([wh_enc.finish()]);
     let wh_err = pollster::block_on(wh_scope.pop());
-    assert!(wh_err.is_none(), "Wormhole compute + indirect refine hit validation error: {wh_err:?}");
+    assert!(
+        wh_err.is_none(),
+        "Wormhole compute + indirect refine hit validation error: {wh_err:?}"
+    );
 
     {
         let slice = wh_args_staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map wormhole dispatch args");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map wormhole dispatch args");
         let words: &[u32] = bytemuck::cast_slice(&view);
         let flagged = words[0];
         let total = wormhole.adaptive_tiles().total_tiles();
-        println!("[wormhole adaptive tiles 128x72] flagged={flagged}/{total} y={} z={}", words[1], words[2]);
+        println!(
+            "[wormhole adaptive tiles 128x72] flagged={flagged}/{total} y={} z={}",
+            words[1], words[2]
+        );
         assert!(
             flagged > 0 && flagged < total && words[1] == 1 && words[2] == 1,
             "Expected selective wormhole tile refinement (0 < flagged < {total}), got {:?}",
@@ -1936,7 +2045,9 @@ fn validate_adaptive_tile_classify_and_indirect_refine() {
         let slice = scene_staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map wormhole scene_rt");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map wormhole scene_rt");
         let words: &[u16] = bytemuck::cast_slice(&view);
         let mut max_rgb = 0.0_f32;
         let mut max_curv = 0.0_f32;
@@ -1945,17 +2056,24 @@ fn validate_adaptive_tile_classify_and_indirect_refine() {
             let g = f16_to_f32(c[1]);
             let b = f16_to_f32(c[2]);
             let a = f16_to_f32(c[3]);
-            assert!(r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite(), "Non-finite HDR pixel in wormhole scene_rt");
+            assert!(
+                r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite(),
+                "Non-finite HDR pixel in wormhole scene_rt"
+            );
             max_rgb = max_rgb.max(r).max(g).max(b);
             max_curv = max_curv.max(a);
         }
-        assert!(max_rgb > 0.1 && max_curv > 0.5, "Expected non-trivial wormhole HDR radiance ({max_rgb}) & curvature ({max_curv})");
+        assert!(
+            max_rgb > 0.1 && max_curv > 0.5,
+            "Expected non-trivial wormhole HDR radiance ({max_rgb}) & curvature ({max_curv})"
+        );
     }
     scene_staging.unmap();
 }
 
 #[test]
 fn validate_lens_cluster_compute_field_and_caustic_bake() {
+    let _gpu_guard = gpu_test_lock();
     use std::sync::Arc;
 
     use interstellar_desktop::renderer::SharedGpuAssets;
@@ -1991,7 +2109,8 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
         }
     };
 
-    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
+    let required_features =
+        interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("lens-bake-test-device"),
         required_features,
@@ -2062,7 +2181,9 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map field map staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map field map staging");
         let mut out = Vec::with_capacity((FIELD_GRID_SIZE * FIELD_GRID_SIZE) as usize);
         for y in 0..FIELD_GRID_SIZE as usize {
             let start = y * padded as usize;
@@ -2113,7 +2234,9 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map caustic map staging");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map caustic map staging");
         let mut out = Vec::with_capacity((FIELD_GRID_SIZE * FIELD_GRID_SIZE) as usize);
         for y in 0..FIELD_GRID_SIZE as usize {
             let start = y * padded as usize;
@@ -2134,7 +2257,14 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
 
     // 1. Point Mass preset -> analytical deflection check near (thetaE, 0)
     lens.apply_preset(0);
-    let _ = lens.step(0.0, &SimInput { viewport_w: 128.0, viewport_h: 72.0, ..Default::default() });
+    let _ = lens.step(
+        0.0,
+        &SimInput {
+            viewport_w: 128.0,
+            viewport_h: 72.0,
+            ..Default::default()
+        },
+    );
     let scope1 = device.push_error_scope(wgpu::ErrorFilter::Validation);
     {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2154,7 +2284,10 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
         queue.submit([enc.finish()]);
     }
     let err1 = pollster::block_on(scope1.pop());
-    assert!(err1.is_none(), "Point mass lens bake validation error: {err1:?}");
+    assert!(
+        err1.is_none(),
+        "Point mass lens bake validation error: {err1:?}"
+    );
 
     let pm_field = readback_field_map(lens.field_map_texture());
     assert!(
@@ -2175,7 +2308,14 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
 
     // 2. SIE Einstein Cross preset -> check non-zero marching-squares caustic splats + custom clump
     lens.apply_preset(1);
-    let _ = lens.step(0.0, &SimInput { viewport_w: 128.0, viewport_h: 72.0, ..Default::default() });
+    let _ = lens.step(
+        0.0,
+        &SimInput {
+            viewport_w: 128.0,
+            viewport_h: 72.0,
+            ..Default::default()
+        },
+    );
     let scope2 = device.push_error_scope(wgpu::ErrorFilter::Validation);
     {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2195,12 +2335,18 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
         queue.submit([enc.finish()]);
     }
     let err2 = pollster::block_on(scope2.pop());
-    assert!(err2.is_none(), "SIE lens caustic bake validation error: {err2:?}");
+    assert!(
+        err2.is_none(),
+        "SIE lens caustic bake validation error: {err2:?}"
+    );
 
     let caustics = readback_caustic_map(lens.caustic_map_texture());
     let mut max_caustic_r = 0.0_f32;
     for p in &caustics {
-        assert!(p.iter().all(|v| v.is_finite()), "Non-finite texel in caustic_map");
+        assert!(
+            p.iter().all(|v| v.is_finite()),
+            "Non-finite texel in caustic_map"
+        );
         max_caustic_r = max_caustic_r.max(p[0]);
     }
     assert!(
@@ -2229,7 +2375,10 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
         queue.submit([enc.finish()]);
     }
     let err3 = pollster::block_on(scope3.pop());
-    assert!(err3.is_none(), "Custom clump lens bake validation error: {err3:?}");
+    assert!(
+        err3.is_none(),
+        "Custom clump lens bake validation error: {err3:?}"
+    );
     let field_after_clump = readback_field_map(lens.field_map_texture());
     let max_delta = field_before_clump
         .iter()
@@ -2245,6 +2394,7 @@ fn validate_lens_cluster_compute_field_and_caustic_bake() {
 
 #[test]
 fn validate_supernova_3d_shadow_lut_bake() {
+    let _gpu_guard = gpu_test_lock();
     use std::sync::Arc;
 
     use interstellar_desktop::renderer::SharedGpuAssets;
@@ -2280,7 +2430,8 @@ fn validate_supernova_3d_shadow_lut_bake() {
         }
     };
 
-    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
+    let required_features =
+        interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("supernova-lut-test-device"),
         required_features,
@@ -2355,7 +2506,9 @@ fn validate_supernova_3d_shadow_lut_bake() {
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let view = slice.get_mapped_range().expect("Failed to map supernova LUT slice");
+        let view = slice
+            .get_mapped_range()
+            .expect("Failed to map supernova LUT slice");
         let mut out = Vec::with_capacity((REMNANT_LUT_SIZE * REMNANT_LUT_SIZE) as usize);
         for y in 0..REMNANT_LUT_SIZE as usize {
             let start = y * padded as usize;
@@ -2376,7 +2529,14 @@ fn validate_supernova_3d_shadow_lut_bake() {
 
     // Preset 4: hubble_sho (dense dust + Bok globules)
     supernova.apply_preset(4);
-    let _ = supernova.step(0.0, &SimInput { viewport_w: 128.0, viewport_h: 72.0, ..Default::default() });
+    let _ = supernova.step(
+        0.0,
+        &SimInput {
+            viewport_w: 128.0,
+            viewport_h: 72.0,
+            ..Default::default()
+        },
+    );
     let scope1 = device.push_error_scope(wgpu::ErrorFilter::Validation);
     {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2396,7 +2556,10 @@ fn validate_supernova_3d_shadow_lut_bake() {
         queue.submit([enc.finish()]);
     }
     let err1 = pollster::block_on(scope1.pop());
-    assert!(err1.is_none(), "Supernova 3D LUT bake validation error: {err1:?}");
+    assert!(
+        err1.is_none(),
+        "Supernova 3D LUT bake validation error: {err1:?}"
+    );
 
     let slice_high = readback_z40_slice(supernova.remnant_lut_texture());
     let mut inner_tau_sum = 0.0_f64;
@@ -2406,9 +2569,19 @@ fn validate_supernova_3d_shadow_lut_bake() {
     for y in 0..REMNANT_LUT_SIZE as usize {
         for x in 0..REMNANT_LUT_SIZE as usize {
             let v = slice_high[y * (REMNANT_LUT_SIZE as usize) + x];
-            assert!(v.iter().all(|c| c.is_finite()), "Non-finite voxel in remnant LUT");
-            assert!(v[0] >= 0.0 && v[2] >= 0.0, "Negative extinction/tau in remnant LUT");
-            assert!(v[3] >= 0.0 && v[3] <= 1.01, "Out-of-range transmittance {}", v[3]);
+            assert!(
+                v.iter().all(|c| c.is_finite()),
+                "Non-finite voxel in remnant LUT"
+            );
+            assert!(
+                v[0] >= 0.0 && v[2] >= 0.0,
+                "Negative extinction/tau in remnant LUT"
+            );
+            assert!(
+                v[3] >= 0.0 && v[3] <= 1.01,
+                "Out-of-range transmittance {}",
+                v[3]
+            );
             let expected_trans = (-v[2].min(30.0)).exp();
             assert!(
                 (v[3] - expected_trans).abs() < 0.03,
@@ -2456,7 +2629,10 @@ fn validate_supernova_3d_shadow_lut_bake() {
         queue.submit([enc.finish()]);
     }
     let err2 = pollster::block_on(scope2.pop());
-    assert!(err2.is_none(), "Supernova low-dust LUT re-bake error: {err2:?}");
+    assert!(
+        err2.is_none(),
+        "Supernova low-dust LUT re-bake error: {err2:?}"
+    );
 
     let slice_low = readback_z40_slice(supernova.remnant_lut_texture());
     let mut low_outer_sum = 0.0_f64;
@@ -2481,12 +2657,13 @@ fn validate_supernova_3d_shadow_lut_bake() {
 
 #[test]
 fn validate_starflight_catalog_compute_cull() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::assets::star_catalog;
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::renderer::post::PostPipeline;
     use interstellar_desktop::sims::starflight::StarflightSim;
     use interstellar_desktop::sims::{SimInput, Simulation};
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -2514,7 +2691,8 @@ fn validate_starflight_catalog_compute_cull() {
         }
     };
 
-    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
+    let required_features =
+        interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("starflight-catalog-test-device"),
         required_features,
@@ -2562,17 +2740,31 @@ fn validate_starflight_catalog_compute_cull() {
     let ind_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sf-test-ind"),
         size: 16,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let cull_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sf-test-cull-bg"),
         layout: &pipes.cull_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: ubo.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: cat_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: vis_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: ind_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubo.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: cat_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: vis_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: ind_buf.as_entire_binding(),
+            },
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(&assets.blackbody_view),
@@ -2603,17 +2795,54 @@ fn validate_starflight_catalog_compute_cull() {
         let one_minus_beta = (-eta).exp() / gamma;
         let fov = (64.0_f32).to_radians();
         let ubo_f32: [f32; 44] = [
-            1280.0, 720.0, 0.0, 1.0,
-            0.0, 0.0, fov, 0.0,
-            -1.0, 0.0, 0.0, if aberration > 0.5 { beta } else { 0.0 },
-            0.0, 1.0, 0.0, if aberration > 0.5 { gamma } else { 1.0 },
-            0.0, 0.0, 1.0, if aberration > 0.5 { one_minus_beta } else { 1.0 },
-            1.0, 0.0, if aberration > 0.5 { eta } else { 0.0 }, 1.0,
-            0.75, 1.25, 1.20, aberration,
-            1.25, 1.15, 1.0, 1.0,
-            0.95, 0.0, 0.22, 0.16,
-            1.0, 0.0, 0.0, 1.6,
-            1.0, 1.0, 1.0, ship_pos_pc,
+            1280.0,
+            720.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            fov,
+            0.0,
+            -1.0,
+            0.0,
+            0.0,
+            if aberration > 0.5 { beta } else { 0.0 },
+            0.0,
+            1.0,
+            0.0,
+            if aberration > 0.5 { gamma } else { 1.0 },
+            0.0,
+            0.0,
+            1.0,
+            if aberration > 0.5 {
+                one_minus_beta
+            } else {
+                1.0
+            },
+            1.0,
+            0.0,
+            if aberration > 0.5 { eta } else { 0.0 },
+            1.0,
+            0.75,
+            1.25,
+            1.20,
+            aberration,
+            1.25,
+            1.15,
+            1.0,
+            1.0,
+            0.95,
+            0.0,
+            0.22,
+            0.16,
+            1.0,
+            0.0,
+            0.0,
+            1.6,
+            1.0,
+            1.0,
+            1.0,
+            ship_pos_pc,
         ];
         queue.write_buffer(&ubo, 0, bytemuck::cast_slice(&ubo_f32));
         let reset_args: [u32; 4] = [6, 0, 0, 0];
@@ -2666,7 +2895,10 @@ fn validate_starflight_catalog_compute_cull() {
         "Expected forward relativistic aberration to concentrate more stars into forward FOV (sr={cnt_sr} vs rest={cnt_rest})"
     );
     for row in stars_sr.iter().chain(stars_rest.iter()).take(32) {
-        assert!(row.iter().all(|v| v.is_finite()), "Non-finite visible star fields");
+        assert!(
+            row.iter().all(|v| v.is_finite()),
+            "Non-finite visible star fields"
+        );
         assert!(row[0].abs() <= 1.07 && row[1].abs() <= 1.07);
         assert!(row[4] >= 0.0 && row[5] >= 0.0 && row[6] >= 0.0);
     }
@@ -2684,7 +2916,14 @@ fn validate_starflight_catalog_compute_cull() {
         1.0,
         1.0,
     );
-    let _ = sim.step(0.016, &SimInput { viewport_w: 128.0, viewport_h: 72.0, ..Default::default() });
+    let _ = sim.step(
+        0.016,
+        &SimInput {
+            viewport_w: 128.0,
+            viewport_h: 72.0,
+            ..Default::default()
+        },
+    );
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2703,16 +2942,20 @@ fn validate_starflight_catalog_compute_cull() {
         );
         queue.submit([enc.finish()]);
     }
-    assert!(pollster::block_on(scope.pop()).is_none(), "StarflightSim full frame validation error");
+    assert!(
+        pollster::block_on(scope.pop()).is_none(),
+        "StarflightSim full frame validation error"
+    );
 }
 
 #[test]
 fn validate_binary_tidal_fluid_advection() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::renderer::post::PostPipeline;
     use interstellar_desktop::sims::binary::{BinaryBhSim, compute_binary_state};
     use interstellar_desktop::sims::{SimInput, Simulation};
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -2740,7 +2983,8 @@ fn validate_binary_tidal_fluid_advection() {
         }
     };
 
-    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
+    let required_features =
+        interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("binary-tidal-test-device"),
         required_features,
@@ -2773,7 +3017,11 @@ fn validate_binary_tidal_fluid_advection() {
     let mk_tex = |lbl: &str| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(lbl),
-            size: wgpu::Extent3d { width: SZ, height: SZ, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: SZ,
+                height: SZ,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -2795,20 +3043,44 @@ fn validate_binary_tidal_fluid_advection() {
             label: Some("tidal-test-bg-0"),
             layout: &tidal_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubo.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&views[1]),
+                },
             ],
         }),
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tidal-test-bg-1"),
             layout: &tidal_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubo.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&views[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&views[0]),
+                },
             ],
         }),
     ];
@@ -2840,7 +3112,11 @@ fn validate_binary_tidal_fluid_advection() {
                     rows_per_image: Some(SZ),
                 },
             },
-            wgpu::Extent3d { width: SZ, height: SZ, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: SZ,
+                height: SZ,
+                depth_or_array_layers: 1,
+            },
         );
         queue.submit([enc.finish()]);
         let slice = stage.slice(..);
@@ -2869,10 +3145,22 @@ fn validate_binary_tidal_fluid_advection() {
     let half_sz = (28.0_f32 * 1.15).max(bin.d as f32 * 3.8);
     let run_sim = |ringdown: f32| -> Vec<[f32; 4]> {
         let ubo_f32: [f32; 16] = [
-            bin.d as f32, bin.q as f32, bin.omega as f32, 1.15,
-            1.25, 28.0, half_sz, 0.0,
-            0.028, 0.0, bin.roche_l1 as f32, bin.roche_l2 as f32,
-            bin.r_cavity as f32, ringdown, 0.0, 0.0,
+            bin.d as f32,
+            bin.q as f32,
+            bin.omega as f32,
+            1.15,
+            1.25,
+            28.0,
+            half_sz,
+            0.0,
+            0.028,
+            0.0,
+            bin.roche_l1 as f32,
+            bin.roche_l2 as f32,
+            bin.r_cavity as f32,
+            ringdown,
+            0.0,
+            0.0,
         ];
         queue.write_buffer(&ubo, 0, bytemuck::cast_slice(&ubo_f32));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2916,7 +3204,10 @@ fn validate_binary_tidal_fluid_advection() {
         for x in 0..SZ as usize {
             let v = base_field[y * (SZ as usize) + x];
             let vb = blast_field[y * (SZ as usize) + x];
-            assert!(v.iter().all(|c| c.is_finite()), "Non-finite texel in tidal field");
+            assert!(
+                v.iter().all(|c| c.is_finite()),
+                "Non-finite texel in tidal field"
+            );
             assert!(v[0] >= 0.0 && v[1] >= 0.79 && (v[2].hypot(v[3]) <= 0.75));
             if v[0] > 0.05 {
                 nonzero_dens += 1;
@@ -2957,7 +3248,14 @@ fn validate_binary_tidal_fluid_advection() {
         1.0,
         1.0,
     );
-    let _ = sim.step(0.016, &SimInput { viewport_w: 128.0, viewport_h: 72.0, ..Default::default() });
+    let _ = sim.step(
+        0.016,
+        &SimInput {
+            viewport_w: 128.0,
+            viewport_h: 72.0,
+            ..Default::default()
+        },
+    );
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2976,16 +3274,20 @@ fn validate_binary_tidal_fluid_advection() {
         );
         queue.submit([enc.finish()]);
     }
-    assert!(pollster::block_on(scope.pop()).is_none(), "BinaryBhSim full frame validation error");
+    assert!(
+        pollster::block_on(scope.pop()).is_none(),
+        "BinaryBhSim full frame validation error"
+    );
 }
 
 #[test]
 fn validate_tde_kerr_particles_and_voxel_splat() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::renderer::post::PostPipeline;
     use interstellar_desktop::sims::tde::{TdeSim, compute_tde_telemetry};
     use interstellar_desktop::sims::{SimInput, Simulation};
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -3013,7 +3315,8 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         }
     };
 
-    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
+    let required_features =
+        interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("tde-splat-test-device"),
         required_features,
@@ -3063,7 +3366,11 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
     let mk_3d = |lbl: &str| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(lbl),
-            size: wgpu::Extent3d { width: GX, height: GY, depth_or_array_layers: GZ },
+            size: wgpu::Extent3d {
+                width: GX,
+                height: GY,
+                depth_or_array_layers: GZ,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
@@ -3083,63 +3390,126 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         label: Some("tde-test-p-bg"),
         layout: &pipes.particles_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: p_ubo.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: p_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dt_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&vel_view) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp) },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: p_ubo.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: p_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&dt_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&vel_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&assets.s_linear_clamp),
+            },
         ],
     });
     let clr_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("tde-test-clr-bg"),
         layout: &pipes.splat_clear_bgl,
-        entries: &[wgpu::BindGroupEntry { binding: 2, resource: splat_buf.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 2,
+            resource: splat_buf.as_entire_binding(),
+        }],
     });
     let dep_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("tde-test-dep-bg"),
         layout: &pipes.splat_deposit_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: p_ubo.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: p_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: splat_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: p_ubo.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: p_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: splat_buf.as_entire_binding(),
+            },
         ],
     });
     let res_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("tde-test-res-bg"),
         layout: &pipes.splat_resolve_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 2, resource: splat_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&dt_view) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&vel_view) },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: splat_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&dt_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&vel_view),
+            },
         ],
     });
 
     let tel = compute_tde_telemetry(3.2, 1.0, 1.85, 0.54, 0.78);
     let ubo_f32: [f32; 24] = [
-        0.78, tel.horizon_r as f32, tel.rp_vis as f32, 0.54,
-        tel.ecc as f32, 0.122, 0.045, 1.15,
-        tel.core_pos_local[0] as f32, 0.0, tel.core_pos_local[2] as f32, tel.core_radius_vis as f32,
-        tel.shock_pos_local[0] as f32, 0.0, tel.shock_pos_local[2] as f32, 11200.0,
-        34.0, 10.0, N_PART as f32, 1.85,
-        0.0, 1.35, 1.45, 0.0,
+        0.78,
+        tel.horizon_r as f32,
+        tel.rp_vis as f32,
+        0.54,
+        tel.ecc as f32,
+        0.122,
+        0.045,
+        1.15,
+        tel.core_pos_local[0] as f32,
+        0.0,
+        tel.core_pos_local[2] as f32,
+        tel.core_radius_vis as f32,
+        tel.shock_pos_local[0] as f32,
+        0.0,
+        tel.shock_pos_local[2] as f32,
+        11200.0,
+        34.0,
+        10.0,
+        N_PART as f32,
+        1.85,
+        0.0,
+        1.35,
+        1.45,
+        0.0,
     ];
     queue.write_buffer(&p_ubo, 0, bytemuck::cast_slice(&ubo_f32));
 
     let splat_once = |enc: &mut wgpu::CommandEncoder| {
         {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
             p.set_pipeline(&pipes.splat_clear_pipeline);
             p.set_bind_group(0, &clr_bg, &[]);
             p.dispatch_workgroups(N_VOX.div_ceil(256), 1, 1);
         }
         {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
             p.set_pipeline(&pipes.splat_deposit_pipeline);
             p.set_bind_group(0, &dep_bg, &[]);
             p.dispatch_workgroups(N_PART.div_ceil(128), 1, 1);
         }
         {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
             p.set_pipeline(&pipes.splat_resolve_pipeline);
             p.set_bind_group(0, &res_bg, &[]);
             p.dispatch_workgroups(GX / 4, GY / 4, GZ / 4);
@@ -3150,14 +3520,20 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         label: Some("tde-test-run"),
     });
     {
-        let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
         p.set_pipeline(&pipes.particles_init_pipeline);
         p.set_bind_group(0, &p_bg, &[]);
         p.dispatch_workgroups(N_PART.div_ceil(128), 1, 1);
     }
     splat_once(&mut enc);
     for _ in 0..8 {
-        let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
         p.set_pipeline(&pipes.particles_step_pipeline);
         p.set_bind_group(0, &p_bg, &[]);
         p.dispatch_workgroups(N_PART.div_ceil(128), 1, 1);
@@ -3184,7 +3560,11 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         wgpu::TexelCopyTextureInfo {
             texture: &dt_tex,
             mip_level: 0,
-            origin: wgpu::Origin3d { x: 0, y: 0, z: GZ / 2 },
+            origin: wgpu::Origin3d {
+                x: 0,
+                y: 0,
+                z: GZ / 2,
+            },
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {
@@ -3195,7 +3575,11 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
                 rows_per_image: Some(GY),
             },
         },
-        wgpu::Extent3d { width: GX, height: GY, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: GX,
+            height: GY,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([enc.finish()]);
 
@@ -3209,9 +3593,15 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         let vp = s_p.get_mapped_range().expect("map particles");
         let pf: &[f32] = bytemuck::cast_slice(&vp);
         for chunk in pf.as_chunks::<12>().0 {
-            assert!(chunk.iter().all(|v| v.is_finite()), "Non-finite TDE particle");
+            assert!(
+                chunk.iter().all(|v| v.is_finite()),
+                "Non-finite TDE particle"
+            );
             let v_mag = (chunk[4] * chunk[4] + chunk[5] * chunk[5] + chunk[6] * chunk[6]).sqrt();
-            assert!(v_mag > 0.01 && v_mag <= 0.75, "Unexpected TDE particle speed {v_mag}");
+            assert!(
+                v_mag > 0.01 && v_mag <= 0.75,
+                "Unexpected TDE particle speed {v_mag}"
+            );
         }
     }
     let mut populated_vox = 0usize;
@@ -3256,7 +3646,14 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         1.0,
         1.0,
     );
-    let _ = sim.step(0.016, &SimInput { viewport_w: 128.0, viewport_h: 72.0, ..Default::default() });
+    let _ = sim.step(
+        0.016,
+        &SimInput {
+            viewport_w: 128.0,
+            viewport_h: 72.0,
+            ..Default::default()
+        },
+    );
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3275,16 +3672,20 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         );
         queue.submit([enc.finish()]);
     }
-    assert!(pollster::block_on(scope.pop()).is_none(), "TdeSim full frame validation error");
+    assert!(
+        pollster::block_on(scope.pop()).is_none(),
+        "TdeSim full frame validation error"
+    );
 }
 
 #[test]
 fn validate_blackhole_mri_and_photon_ring_refine() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::renderer::post::PostPipeline;
     use interstellar_desktop::sims::blackhole::BlackholeSim;
     use interstellar_desktop::sims::{SimInput, Simulation};
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -3311,7 +3712,8 @@ fn validate_blackhole_mri_and_photon_ring_refine() {
     }))
     .expect("Failed to request device");
 
-    let mut assets = SharedGpuAssets::new(Arc::new(device), Arc::new(queue), info, false, None, None);
+    let mut assets =
+        SharedGpuAssets::new(Arc::new(device), Arc::new(queue), info, false, None, None);
     let mut sim = BlackholeSim::new(&mut assets);
     assert!(sim.requires_scene_storage());
 
@@ -3329,10 +3731,13 @@ fn validate_blackhole_mri_and_photon_ring_refine() {
         1.0,
     );
     post.set_scene_storage_required(&assets.device, sim.requires_scene_storage());
-    let scene_view = post.scene_rt.texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let scene_view = post
+        .scene_rt
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
 
-    let padded = (w * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded =
+        (w * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let render_and_read = |sim_ref: &mut BlackholeSim, pol_mode: i32| -> Vec<[f32; 4]> {
         let _ = sim_ref.set_i32("polarizationMode", pol_mode);
         for f in 1..=3_u32 {
@@ -3346,8 +3751,20 @@ fn validate_blackhole_mri_and_photon_ring_refine() {
             );
             let mut enc = assets
                 .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bh-mri-enc") });
-            sim_ref.encode_frame(&assets, &mut enc, &scene_view, w, h, f, [0.0, 0.0], 0.016, f == 1);
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bh-mri-enc"),
+                });
+            sim_ref.encode_frame(
+                &assets,
+                &mut enc,
+                &scene_view,
+                w,
+                h,
+                f,
+                [0.0, 0.0],
+                0.016,
+                f == 1,
+            );
             assets.queue.submit([enc.finish()]);
         }
         let stage = assets.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3358,7 +3775,9 @@ fn validate_blackhole_mri_and_photon_ring_refine() {
         });
         let mut enc = assets
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bh-mri-copy") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bh-mri-copy"),
+            });
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &post.scene_rt.texture,
@@ -3414,8 +3833,16 @@ fn validate_blackhole_mri_and_photon_ring_refine() {
     {
         let mut enc = assets
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bh-args-copy") });
-        enc.copy_buffer_to_buffer(sim.adaptive_tiles().dispatch_args_buffer(), 0, &args_stage, 0, 16);
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bh-args-copy"),
+            });
+        enc.copy_buffer_to_buffer(
+            sim.adaptive_tiles().dispatch_args_buffer(),
+            0,
+            &args_stage,
+            0,
+            16,
+        );
         assets.queue.submit([enc.finish()]);
     }
     let args_sl = args_stage.slice(..);
@@ -3440,15 +3867,19 @@ fn validate_blackhole_mri_and_photon_ring_refine() {
         luma_sum += (0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2]) as f64;
         pol_diff += ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) as f64;
     }
-    assert!(luma_sum > 10.0 && pol_diff > 1.0, "Expected bright MRI disk & polarization overlay diff: luma={luma_sum}, diff={pol_diff}");
+    assert!(
+        luma_sum > 10.0 && pol_diff > 1.0,
+        "Expected bright MRI disk & polarization overlay diff: luma={luma_sum}, diff={pol_diff}"
+    );
 }
 
 #[test]
 fn validate_pulsar_mag_bake_and_pwn_particles() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::sims::pulsar::PulsarSim;
     use interstellar_desktop::sims::{SimInput, Simulation};
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -3475,7 +3906,8 @@ fn validate_pulsar_mag_bake_and_pwn_particles() {
     }))
     .expect("Failed to request device");
 
-    let mut assets = SharedGpuAssets::new(Arc::new(device), Arc::new(queue), info, false, None, None);
+    let mut assets =
+        SharedGpuAssets::new(Arc::new(device), Arc::new(queue), info, false, None, None);
     let mut sim = PulsarSim::new(&mut assets);
     assert!(sim.supports_cursor_probe());
 
@@ -3483,7 +3915,11 @@ fn validate_pulsar_mag_bake_and_pwn_particles() {
     let h = 72_u32;
     let scene_tex = assets.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("pulsar-test-scene-rt"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -3493,20 +3929,48 @@ fn validate_pulsar_mag_bake_and_pwn_particles() {
     });
     let scene_view = scene_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let scope = assets.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = assets
+        .device
+        .push_error_scope(wgpu::ErrorFilter::Validation);
     for f in 1..=3_u32 {
-        let _ = sim.step(0.016, &SimInput { viewport_w: w as f32, viewport_h: h as f32, ..Default::default() });
-        let mut enc = assets.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("pulsar-test-enc"),
-        });
-        sim.encode_frame(&assets, &mut enc, &scene_view, w, h, f, [0.0, 0.0], 0.016, f == 1);
+        let _ = sim.step(
+            0.016,
+            &SimInput {
+                viewport_w: w as f32,
+                viewport_h: h as f32,
+                ..Default::default()
+            },
+        );
+        let mut enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pulsar-test-enc"),
+            });
+        sim.encode_frame(
+            &assets,
+            &mut enc,
+            &scene_view,
+            w,
+            h,
+            f,
+            [0.0, 0.0],
+            0.016,
+            f == 1,
+        );
         assets.queue.submit([enc.finish()]);
     }
-    assert!(pollster::block_on(scope.pop()).is_none(), "PulsarSim Phase 14 validation error");
+    assert!(
+        pollster::block_on(scope.pop()).is_none(),
+        "PulsarSim Phase 14 validation error"
+    );
 
-    let bpp = if assets.scene_hdr_format == wgpu::TextureFormat::Rgba16Float { 8_u32 } else { 4_u32 };
-    let padded = (w * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let bpp = if assets.scene_hdr_format == wgpu::TextureFormat::Rgba16Float {
+        8_u32
+    } else {
+        4_u32
+    };
+    let padded =
+        (w * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let stage = assets.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pulsar-read-stage"),
         size: (padded * h) as u64,
@@ -3514,7 +3978,9 @@ fn validate_pulsar_mag_bake_and_pwn_particles() {
         mapped_at_creation: false,
     });
     {
-        let mut enc = assets.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &scene_tex,
@@ -3530,7 +3996,11 @@ fn validate_pulsar_mag_bake_and_pwn_particles() {
                     rows_per_image: Some(h),
                 },
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         assets.queue.submit([enc.finish()]);
     }
@@ -3556,16 +4026,24 @@ fn validate_pulsar_mag_bake_and_pwn_particles() {
             let decode_f11 = |bits: u32| -> f32 {
                 let exp = (bits >> 6) & 0x1f;
                 let mant = bits & 0x3f;
-                if exp == 0 { (mant as f32) * (1.0 / 64.0) * 2.0_f32.powi(-14) }
-                else if exp == 31 { if mant == 0 { f32::INFINITY } else { f32::NAN } }
-                else { (1.0 + (mant as f32) / 64.0) * 2.0_f32.powi(exp as i32 - 15) }
+                if exp == 0 {
+                    (mant as f32) * (1.0 / 64.0) * 2.0_f32.powi(-14)
+                } else if exp == 31 {
+                    if mant == 0 { f32::INFINITY } else { f32::NAN }
+                } else {
+                    (1.0 + (mant as f32) / 64.0) * 2.0_f32.powi(exp as i32 - 15)
+                }
             };
             let decode_f10 = |bits: u32| -> f32 {
                 let exp = (bits >> 5) & 0x1f;
                 let mant = bits & 0x1f;
-                if exp == 0 { (mant as f32) * (1.0 / 32.0) * 2.0_f32.powi(-14) }
-                else if exp == 31 { if mant == 0 { f32::INFINITY } else { f32::NAN } }
-                else { (1.0 + (mant as f32) / 32.0) * 2.0_f32.powi(exp as i32 - 15) }
+                if exp == 0 {
+                    (mant as f32) * (1.0 / 32.0) * 2.0_f32.powi(-14)
+                } else if exp == 31 {
+                    if mant == 0 { f32::INFINITY } else { f32::NAN }
+                } else {
+                    (1.0 + (mant as f32) / 32.0) * 2.0_f32.powi(exp as i32 - 15)
+                }
             };
             for y in 0..h as usize {
                 let row = y * padded as usize;
@@ -3581,14 +4059,18 @@ fn validate_pulsar_mag_bake_and_pwn_particles() {
         }
     }
     stage.unmap();
-    assert!(luma_sum > 20.0, "Expected bright Pulsar scene with baked magnetosphere + PWN, got luma_sum={luma_sum}");
+    assert!(
+        luma_sum > 20.0,
+        "Expected bright Pulsar scene with baked magnetosphere + PWN, got luma_sum={luma_sum}"
+    );
 }
 
 #[test]
 fn validate_warp_metric_bake_and_t00_reduce() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::sims::Simulation;
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -3615,7 +4097,14 @@ fn validate_warp_metric_bake_and_t00_reduce() {
 
     let device = Arc::new(device);
     let queue = Arc::new(queue);
-    let mut assets = SharedGpuAssets::new(device.clone(), queue.clone(), adapter.get_info(), false, None, None);
+    let mut assets = SharedGpuAssets::new(
+        device.clone(),
+        queue.clone(),
+        adapter.get_info(),
+        false,
+        None,
+        None,
+    );
 
     let mut warp = interstellar_desktop::sims::warp::WarpDriveSim::new(&mut assets);
     assert!(warp.supports_cursor_probe());
@@ -3624,7 +4113,11 @@ fn validate_warp_metric_bake_and_t00_reduce() {
     let h = 64u32;
     let scene_tex = assets.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("warp-val-scene"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -3634,13 +4127,29 @@ fn validate_warp_metric_bake_and_t00_reduce() {
     });
     let scene_view = scene_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let val_scope = assets.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let val_scope = assets
+        .device
+        .push_error_scope(wgpu::ErrorFilter::Validation);
     assets.cursor_probe.set_enabled(true);
     assets.cursor_probe.set_cursor_normalized(0.5, 0.5, true);
-    assets.cursor_probe.prepare_frame(&assets.queue, w, h, 0, false);
+    assets
+        .cursor_probe
+        .prepare_frame(&assets.queue, w, h, 0, false);
     {
-        let mut enc = assets.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        warp.encode_frame(&assets, &mut enc, &scene_view, w, h, 0, [0.0, 0.0], 0.016, true);
+        let mut enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        warp.encode_frame(
+            &assets,
+            &mut enc,
+            &scene_view,
+            w,
+            h,
+            0,
+            [0.0, 0.0],
+            0.016,
+            true,
+        );
         assets.cursor_probe.encode_readback(&mut enc);
         assets.queue.submit([enc.finish()]);
     }
@@ -3658,10 +4167,24 @@ fn validate_warp_metric_bake_and_t00_reduce() {
     warp.set_i32("metricType", 3);
     warp.set_i32("energySliceOverlay", 1);
     assets.cursor_probe.set_cursor_normalized(0.5, 0.55, true);
-    assets.cursor_probe.prepare_frame(&assets.queue, w, h, 1, false);
+    assets
+        .cursor_probe
+        .prepare_frame(&assets.queue, w, h, 1, false);
     {
-        let mut enc = assets.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        warp.encode_frame(&assets, &mut enc, &scene_view, w, h, 1, [0.0, 0.0], 0.016, true);
+        let mut enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        warp.encode_frame(
+            &assets,
+            &mut enc,
+            &scene_view,
+            w,
+            h,
+            1,
+            [0.0, 0.0],
+            0.016,
+            true,
+        );
         assets.cursor_probe.encode_readback(&mut enc);
         assets.queue.submit([enc.finish()]);
     }
@@ -3679,16 +4202,25 @@ fn validate_warp_metric_bake_and_t00_reduce() {
     assert!(err.is_none(), "Phase 15 Warp GPU validation error: {err:?}");
 
     let snap = assets.cursor_probe.snapshot();
-    assert!(snap.valid, "Expected valid Warp CursorProbe snapshot, got {:?}", snap);
+    assert!(
+        snap.valid,
+        "Expected valid Warp CursorProbe snapshot, got {:?}",
+        snap
+    );
     assert!(snap.data.metrics0[2].is_finite() && snap.data.metrics1[1].is_finite());
-    assert_eq!(snap.data.metrics1[2].round() as i32, 3, "Expected metricType == 3 in probe");
+    assert_eq!(
+        snap.data.metrics1[2].round() as i32,
+        3,
+        "Expected metricType == 3 in probe"
+    );
 }
 
 #[test]
 fn validate_fleet_cursor_probe_readback() {
-    use std::sync::Arc;
+    let _gpu_guard = gpu_test_lock();
     use interstellar_desktop::renderer::SharedGpuAssets;
     use interstellar_desktop::sims::Simulation;
+    use std::sync::Arc;
 
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -3715,13 +4247,24 @@ fn validate_fleet_cursor_probe_readback() {
 
     let device = Arc::new(device);
     let queue = Arc::new(queue);
-    let mut assets = SharedGpuAssets::new(device.clone(), queue.clone(), adapter.get_info(), false, None, None);
+    let mut assets = SharedGpuAssets::new(
+        device.clone(),
+        queue.clone(),
+        adapter.get_info(),
+        false,
+        None,
+        None,
+    );
 
     let w = 64u32;
     let h = 48u32;
     let storage_scene = assets.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("fleet-probe-storage-scene"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -3733,7 +4276,11 @@ fn validate_fleet_cursor_probe_readback() {
 
     let rt_scene = assets.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("fleet-probe-rt-scene"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -3744,28 +4291,66 @@ fn validate_fleet_cursor_probe_readback() {
     let rt_view = rt_scene.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut sims: Vec<Box<dyn Simulation>> = vec![
-        Box::new(interstellar_desktop::sims::blackhole::BlackholeSim::new(&mut assets)),
-        Box::new(interstellar_desktop::sims::wormhole::WormholeSim::new(&mut assets)),
-        Box::new(interstellar_desktop::sims::binary::BinaryBhSim::new(&mut assets)),
-        Box::new(interstellar_desktop::sims::warp::WarpDriveSim::new(&mut assets)),
-        Box::new(interstellar_desktop::sims::supernova::SupernovaSim::new(&mut assets)),
-        Box::new(interstellar_desktop::sims::pulsar::PulsarSim::new(&mut assets)),
-        Box::new(interstellar_desktop::sims::starflight::StarflightSim::new(&mut assets)),
+        Box::new(interstellar_desktop::sims::blackhole::BlackholeSim::new(
+            &mut assets,
+        )),
+        Box::new(interstellar_desktop::sims::wormhole::WormholeSim::new(
+            &mut assets,
+        )),
+        Box::new(interstellar_desktop::sims::binary::BinaryBhSim::new(
+            &mut assets,
+        )),
+        Box::new(interstellar_desktop::sims::warp::WarpDriveSim::new(
+            &mut assets,
+        )),
+        Box::new(interstellar_desktop::sims::supernova::SupernovaSim::new(
+            &mut assets,
+        )),
+        Box::new(interstellar_desktop::sims::pulsar::PulsarSim::new(
+            &mut assets,
+        )),
+        Box::new(interstellar_desktop::sims::starflight::StarflightSim::new(
+            &mut assets,
+        )),
         Box::new(interstellar_desktop::sims::lens_cluster::LensClusterSim::new(&mut assets)),
         Box::new(interstellar_desktop::sims::tde::TdeSim::new(&mut assets)),
     ];
 
     assets.cursor_probe.set_enabled(true);
-    let val_scope = assets.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let val_scope = assets
+        .device
+        .push_error_scope(wgpu::ErrorFilter::Validation);
     for (idx, sim) in sims.iter_mut().enumerate() {
         let id = sim.id();
-        assert!(sim.supports_cursor_probe(), "Sim {:?} must report supports_cursor_probe() == true", id);
+        assert!(
+            sim.supports_cursor_probe(),
+            "Sim {:?} must report supports_cursor_probe() == true",
+            id
+        );
         assets.cursor_probe.set_cursor_normalized(0.5, 0.5, true);
-        assets.cursor_probe.prepare_frame(&assets.queue, w, h, idx as u32 + 10, false);
+        assets
+            .cursor_probe
+            .prepare_frame(&assets.queue, w, h, idx as u32 + 10, false);
 
-        let target_view = if sim.requires_scene_storage() { &storage_view } else { &rt_view };
-        let mut enc = assets.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        sim.encode_frame(&assets, &mut enc, target_view, w, h, idx as u32 + 10, [0.0, 0.0], 0.016, true);
+        let target_view = if sim.requires_scene_storage() {
+            &storage_view
+        } else {
+            &rt_view
+        };
+        let mut enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        sim.encode_frame(
+            &assets,
+            &mut enc,
+            target_view,
+            w,
+            h,
+            idx as u32 + 10,
+            [0.0, 0.0],
+            0.016,
+            true,
+        );
         assets.cursor_probe.encode_readback(&mut enc);
         assets.queue.submit([enc.finish()]);
         assets.cursor_probe.after_submit();
@@ -3773,8 +4358,17 @@ fn validate_fleet_cursor_probe_readback() {
         assets.cursor_probe.poll_completed();
 
         let snap = assets.cursor_probe.snapshot();
-        assert!(snap.valid, "Expected valid CursorProbe readback for {:?}, got {:?}", id, snap);
-        assert_eq!(snap.data.probe_meta[3].round() as u32, idx as u32 + 10, "Stale probe frame tag for {:?}", id);
+        assert!(
+            snap.valid,
+            "Expected valid CursorProbe readback for {:?}, got {:?}",
+            id, snap
+        );
+        assert_eq!(
+            snap.data.probe_meta[3].round() as u32,
+            idx as u32 + 10,
+            "Stale probe frame tag for {:?}",
+            id
+        );
         assert!(
             snap.data.metrics0.iter().all(|v| v.is_finite())
                 && snap.data.metrics1.iter().all(|v| v.is_finite())
@@ -3785,5 +4379,8 @@ fn validate_fleet_cursor_probe_readback() {
         );
     }
     let err = pollster::block_on(val_scope.pop());
-    assert!(err.is_none(), "Phase 16 fleet cursor probe validation error: {err:?}");
+    assert!(
+        err.is_none(),
+        "Phase 16 fleet cursor probe validation error: {err:?}"
+    );
 }

@@ -51,7 +51,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libfuse2t64 || sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
 
       - name: Run deterministic physics parity & WGSL shader validation tests
-        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation
+        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation -- --test-threads=1
 
       - name: Build Linux release binary
         run: cargo build --release --manifest-path desktop/Cargo.toml
@@ -105,7 +105,7 @@ jobs:
           workspaces: desktop
 
       - name: Run deterministic physics parity & WGSL shader validation tests
-        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation
+        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation -- --test-threads=1
 
       - name: Build Windows MSVC release binary
         env:

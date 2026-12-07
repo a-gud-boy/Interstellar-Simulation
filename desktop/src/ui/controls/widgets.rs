@@ -406,9 +406,11 @@ pub(super) fn draw_value_slider(
     });
 
     let track_w = ui.available_width();
-    let (hit_rect, resp) = ui.push_id(id_salt, |ui| {
-        ui.allocate_exact_size(Vec2::new(track_w, 22.0), Sense::click_and_drag())
-    }).inner;
+    let (hit_rect, resp) = ui
+        .push_id(id_salt, |ui| {
+            ui.allocate_exact_size(Vec2::new(track_w, 22.0), Sense::click_and_drag())
+        })
+        .inner;
     if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }

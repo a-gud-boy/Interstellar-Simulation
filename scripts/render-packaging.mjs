@@ -97,7 +97,7 @@ function renderMetainfoXml(version) {
   <releases>
     <release version="${version}" date="2026-12-07">
       <description>
-        <p>Full WebGPU compute pipeline upgrade (Phases 1–16) across all 9 simulators and native Rust desktop: compute auto-exposure, shared-memory compute bloom &amp; anamorphic streaks, lossless rgba32float Cinema Capture, motion-reprojected TAA, optional shader-f16, indirect adaptive supersampling, fleet-wide scientific cursor probe, real 65,536-star ESA Hipparcos catalog, GPU fluid/particle/3D-volume solvers, and dual-universe wormhole mipmaps.</p>
+        <p>Live WebGPU visual, performance, and HUD polish release across web and native Rust desktop: rebalanced TDE Self-Intersection exposure &amp; bloom, deepened Liquid Glass dock readability, responsive Controls/Tour mutual exclusion, 2.5x–3x faster Gargantua Black Hole real-time rendering via silhouette-focused adaptive photon-ring supersampling, jittered Alcubierre 2.5c warp volume raymarching, fixed Binary Black Hole orbital v/c telemetry, clean math typography, and serialized Windows/Vulkan headless GPU validation.</p>
       </description>
     </release>
   </releases>

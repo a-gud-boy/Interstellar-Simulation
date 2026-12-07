@@ -14,7 +14,10 @@ use crate::sims::SimId;
 
 pub const VOLUME_SIZE: u32 = 128;
 
-pub fn optional_device_features(adapter: &wgpu::Adapter, include_timestamps: bool) -> wgpu::Features {
+pub fn optional_device_features(
+    adapter: &wgpu::Adapter,
+    include_timestamps: bool,
+) -> wgpu::Features {
     let available = adapter.features();
     let mut required = wgpu::Features::empty();
     if available.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
@@ -478,36 +481,37 @@ impl SharedGpuAssets {
                         ],
                         immediate_size: 0,
                     });
-                Arc::new(self.device.create_render_pipeline(
-                    &wgpu::RenderPipelineDescriptor {
-                        label: Some(&format!("{label}-pipe")),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &shader,
-                            entry_point: Some("vs_main"),
-                            compilation_options: Default::default(),
-                            buffers: &[],
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader,
-                            entry_point: Some("fs_main"),
-                            compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: self.scene_hdr_format,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
+                Arc::new(
+                    self.device
+                        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                            label: Some(&format!("{label}-pipe")),
+                            layout: Some(&layout),
+                            vertex: wgpu::VertexState {
+                                module: &shader,
+                                entry_point: Some("vs_main"),
+                                compilation_options: Default::default(),
+                                buffers: &[],
+                            },
+                            fragment: Some(wgpu::FragmentState {
+                                module: &shader,
+                                entry_point: Some("fs_main"),
+                                compilation_options: Default::default(),
+                                targets: &[Some(wgpu::ColorTargetState {
+                                    format: self.scene_hdr_format,
+                                    blend: None,
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                })],
+                            }),
+                            primitive: wgpu::PrimitiveState {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                ..Default::default()
+                            },
+                            depth_stencil: None,
+                            multisample: wgpu::MultisampleState::default(),
+                            multiview_mask: None,
+                            cache: None,
                         }),
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleList,
-                            ..Default::default()
-                        },
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview_mask: None,
-                        cache: None,
-                    },
-                ))
+                )
             }
             SimBglKind::Binary => {
                 let layout = self
@@ -520,36 +524,37 @@ impl SharedGpuAssets {
                         ],
                         immediate_size: 0,
                     });
-                Arc::new(self.device.create_render_pipeline(
-                    &wgpu::RenderPipelineDescriptor {
-                        label: Some(&format!("{label}-pipe")),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &shader,
-                            entry_point: Some("vs_main"),
-                            compilation_options: Default::default(),
-                            buffers: &[],
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader,
-                            entry_point: Some("fs_main"),
-                            compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: self.scene_hdr_format,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
+                Arc::new(
+                    self.device
+                        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                            label: Some(&format!("{label}-pipe")),
+                            layout: Some(&layout),
+                            vertex: wgpu::VertexState {
+                                module: &shader,
+                                entry_point: Some("vs_main"),
+                                compilation_options: Default::default(),
+                                buffers: &[],
+                            },
+                            fragment: Some(wgpu::FragmentState {
+                                module: &shader,
+                                entry_point: Some("fs_main"),
+                                compilation_options: Default::default(),
+                                targets: &[Some(wgpu::ColorTargetState {
+                                    format: self.scene_hdr_format,
+                                    blend: None,
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                })],
+                            }),
+                            primitive: wgpu::PrimitiveState {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                ..Default::default()
+                            },
+                            depth_stencil: None,
+                            multisample: wgpu::MultisampleState::default(),
+                            multiview_mask: None,
+                            cache: None,
                         }),
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleList,
-                            ..Default::default()
-                        },
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview_mask: None,
-                        cache: None,
-                    },
-                ))
+                )
             }
         };
         self.sim_pipelines.insert(id, pipe.clone());
@@ -571,10 +576,12 @@ impl SharedGpuAssets {
             ..Default::default()
         }));
 
-        let disk_mod = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("blackhole-disk-sim-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::BLACKHOLE_DISK_SIM.into()),
-        });
+        let disk_mod = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("blackhole-disk-sim-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::BLACKHOLE_DISK_SIM.into()),
+            });
         let disk_sim_bgl = Arc::new(self.device.create_bind_group_layout(
             &wgpu::BindGroupLayoutDescriptor {
                 label: Some("bh-disk-sim-bgl"),
@@ -634,11 +641,13 @@ impl SharedGpuAssets {
                 ],
             },
         ));
-        let sim_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("bh-disk-sim-layout"),
-            bind_group_layouts: &[Some(disk_sim_bgl.as_ref())],
-            immediate_size: 0,
-        });
+        let sim_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("bh-disk-sim-layout"),
+                bind_group_layouts: &[Some(disk_sim_bgl.as_ref())],
+                immediate_size: 0,
+            });
         let disk_init_pipeline = Arc::new(self.device.create_compute_pipeline(
             &wgpu::ComputePipelineDescriptor {
                 label: Some("bh-disk-init-pipe"),
@@ -660,10 +669,12 @@ impl SharedGpuAssets {
             },
         ));
 
-        let bh_mod = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("blackhole-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::BLACKHOLE.into()),
-        });
+        let bh_mod = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("blackhole-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::BLACKHOLE.into()),
+            });
         let group2_bgl = Arc::new(self.device.create_bind_group_layout(
             &wgpu::BindGroupLayoutDescriptor {
                 label: Some("bh-group2-bgl"),
@@ -707,15 +718,17 @@ impl SharedGpuAssets {
                 ],
             },
         ));
-        let bh_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("blackhole-compute-layout"),
-            bind_group_layouts: &[
-                Some(&self.standard_sim_bgl),
-                Some(self.cursor_probe.bgl()),
-                Some(group2_bgl.as_ref()),
-            ],
-            immediate_size: 0,
-        });
+        let bh_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("blackhole-compute-layout"),
+                bind_group_layouts: &[
+                    Some(&self.standard_sim_bgl),
+                    Some(self.cursor_probe.bgl()),
+                    Some(group2_bgl.as_ref()),
+                ],
+                immediate_size: 0,
+            });
         let primary_pipeline = Arc::new(self.device.create_compute_pipeline(
             &wgpu::ComputePipelineDescriptor {
                 label: Some("blackhole-primary-pipe"),
@@ -1408,10 +1421,12 @@ impl SharedGpuAssets {
             ..Default::default()
         }));
 
-        let mag_mod = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pulsar-mag-bake-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::PULSAR_MAG_BAKE.into()),
-        });
+        let mag_mod = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pulsar-mag-bake-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::PULSAR_MAG_BAKE.into()),
+            });
         let mag_bake_bgl = Arc::new(self.device.create_bind_group_layout(
             &wgpu::BindGroupLayoutDescriptor {
                 label: Some("pulsar-mag-bake-bgl"),
@@ -1455,11 +1470,13 @@ impl SharedGpuAssets {
                 ],
             },
         ));
-        let mag_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pulsar-mag-bake-layout"),
-            bind_group_layouts: &[Some(mag_bake_bgl.as_ref())],
-            immediate_size: 0,
-        });
+        let mag_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pulsar-mag-bake-layout"),
+                bind_group_layouts: &[Some(mag_bake_bgl.as_ref())],
+                immediate_size: 0,
+            });
         let mag_bake_pipeline = Arc::new(self.device.create_compute_pipeline(
             &wgpu::ComputePipelineDescriptor {
                 label: Some("pulsar-mag-bake-pipe"),
@@ -1471,10 +1488,12 @@ impl SharedGpuAssets {
             },
         ));
 
-        let pwn_mod = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pulsar-pwn-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::PULSAR_PWN.into()),
-        });
+        let pwn_mod = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pulsar-pwn-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::PULSAR_PWN.into()),
+            });
         let pwn_bgl = Arc::new(self.device.create_bind_group_layout(
             &wgpu::BindGroupLayoutDescriptor {
                 label: Some("pulsar-pwn-bgl"),
@@ -1522,20 +1541,25 @@ impl SharedGpuAssets {
                 ],
             },
         ));
-        let pwn_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pulsar-pwn-layout"),
-            bind_group_layouts: &[Some(pwn_bgl.as_ref())],
-            immediate_size: 0,
-        });
+        let pwn_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pulsar-pwn-layout"),
+                bind_group_layouts: &[Some(pwn_bgl.as_ref())],
+                immediate_size: 0,
+            });
         let mk_pwn = |entry: &str, lbl: &str| {
-            Arc::new(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(lbl),
-                layout: Some(&pwn_layout),
-                module: &pwn_mod,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            }))
+            Arc::new(
+                self.device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(lbl),
+                        layout: Some(&pwn_layout),
+                        module: &pwn_mod,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    }),
+            )
         };
         let pwn_init_pipeline = mk_pwn("cs_init_pwn", "pulsar-pwn-init");
         let pwn_step_pipeline = mk_pwn("cs_step_pwn", "pulsar-pwn-step");
@@ -1587,19 +1611,23 @@ impl SharedGpuAssets {
             },
         ));
 
-        let render_mod = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pulsar-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::PULSAR.into()),
-        });
-        let render_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pulsar-pipe-layout"),
-            bind_group_layouts: &[
-                Some(&self.standard_sim_bgl),
-                Some(extra_bgl.as_ref()),
-                Some(self.cursor_probe.bgl()),
-            ],
-            immediate_size: 0,
-        });
+        let render_mod = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pulsar-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::PULSAR.into()),
+            });
+        let render_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pulsar-pipe-layout"),
+                bind_group_layouts: &[
+                    Some(&self.standard_sim_bgl),
+                    Some(extra_bgl.as_ref()),
+                    Some(self.cursor_probe.bgl()),
+                ],
+                immediate_size: 0,
+            });
         let render_pipeline = Arc::new(self.device.create_render_pipeline(
             &wgpu::RenderPipelineDescriptor {
                 label: Some("pulsar-pipe"),

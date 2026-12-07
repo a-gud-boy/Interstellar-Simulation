@@ -719,7 +719,7 @@ export function createHUD({
     }
 
     if (Number.isFinite(mass1e12)) {
-      const massStr = mass1e12 >= 10 ? `${mass1e12.toFixed(1)} T` : `${mass1e12.toFixed(2)} T`;
+      const massStr = mass1e12 >= 10 ? `${mass1e12.toFixed(1)}` : `${mass1e12.toFixed(2)}`;
       setTextIfChanged(telMass, textCache, 'mass', massStr);
     }
 

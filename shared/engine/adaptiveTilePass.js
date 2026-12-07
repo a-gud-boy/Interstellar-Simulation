@@ -146,6 +146,30 @@ export class AdaptiveTilePass {
     }
   }
 
+  setThresholds(contrastThreshold, curvatureThreshold, gradThreshold) {
+    const c = Number(contrastThreshold);
+    const k = Number(curvatureThreshold);
+    const g = Number(gradThreshold);
+    if (!Number.isFinite(c) || !Number.isFinite(k) || !Number.isFinite(g)) return;
+    if (
+      Math.abs(c - this.contrastThreshold) < 1e-5 &&
+      Math.abs(k - this.curvatureThreshold) < 1e-5 &&
+      Math.abs(g - this.gradThreshold) < 1e-5
+    ) {
+      return;
+    }
+    this.contrastThreshold = c;
+    this.curvatureThreshold = k;
+    this.gradThreshold = g;
+    if (this.uniformBuf && this.totalTiles > 0) {
+      this._uboF32[0] = c;
+      this._uboF32[1] = k;
+      this._uboF32[2] = g;
+      this._uboF32[3] = 0.0;
+      this.device.queue.writeBuffer(this.uniformBuf, 16, this._uboF32);
+    }
+  }
+
   bindSceneView(sceneView) {
     if (!this.bgl || !this.uniformBuf || !this.dispatchArgsBuf || !this.tileWorklistBuf || !sceneView) {
       this.classifyBg = null;

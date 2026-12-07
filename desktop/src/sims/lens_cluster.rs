@@ -349,7 +349,9 @@ struct SourceGalaxyEntryGpu {
 }
 
 fn compute_lens_plane_basis(ro: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let r_len = (ro[0] * ro[0] + ro[1] * ro[1] + ro[2] * ro[2]).sqrt().max(1e-4);
+    let r_len = (ro[0] * ro[0] + ro[1] * ro[1] + ro[2] * ro[2])
+        .sqrt()
+        .max(1e-4);
     let fx = ro[0] / r_len;
     let fy = ro[1] / r_len;
     let fz = ro[2] / r_len;
@@ -2065,12 +2067,11 @@ impl LensClusterSim {
             last_bake_sig: None,
         };
 
-        let mut init_enc =
-            assets
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("init-lens-field-bake"),
-                });
+        let mut init_enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("init-lens-field-bake"),
+            });
         sim.ensure_field_baked(assets, &mut init_enc);
         assets.queue.submit([init_enc.finish()]);
 
@@ -2836,8 +2837,10 @@ impl Simulation for LensClusterSim {
         for c in &self.custom_clumps {
             clump_mass_frac += c.b_frac * c.b_frac * 0.65;
         }
-        tel.enclosed_mass_1e12_msun +=
-            MASS_PER_ARCSEC2_1E12_MSUN * tel.einstein_radius_arcsec * tel.einstein_radius_arcsec * clump_mass_frac;
+        tel.enclosed_mass_1e12_msun += MASS_PER_ARCSEC2_1E12_MSUN
+            * tel.einstein_radius_arcsec
+            * tel.einstein_radius_arcsec
+            * clump_mass_frac;
 
         let preset_badge = self
             .active_preset

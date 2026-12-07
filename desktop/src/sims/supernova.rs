@@ -1238,12 +1238,11 @@ impl SupernovaSim {
             last_bake_sig: None,
         };
 
-        let mut init_enc =
-            assets
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("init-supernova-remnant-bake"),
-                });
+        let mut init_enc = assets
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("init-supernova-remnant-bake"),
+            });
         sim.ensure_remnant_lut_baked(assets, &mut init_enc);
         assets.queue.submit([init_enc.finish()]);
 

@@ -919,7 +919,10 @@ impl WormholeSim {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.adaptive_tiles.tile_worklist_buffer().as_entire_binding(),
+                    resource: self
+                        .adaptive_tiles
+                        .tile_worklist_buffer()
+                        .as_entire_binding(),
                 },
             ],
         });

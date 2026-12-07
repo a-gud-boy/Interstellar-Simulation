@@ -1966,7 +1966,12 @@ impl Simulation for PulsarSim {
             }
         }
 
-        let meta = [mag_half, 9.5_f32, 2.4_f32, if self.pwn_ready { 1.0 } else { 0.0 }];
+        let meta = [
+            mag_half,
+            9.5_f32,
+            2.4_f32,
+            if self.pwn_ready { 1.0 } else { 0.0 },
+        ];
         assets
             .queue
             .write_buffer(&self.mag_meta_ubo, 0, bytemuck::cast_slice(&meta));

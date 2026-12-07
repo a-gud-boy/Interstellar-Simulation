@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.5.2-beta] - 2026-12-07
+
+- **Visual, Performance, Responsive HUD & CI Stability Fixes (WebGPU + Native Rust `wgpu` Desktop)**:
+  - **TDE Overexposure & Smoked-Glass Dock Legibility**: Rebalanced `tde.wgsl` emission, `self_intersection` preset (`exposure 0.64`, `bloom 0.34`, `shockIntensity 1.10`, `radius 30.0`), and the `tde` optical post profile across Web and Desktop (`shared/shaders/postConfig.js`, `desktop/src/renderer/post.rs`, `desktop/src/sims/tde.rs`), while deepening smoked-obsidian glass backing and text-shadow contrast in `shared/ui/base.css`.
+  - **Responsive HUD & Tour Layout**: Added mutual exclusion between the Controls drawer and Physics Tour card below `1280px` (`shared/engine/SimAppShell.js`) and raised `.tour-card` clearance above the wrapped bottom dock in `shared/ui/base.css` to eliminate overlapping panels at `900px–1200px` viewports.
+  - **Black Hole Real-Time FPS & GPU Profiler Timing**: Separated dark-shadow interior curvature from the outer photon-ring silhouette in `sims/blackhole/src/shaders/blackhole.wgsl`, added dynamic real-time vs. paused/Cinema tile-refinement thresholds (`shared/engine/adaptiveTilePass.js`, `desktop/src/renderer/adaptive_tiles.rs`, `sims/blackhole/src/engine/Renderer.js`, `desktop/src/sims/blackhole.rs`) boosting real-time frame rates from ~13 FPS to ~40 FPS, and added `computeTimestampWritesFor()` in `shared/engine/gpuProfiler.js` so compute raymarch & MRI passes report live GPU milliseconds instead of `0.00 ms`.
+  - **Warp Drive `2.5c` Wall Banding**: Added blue-noise initial ray jitter and direct `uEnergyVol` sampling per volume substep in `sims/warp/src/shaders/warp.wgsl`, eliminating concentric zebra-stripe banding on the Alcubierre warp wall.
+  - **Binary BH Telemetry & Chrome Deprecation**: Wired live `orbitalVelocityC` (`vOrbitalC`), `m1`, `m2`, and `rCavity` in `sims/binary/src/main.js` (fixing `--` readout) and updated `createImageBitmap` in `shared/assets/skyLoader.js` to `imageOrientation: 'from-image'` for zero Chromium console warnings.
+  - **Homepage, Accessibility & Math Typography**: Added zero-`innerHTML` `shared/ui/mathFormat.js` for clean `<sub>`/`<sup>` rendering across Physics Tour, Homepage, and TDE controls, fixed the hero CTA `aria-label` (100/100/100 Lighthouse Accessibility / Best Practices / SEO), wired per-simulator accent colors into `#sim-dossier`, and removed redundant `T` unit suffix in `sims/lens-cluster`.
+  - **CI & Windows Release Stability**: Serialized headless `wgpu` tests in `desktop/tests/shader_validation.rs` (plus `-- --test-threads=1` in CI workflows and `scripts/run-tests.mjs`) to prevent concurrent DX12 WARP / Vulkan driver crashes (`0xc0000005` on Windows), formatted the `desktop/` crate with `cargo fmt`, bumped PWA `sw.js` cache to `v7`, regenerated packaging manifests, and bumped web and desktop versions to `0.1.5.2 beta` (`desktop/Cargo.toml` `0.1.5-beta.2`).
+
 ## [v0.1.5.1-beta] - 2026-12-07
 
 - **Post-WebGL2 WebGPU Compute Pipeline Upgrades (Phases 1–16, WebGPU + Native Rust `wgpu` Desktop)**:

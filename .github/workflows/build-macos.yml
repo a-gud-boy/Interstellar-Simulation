@@ -51,7 +51,7 @@ jobs:
           workspaces: desktop
 
       - name: Run deterministic physics parity & WGSL shader validation tests
-        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation
+        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation -- --test-threads=1
 
       - name: Build and package Interstellar.app (.zip + .dmg)
         run: |

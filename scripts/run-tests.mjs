@@ -179,6 +179,8 @@ function main() {
         'physics_parity',
         '--test',
         'shader_validation',
+        '--',
+        '--test-threads=1',
       ]);
     }
   }

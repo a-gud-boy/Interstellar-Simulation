@@ -41,7 +41,10 @@ pub(crate) fn draw_cursor_probe_pill(
     actions: &mut Vec<HudAction>,
 ) {
     if let Some([cx, cy]) = cursor_screen_pos {
-        let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("cp_reticle_layer")));
+        let p = ctx.layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("cp_reticle_layer"),
+        ));
         let center = Pos2::new(cx, cy);
         p.circle_stroke(center, 8.0, Stroke::new(1.5, theme.accent_bright));
         p.line_segment(
@@ -148,7 +151,10 @@ pub(crate) fn draw_cursor_probe_pill(
                     "0.000".to_string()
                 };
                 let foot = if hit_code == 1 && m1[3] > 0.1 {
-                    format!("r_min {:.2} M · Δθ {:.1}° · r_hit {:.2} M", m1[0], m1[1], m1[3])
+                    format!(
+                        "r_min {:.2} M · Δθ {:.1}° · r_hit {:.2} M",
+                        m1[0], m1[1], m1[3]
+                    )
                 } else {
                     format!("r_min {:.2} M · Δθ {:.1}°", m1[0], m1[1])
                 };
@@ -188,8 +194,16 @@ pub(crate) fn draw_cursor_probe_pill(
                             1 => "CIRCUMBINARY DISK",
                             _ => "LENSED SKY",
                         };
-                        let g_s = if hit_code == 2 { "0.000 (∞)".into() } else { format!("{:.3}", m0[0]) };
-                        let k_s = if m0[2] >= 100.0 { format!("{:.1e}", m0[2]) } else { format!("{:.3}", m0[2]) };
+                        let g_s = if hit_code == 2 {
+                            "0.000 (∞)".into()
+                        } else {
+                            format!("{:.3}", m0[0])
+                        };
+                        let k_s = if m0[2] >= 100.0 {
+                            format!("{:.1e}", m0[2])
+                        } else {
+                            format!("{:.3}", m0[2])
+                        };
                         (
                             reg,
                             [
@@ -208,8 +222,16 @@ pub(crate) fn draw_cursor_probe_pill(
                             1 => "EXOTIC WALL",
                             _ => "FLAT / LENSED SKY",
                         };
-                        let t00_s = if m0[0].abs() < 1e-5 { "0.000".into() } else { format!("{:.2e}", m0[0]) };
-                        let g_s = if hit_code == 2 { "0.000 (H)".into() } else { format!("{:.3}×", m0[2]) };
+                        let t00_s = if m0[0].abs() < 1e-5 {
+                            "0.000".into()
+                        } else {
+                            format!("{:.2e}", m0[0])
+                        };
+                        let g_s = if hit_code == 2 {
+                            "0.000 (H)".into()
+                        } else {
+                            format!("{:.3}×", m0[2])
+                        };
                         (
                             reg,
                             [
@@ -227,7 +249,11 @@ pub(crate) fn draw_cursor_probe_pill(
                             1 => "EJECTA FILAMENTS",
                             _ => "DEEP SKY",
                         };
-                        let tau_s = if m0[0] > 1e-4 { format!("{:.3}", m0[0]) } else { "0.000".into() };
+                        let tau_s = if m0[0] > 1e-4 {
+                            format!("{:.3}", m0[0])
+                        } else {
+                            "0.000".into()
+                        };
                         (
                             reg,
                             [
@@ -299,8 +325,16 @@ pub(crate) fn draw_cursor_probe_pill(
                             1 => "DEBRIS STREAM",
                             _ => "LENSED SKY",
                         };
-                        let g_s = if hit_code == 2 { "0.000 (∞)".into() } else { format!("{:.3}", m0[0]) };
-                        let tau_s = if m0[3] > 1e-4 { format!("{:.3}", m0[3]) } else { "0.000".into() };
+                        let g_s = if hit_code == 2 {
+                            "0.000 (∞)".into()
+                        } else {
+                            format!("{:.3}", m0[0])
+                        };
+                        let tau_s = if m0[3] > 1e-4 {
+                            format!("{:.3}", m0[3])
+                        } else {
+                            "0.000".into()
+                        };
                         (
                             reg,
                             [
@@ -359,7 +393,10 @@ pub(crate) fn draw_cursor_probe_pill(
 
             let foot_y = rect.bottom() - 18.0;
             p.line_segment(
-                [Pos2::new(left, foot_y - 4.0), Pos2::new(right, foot_y - 4.0)],
+                [
+                    Pos2::new(left, foot_y - 4.0),
+                    Pos2::new(right, foot_y - 4.0),
+                ],
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
             );
             let fg = p.layout_job(tracked_job(

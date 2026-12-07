@@ -1118,12 +1118,7 @@ impl BinaryBhSim {
                 field_half_size,
                 self.sim_time,
             ],
-            dt_reset_roche: [
-                substep_dt,
-                0.0,
-                bin.roche_l1 as f32,
-                bin.roche_l2 as f32,
-            ],
+            dt_reset_roche: [substep_dt, 0.0, bin.roche_l1 as f32, bin.roche_l2 as f32],
             cav_ringdown_pad: [bin.r_cavity as f32, bin.ringdown_factor as f32, 0.0, 0.0],
         };
         assets

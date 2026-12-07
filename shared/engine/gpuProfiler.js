@@ -130,6 +130,9 @@ export function createPassProfiler(device) {
         endOfPassWriteIndex: endIdx,
       };
     },
+    computeTimestampWritesFor(category) {
+      return this.timestampWritesFor(category);
+    },
     endFrame(encoder) {
       if (!state.enabled || state.disposed) return;
       const frameCpu = Math.max(0, performance.now() - state.cpuStartMs);

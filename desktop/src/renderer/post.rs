@@ -322,18 +322,18 @@ impl PostTuning {
 
     pub fn tde() -> Self {
         Self {
-            bloom_threshold: 1.22,
+            bloom_threshold: 1.55,
             bloom_knee: 0.45,
-            bloom_clamp: 15.0,
+            bloom_clamp: 11.0,
             upsample_radius: 1.02,
             upsample_weight: 0.64,
-            ana_threshold: 1.92,
+            ana_threshold: 2.15,
             ana_inner_tint: [1.05, 0.94, 0.92],
             ana_edge_start: 0.17,
             ana_outer_tint: [0.74, 0.88, 1.20],
             ana_mix_weight: 0.44,
-            bloom_weight: 0.092,
-            ana_weight: 0.24,
+            bloom_weight: 0.068,
+            ana_weight: 0.20,
         }
     }
 }
@@ -701,13 +701,7 @@ impl PostPipeline {
             &mod_bloom_up,
             "cs_main",
         );
-        let ana_pipeline = make_cs_pipe(
-            device,
-            "ana-pipe",
-            &ana_compute_bgl,
-            &mod_ana,
-            "cs_main",
-        );
+        let ana_pipeline = make_cs_pipe(device, "ana-pipe", &ana_compute_bgl, &mod_ana, "cs_main");
         let comp_pipeline =
             make_fs_pipe(device, "comp-pipe", &comp_bgl, &mod_comp, composite_format);
         let glass_blur_pipeline = make_fs_pipe(
@@ -718,8 +712,13 @@ impl PostPipeline {
             composite_format,
         );
         let blit_pipeline = make_fs_pipe(device, "blit-pipe", &blit_bgl, &mod_blit, target_format);
-        let histogram_pipeline =
-            make_cs_pipe(device, "histogram-pipe", &histogram_bgl, &mod_hist, "cs_main");
+        let histogram_pipeline = make_cs_pipe(
+            device,
+            "histogram-pipe",
+            &histogram_bgl,
+            &mod_hist,
+            "cs_main",
+        );
         let exposure_pipeline =
             make_cs_pipe(device, "exposure-pipe", &exposure_bgl, &mod_exp, "cs_main");
         let cinema_accum_pipeline = make_cs_pipe(
@@ -758,8 +757,14 @@ impl PostPipeline {
         let comp_ubo = make_ubo("comp-ubo", std::mem::size_of::<CompositeUniforms>() as u64);
         let glass_ubo_0 = make_ubo("glass-ubo-0", 16);
         let glass_ubo_1 = make_ubo("glass-ubo-1", 16);
-        let histogram_ubo = make_ubo("histogram-ubo", std::mem::size_of::<HistogramUniforms>() as u64);
-        let exposure_ubo = make_ubo("exposure-ubo", std::mem::size_of::<ExposureUniforms>() as u64);
+        let histogram_ubo = make_ubo(
+            "histogram-ubo",
+            std::mem::size_of::<HistogramUniforms>() as u64,
+        );
+        let exposure_ubo = make_ubo(
+            "exposure-ubo",
+            std::mem::size_of::<ExposureUniforms>() as u64,
+        );
         let cinema_accum_ubo_add = make_ubo(
             "cinema-accum-ubo-add",
             std::mem::size_of::<CinemaAccumUniforms>() as u64,
@@ -1252,8 +1257,8 @@ impl PostPipeline {
         }
 
         {
-            let ts_exp = profiler
-                .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Composite));
+            let ts_exp =
+                profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Composite));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("auto-exposure-adapt"),
                 timestamp_writes: ts_exp,
@@ -1707,13 +1712,7 @@ impl PostPipeline {
             self.last_adapt_instant = Some(now);
             let snap = self.auto_exposure_snap;
             self.auto_exposure_snap = false;
-            self.encode_auto_exposure_step_timed(
-                queue,
-                encoder,
-                dt,
-                snap,
-                profiler.as_deref_mut(),
-            );
+            self.encode_auto_exposure_step_timed(queue, encoder, dt, snap, profiler.as_deref_mut());
         } else {
             self.last_adapt_instant = None;
         }

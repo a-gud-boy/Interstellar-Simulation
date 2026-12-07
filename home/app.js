@@ -6,6 +6,7 @@
 import { SIMULATORS, getSimById } from '../shared/simRegistry.js';
 import { registerObservatorySw } from '../shared/engine/pwaRegister.js';
 import { initLiquidGlass } from '../shared/ui/liquidGlass.js';
+import { renderMathText } from '../shared/ui/mathFormat.js';
 import { CATEGORIES, SIM_CATALOG_META } from './catalogData.js';
 
 const state = {
@@ -90,7 +91,7 @@ function renderHeroStage(sim) {
     launchBtn.setAttribute('data-sim-launch', sim.id);
     launchBtn.setAttribute(
       'aria-label',
-      `Launch ${sanitizeDisplayTitle(sim.title)}`
+      `Launch simulator: ${sanitizeDisplayTitle(sim.title)}`
     );
   }
 
@@ -187,7 +188,7 @@ function buildCatalogCard(sim) {
 
   const desc = document.createElement('p');
   desc.className = 'sim-card-desc';
-  desc.textContent = sim.description;
+  renderMathText(desc, sim.description);
 
   const actions = document.createElement('div');
   actions.className = 'sim-card-actions';
@@ -300,6 +301,13 @@ function populateDossier(sim) {
   const meta = getSimMeta(sim);
   if (!meta) return;
 
+  const dossierDialog = document.getElementById('sim-dossier');
+  if (dossierDialog) {
+    dossierDialog.style.setProperty('--dossier-accent', meta.accent);
+    dossierDialog.style.setProperty('--dossier-accent-bright', meta.accentBright);
+    dossierDialog.style.setProperty('--dossier-accent-rgb', hexToRgbTuple(meta.accent));
+  }
+
   const title = document.getElementById('dossier-title');
   if (title) title.textContent = sanitizeDisplayTitle(sim.title);
 
@@ -307,13 +315,13 @@ function populateDossier(sim) {
   if (tagline) tagline.textContent = `${meta.categoryLabel} · ${meta.metricName}`;
 
   const desc = document.getElementById('dossier-desc');
-  if (desc) desc.textContent = sim.description;
+  if (desc) renderMathText(desc, sim.description);
 
   const eq = document.getElementById('dossier-equation');
-  if (eq) eq.textContent = meta.equation;
+  if (eq) renderMathText(eq, meta.equation);
 
   const ctrl = document.getElementById('dossier-control');
-  if (ctrl) ctrl.textContent = meta.specialControl;
+  if (ctrl) renderMathText(ctrl, meta.specialControl);
 
   const specs = document.getElementById('dossier-specs');
   if (specs) {
@@ -325,7 +333,7 @@ function populateDossier(sim) {
         k.className = 'meta-k';
         k.textContent = spec.label;
         const v = document.createElement('strong');
-        v.textContent = spec.value;
+        renderMathText(v, spec.value);
         card.append(k, v);
         return card;
       })

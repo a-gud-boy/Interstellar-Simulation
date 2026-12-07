@@ -1,5 +1,5 @@
-use std::f32::consts::PI;
 use bytemuck::{Pod, Zeroable};
+use std::f32::consts::PI;
 
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
 use crate::renderer::{SharedGpuAssets, TdePipelines};
@@ -122,18 +122,18 @@ const PRESETS: [TdePreset; 6] = [
         rel_mode: 0.72,
         stream_tilt_deg: 7.0,
         stream_density: 1.35,
-        shock_intensity: 1.45,
+        shock_intensity: 1.10,
         disk_density: 0.92,
         disk_temp: 11200.0,
         jet_intensity: 0.18,
         flow_speed: 1.15,
-        exposure: 1.04,
-        bloom: 0.58,
-        anamorphic: 0.34,
+        exposure: 0.64,
+        bloom: 0.34,
+        anamorphic: 0.22,
         sky_intensity: 0.88,
         sky_mode: 0,
         sky_rot: [0.38, 0.16],
-        radius: 26.5,
+        radius: 30.0,
         elevation_deg: 28.0,
         azimuth_deg: 24.0,
         roll_deg: -4.0,
@@ -1288,19 +1288,19 @@ impl TdeSim {
                 tel.rp_vis as f32,
                 self.tde_phase,
             ],
-            ecc_tilt_dt_spd: [
-                tel.ecc as f32,
-                tilt_rad as f32,
-                dt_sim,
-                self.flow_speed,
-            ],
+            ecc_tilt_dt_spd: [tel.ecc as f32, tilt_rad as f32, dt_sim, self.flow_speed],
             core_pos_rad: [
                 core_world[0],
                 core_world[1],
                 core_world[2],
                 tel.core_radius_vis as f32,
             ],
-            shock_pos_temp: [shock_world[0], shock_world[1], shock_world[2], self.disk_temp],
+            shock_pos_temp: [
+                shock_world[0],
+                shock_world[1],
+                shock_world[2],
+                self.disk_temp,
+            ],
             vol_bounds_n: [34.0, 10.0, TDE_PARTICLE_COUNT as f32, self.beta],
             flags_pad: [
                 if tel.swallowed_direct { 1.0 } else { 0.0 },

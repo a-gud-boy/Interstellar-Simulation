@@ -85,4 +85,4 @@ jobs:
         run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
 
       - name: Run desktop physics parity & WGSL shader validation
-        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation
+        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation -- --test-threads=1

@@ -815,7 +815,11 @@ export class Renderer {
 
     if (paramChanged) {
       this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, state?.diskDensity, 0.016, simTime, true);
-      const pass = encoder.beginComputePass({ label: 'bh-mri-reinit' });
+      const tsMri = this.profiler?.computeTimestampWritesFor?.('raymarch');
+      const pass = encoder.beginComputePass({
+        label: 'bh-mri-reinit',
+        ...(tsMri ? { timestampWrites: tsMri } : {}),
+      });
       pass.setPipeline(this.diskInitPipe);
       pass.setBindGroup(0, this.diskSimBgs[this.mriReadIdx]);
       pass.dispatchWorkgroups(Math.ceil(MRI_RAD_SIZE / 4), Math.ceil(MRI_VERT_SIZE / 4), Math.ceil(MRI_PHI_SIZE / 4));
@@ -829,7 +833,11 @@ export class Renderer {
 
     if (!state?.paused) {
       this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, state?.diskDensity, 0.016, simTime, false);
-      const pass = encoder.beginComputePass({ label: 'bh-mri-step' });
+      const tsMri = this.profiler?.computeTimestampWritesFor?.('raymarch');
+      const pass = encoder.beginComputePass({
+        label: 'bh-mri-step',
+        ...(tsMri ? { timestampWrites: tsMri } : {}),
+      });
       pass.setPipeline(this.diskStepPipe);
       pass.setBindGroup(0, this.diskSimBgs[this.mriReadIdx]);
       pass.dispatchWorkgroups(Math.ceil(MRI_RAD_SIZE / 4), Math.ceil(MRI_VERT_SIZE / 4), Math.ceil(MRI_PHI_SIZE / 4));
@@ -851,6 +859,16 @@ export class Renderer {
     const sceneView = this.post?.getSceneView();
     const g2Bg = this.bhGroup2BindGroups?.[this.mriReadIdx];
     if (this.bhPrimaryPipe && this.bhRefinePipe && this.bhBindGroup && g2Bg && sceneView) {
+      // Real-time TAA already supersamples smooth regions; focus 4x RGSS tile refinement tightly
+      // on razor-thin photon-ring / shadow silhouette edges (~3-6% of tiles), and expand to full
+      // high-sensitivity coverage when paused (128x cinema still) or on Cinema quality.
+      const fullRefine = Boolean(options?.isProgressive) || (state?.quality | 0) >= 2;
+      if (fullRefine) {
+        this.adaptiveTiles?.setThresholds(0.14, 0.30, 0.075);
+      } else {
+        this.adaptiveTiles?.setThresholds(0.72, 0.96, 0.50);
+      }
+
       const wgX = Math.max(1, Math.ceil(this.width / ADAPTIVE_TILE_SIZE));
       const wgY = Math.max(1, Math.ceil(this.height / ADAPTIVE_TILE_SIZE));
 
@@ -886,7 +904,10 @@ export class Renderer {
   }
 
   _encodeBlackholeAndTaa(encoder, state, camData, simTime, jitterX, jitterY, blendFactor, isProgressive, options = {}) {
-    this._encodeBlackholePassOnly(encoder, state, camData, simTime, jitterX, jitterY, options);
+    this._encodeBlackholePassOnly(encoder, state, camData, simTime, jitterX, jitterY, {
+      ...options,
+      isProgressive,
+    });
     if (!options?.disableProbe) {
       this.cursorProbe?.encodeReadback(encoder);
     }

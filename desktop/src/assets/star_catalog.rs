@@ -1,4 +1,5 @@
-pub const STAR_CATALOG_BIN: &[u8] = include_bytes!("../../../sims/starflight/assets/star_catalog.bin");
+pub const STAR_CATALOG_BIN: &[u8] =
+    include_bytes!("../../../sims/starflight/assets/star_catalog.bin");
 
 pub fn parse_star_catalog() -> (u32, &'static [u8]) {
     assert!(

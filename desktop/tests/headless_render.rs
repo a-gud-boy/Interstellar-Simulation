@@ -306,7 +306,8 @@ fn render_all_seven_sims_with_hud() {
     }))
     .expect("Expected GPU adapter");
     let adapter_info = adapter.get_info();
-    let required_features = interstellar_desktop::renderer::optional_device_features(&adapter, false);
+    let required_features =
+        interstellar_desktop::renderer::optional_device_features(&adapter, false);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("headless-render-device"),
         required_features,

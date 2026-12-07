@@ -1236,7 +1236,15 @@ export async function createSimApp(config) {
       const fpsStr = Number.isFinite(t.fps) ? `${Math.round(t.fps)} FPS` : '';
       return ['WebGPU', fpsStr].filter(Boolean).join(' · ');
     },
-    onOpenChange: (isOpen) => syncTourUi(isOpen),
+    onOpenChange: (isOpen) => {
+      if (isOpen && typeof window !== 'undefined' && window.innerWidth <= 1280) {
+        const drawer = document.getElementById('controls-drawer');
+        if (drawer?.classList.contains('is-open')) {
+          document.getElementById('controls-close')?.click();
+        }
+      }
+      syncTourUi(isOpen);
+    },
   });
 
   helpMenu = createHelpMenu({
@@ -1269,6 +1277,9 @@ export async function createSimApp(config) {
   if (typeof document !== 'undefined') {
     document.getElementById('controls-toggle')?.addEventListener('click', () => {
       if (helpMenu?.isOpen()) helpMenu.close({ returnFocus: false });
+      if (typeof window !== 'undefined' && window.innerWidth <= 1280 && physicsTour?.isOpen()) {
+        physicsTour.setOpen(false);
+      }
     });
     simSwitcher.trigger?.addEventListener('click', () => {
       if (simSwitcher.isOpen() && helpMenu?.isOpen()) {

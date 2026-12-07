@@ -1729,11 +1729,16 @@ impl BlackholeSim {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.adaptive_tiles.tile_worklist_buffer().as_entire_binding(),
+                    resource: self
+                        .adaptive_tiles
+                        .tile_worklist_buffer()
+                        .as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.mri_disk_views[self.mri_read_idx]),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.mri_disk_views[self.mri_read_idx],
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1758,6 +1763,15 @@ impl BlackholeSim {
             pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
             pass.set_bind_group(2, &g2_bg, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        let full_refine = self.paused || self.quality >= 2;
+        if full_refine {
+            self.adaptive_tiles
+                .set_thresholds(&assets.queue, 0.14, 0.30, 0.075);
+        } else {
+            self.adaptive_tiles
+                .set_thresholds(&assets.queue, 0.72, 0.96, 0.50);
         }
 
         let ts_classify = profiler

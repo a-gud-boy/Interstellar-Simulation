@@ -342,7 +342,10 @@ fn lens_cluster_gravitational_lensing_parity() {
     )
     .ay;
     let curl_256 = ((ax_up - ax_dn) / (2.0 * h) - (ay_rt - ay_lt) / (2.0 * h)).abs();
-    assert!(curl_256 < 1e-4, "256-subhalo + custom clump curl={curl_256}");
+    assert!(
+        curl_256 < 1e-4,
+        "256-subhalo + custom clump curl={curl_256}"
+    );
 }
 
 #[test]
