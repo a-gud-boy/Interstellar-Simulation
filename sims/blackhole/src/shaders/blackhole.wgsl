@@ -310,14 +310,14 @@ fn sampleDiskPlasmaNoise(
   let globalRot = u.flowConsts.w;
   let staticFlow = (abs(orbitSpeed) <= 1e-4);
 
-  let spiralU0 = phiU + 2.35 * logR - (omegaVis * dt0 + globalRot) * INV_TAU;
+  let spiralU0 = phiU - 2.35 * logR + (omegaVis * dt0 + globalRot) * INV_TAU;
   let radV0    = logR * 1.15 + dt0 * 0.012 * orbitSpeed;
   let zCoord   = yNorm * 0.28 + 0.5;
 
   let n0 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU0, radV0, zCoord), 0.0);
   var primary = n0;
   if (!staticFlow) {
-    let spiralU1 = phiU + 2.35 * logR - (omegaVis * dt1 + globalRot) * INV_TAU;
+    let spiralU1 = phiU - 2.35 * logR + (omegaVis * dt1 + globalRot) * INV_TAU;
     let radV1    = logR * 1.15 + dt1 * 0.012 * orbitSpeed;
     let n1 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU1, radV1, zCoord), 0.0);
     primary = mix(n1, n0, blend);
@@ -329,14 +329,14 @@ fn sampleDiskPlasmaNoise(
 
   let mhdWarpU = (primary.r - 0.5) * 0.095 + (primary.b - 0.5) * 0.055;
   let mhdWarpV = (primary.r - 0.5) * 0.36  + (primary.g - 0.5) * 0.18;
-  let fineU0 = 2.0 * phiU + 4.85 * logR - (omegaVis * dt0 * 1.18 + globalRot * 1.8) * INV_TAU + mhdWarpU;
+  let fineU0 = 2.0 * phiU - 4.85 * logR + (omegaVis * dt0 * 1.18 + globalRot * 1.8) * INV_TAU + mhdWarpU;
   let fineV0 = logR * 3.15 + mhdWarpV;
   let fineZ = yNorm * 0.55 + 0.25;
 
   let d0 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(fineU0, fineV0, fineZ), 0.0);
   var detail = d0;
   if (!staticFlow) {
-    let fineU1 = 2.0 * phiU + 4.85 * logR - (omegaVis * dt1 * 1.18 + globalRot * 1.8) * INV_TAU + mhdWarpU;
+    let fineU1 = 2.0 * phiU - 4.85 * logR + (omegaVis * dt1 * 1.18 + globalRot * 1.8) * INV_TAU + mhdWarpU;
     let d1 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(fineU1, fineV0, fineZ), 0.0);
     detail = mix(d1, d0, blend);
   }
@@ -1084,7 +1084,7 @@ fn shadeBlackholeSky(
     // EHT-style magnetic-field ticks (B_perp is orthogonal to synchrotron EVPA)
     let cellSz : f32 = 24.0;
     let localP = (px - floor(px / cellSz) * cellSz) - vec2f(0.5 * cellSz);
-    let bDir = vec2f(-sin(chi), cos(chi));
+    let bDir = vec2f(-sin(chi), -cos(chi));
     let along = abs(dot(localP, bDir));
     let perp = abs(localP.x * bDir.y - localP.y * bDir.x);
     let tickMask = (1.0 - smoothstep(0.7, 1.5, perp)) * (1.0 - smoothstep(6.5, 8.5, along)) * smoothstep(0.03, 0.20, polDeg);

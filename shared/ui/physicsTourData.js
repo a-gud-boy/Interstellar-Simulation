@@ -1683,8 +1683,8 @@ export const PHYSICS_TOUR_DATA = Object.freeze({
     },
     "hills_horizon": {
       "headline": "The Hills Limit: Direct Horizon Capture",
-      "summary": "Tidal radius r_t/r_g shrinks as M_BH^(−2/3); above M_Hills ≈ 10⁸ M_☉ a solar star crosses r_ibco unbroken and vanishes cleanly into the dark.",
-      "formula": "r_t ≲ r_ibco(a) · M_Hills ≈ 1.1×10⁸ M_☉ (a = 0)",
+      "summary": "Tidal radius r_t/r_g shrinks as M_BH^(−2/3); above M_Hills ≈ 4.0×10⁷ M_☉ (a = 0) a solar star crosses r_ibco unbroken and vanishes cleanly into the dark.",
+      "formula": "r_t ≲ r_ibco(a) · M_Hills ≈ 4.0×10⁷ M_☉ (a = 0) → 2.7×10⁸ M_☉ (a = 0.996)",
       "callouts": [
         {
           "id": "direct_swallow",
@@ -1708,7 +1708,7 @@ export const PHYSICS_TOUR_DATA = Object.freeze({
           "metric": "a/M = 0.996",
           "x": 0.62,
           "y": 0.45,
-          "detail": "Prograde spin lowers M_Hills suppression window compared to a non-spinning Schwarzschild hole."
+          "detail": "Prograde spin shrinks r_ibco and opens a much higher M_Hills disruption window (~2.7×10⁸ M_☉) compared to a non-spinning Schwarzschild hole (~4.0×10⁷ M_☉)."
         }
       ]
     }

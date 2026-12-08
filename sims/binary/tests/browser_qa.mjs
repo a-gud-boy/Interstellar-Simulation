@@ -365,7 +365,7 @@ async function main() {
 
     check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
     check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
-    check(diagWebGPU?.tidalComputed === true, 'WebGPU computed 256x256 rgba16float tidal field');
+    check(diagWebGPU?.tidalComputed === true, 'WebGPU computed 384x384 rgba16float tidal field');
     check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
     check(
       !diagWebGPU?.errors || diagWebGPU.errors.length === 0,

@@ -1,9 +1,26 @@
-use std::time::Instant;
+pub mod passes;
+pub mod targets;
 
-use bytemuck::{Pod, Zeroable};
+use std::time::Instant;
 
 use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::shaders;
+
+use passes::{
+    AnamorphicUniforms, BloomPrefilterUniforms, CinemaAccumUniforms, CompositeUniforms,
+    ExposureUniforms, HistogramUniforms, make_cs_pipe, sampler_compute_entry, sampler_entry,
+    storage_entry, storage_tex_write_entry, tex2d_compute_entry, tex2d_compute_filterable_entry,
+    tex2d_entry, ubo_entry, ubo_stage_entry,
+};
+pub use passes::{
+    ExposureState, TaaCameraFrame, TaaUniforms, compute_taa_uniforms, halton, make_fs_pipe,
+    run_fs_pass, run_fs_pass_timed,
+};
+pub use targets::{FramePlan, RenderTarget};
+use targets::{
+    ScaledTargetBank, compute_render_dims, create_bind_groups, create_scaled_bind_groups,
+    create_scaled_targets, create_targets,
+};
 
 pub const BLOOM_MIP_COUNT: usize = 6;
 pub const MAX_PROGRESSIVE_SAMPLES: u32 = 128;
@@ -18,220 +35,6 @@ pub const AUTO_EXP_SPEED_BRIGHT: f32 = 3.0;
 pub const AUTO_EXP_SPEED_DARK: f32 = 1.1;
 pub const AUTO_EXP_MIN_EXPOSURE: f32 = 0.15;
 pub const AUTO_EXP_MAX_EXPOSURE: f32 = 6.0;
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct HistogramUniforms {
-    dims_log_range: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct ExposureUniforms {
-    log_range_low_high: [f32; 4],
-    key_dt_tau: [f32; 4],
-    min_max_reset_pad: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct ExposureState {
-    pub adapted_exposure: f32,
-    pub adapted_luma: f32,
-    pub target_exposure: f32,
-    pub flags: f32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct BloomPrefilterUniforms {
-    texel_thresh_knee: [f32; 4],
-    clamp_max_pad: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct AnamorphicUniforms {
-    texel_thresh_spread: [f32; 4],
-    pass_pad: [f32; 4],
-    tint_inner_edge: [f32; 4],
-    tint_outer_mix: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct CompositeUniforms {
-    res_exposure_bloom: [f32; 4],
-    ana_time_frame_pad: [f32; 4],
-    weights_pad: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct CinemaAccumUniforms {
-    dims_reset_pad: [u32; 4],
-}
-
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct TaaCameraFrame {
-    pub right: [f32; 3],
-    pub up: [f32; 3],
-    pub forward: [f32; 3],
-    pub pos: [f32; 3],
-    pub has_pos: bool,
-    pub fov_y: f32,
-}
-
-impl TaaCameraFrame {
-    pub fn from_basis9(basis: [f32; 9], pos: [f32; 3], fov_y: f32) -> Self {
-        let len_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
-        Self {
-            right: [basis[0], basis[1], basis[2]],
-            up: [basis[3], basis[4], basis[5]],
-            forward: [basis[6], basis[7], basis[8]],
-            pos,
-            has_pos: len_sq > 1e-8,
-            fov_y: fov_y.clamp(0.1, 2.8),
-        }
-    }
-
-    pub fn from_axes(
-        right: [f32; 3],
-        up: [f32; 3],
-        forward: [f32; 3],
-        pos: [f32; 3],
-        fov_y: f32,
-    ) -> Self {
-        let len_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
-        Self {
-            right,
-            up,
-            forward,
-            pos,
-            has_pos: len_sq > 1e-8,
-            fov_y: fov_y.clamp(0.1, 2.8),
-        }
-    }
-
-    pub fn rotation_only(right: [f32; 3], up: [f32; 3], forward: [f32; 3], fov_y: f32) -> Self {
-        Self {
-            right,
-            up,
-            forward,
-            pos: [0.0; 3],
-            has_pos: false,
-            fov_y: fov_y.clamp(0.1, 2.8),
-        }
-    }
-
-    fn is_finite(&self) -> bool {
-        self.right.iter().all(|v| v.is_finite())
-            && self.up.iter().all(|v| v.is_finite())
-            && self.forward.iter().all(|v| v.is_finite())
-            && self.pos.iter().all(|v| v.is_finite())
-            && self.fov_y.is_finite()
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct TaaUniforms {
-    pub texel_blend_prog: [f32; 4],
-    pub reproj_params: [f32; 4],
-    pub reproj_col0_dx: [f32; 4],
-    pub reproj_col1_dy: [f32; 4],
-    pub reproj_col2_dz: [f32; 4],
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub fn compute_taa_uniforms(
-    width: u32,
-    height: u32,
-    blend_factor: f32,
-    is_progressive: bool,
-    cur: Option<TaaCameraFrame>,
-    prev: Option<TaaCameraFrame>,
-) -> TaaUniforms {
-    let w = width.max(1) as f32;
-    let h = height.max(1) as f32;
-    let aspect = w / h;
-    let mut out = TaaUniforms {
-        texel_blend_prog: [
-            1.0 / w,
-            1.0 / h,
-            blend_factor,
-            if is_progressive { 1.0 } else { 0.0 },
-        ],
-        reproj_params: [aspect, 1.0, 1.0, 0.0],
-        reproj_col0_dx: [1.0, 0.0, 0.0, 0.0],
-        reproj_col1_dy: [0.0, 1.0, 0.0, 0.0],
-        reproj_col2_dz: [0.0, 0.0, 1.0, 0.0],
-    };
-
-    if is_progressive || blend_factor >= 0.999 {
-        return out;
-    }
-    let (Some(c), Some(p)) = (cur, prev) else {
-        return out;
-    };
-    if !c.is_finite() || !p.is_finite() {
-        return out;
-    }
-
-    let tan_cur = (c.fov_y.clamp(0.1, 2.8) * 0.5).tan();
-    let tan_prev = (p.fov_y.clamp(0.1, 2.8) * 0.5).tan();
-    if tan_cur <= 1e-5 || tan_prev <= 1e-5 {
-        return out;
-    }
-
-    let cos_fwd = dot3(p.forward, c.forward);
-    if cos_fwd < 0.25 {
-        return out;
-    }
-
-    let m00 = dot3(p.right, c.right);
-    let m01 = dot3(p.up, c.right);
-    let m02 = dot3(p.forward, c.right);
-
-    let m10 = dot3(p.right, c.up);
-    let m11 = dot3(p.up, c.up);
-    let m12 = dot3(p.forward, c.up);
-
-    let m20 = dot3(p.right, c.forward);
-    let m21 = dot3(p.up, c.forward);
-    let m22 = dot3(p.forward, c.forward);
-
-    let mut dx = 0.0_f32;
-    let mut dy = 0.0_f32;
-    let mut dz = 0.0_f32;
-    if c.has_pos && p.has_pos {
-        let focus_dist = -dot3(c.pos, c.forward);
-        let dp = [
-            c.pos[0] - p.pos[0],
-            c.pos[1] - p.pos[1],
-            c.pos[2] - p.pos[2],
-        ];
-        let dp_len = dot3(dp, dp).sqrt();
-        if focus_dist > 1e-3 && dp_len > focus_dist * 2.0 {
-            return out;
-        }
-        if focus_dist > 1e-3 && dp_len > 1e-6 {
-            let inv_focus = 1.0 / focus_dist;
-            dx = dot3(p.right, dp) * inv_focus;
-            dy = dot3(p.up, dp) * inv_focus;
-            dz = dot3(p.forward, dp) * inv_focus;
-        }
-    }
-
-    out.reproj_params = [aspect, tan_cur, 1.0 / tan_prev, 1.0];
-    out.reproj_col0_dx = [m00, m01, m02, dx];
-    out.reproj_col1_dy = [m10, m11, m12, dy];
-    out.reproj_col2_dz = [m20, m21, m22, dz];
-    out
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PostTuning {
@@ -350,62 +153,6 @@ pub struct PostFrameParams {
     pub tuning: PostTuning,
 }
 
-pub struct RenderTarget {
-    pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl RenderTarget {
-    pub fn new(
-        device: &wgpu::Device,
-        label: &str,
-        width: u32,
-        height: u32,
-        format: wgpu::TextureFormat,
-        extra_usage: wgpu::TextureUsages,
-    ) -> Self {
-        let w = width.max(1);
-        let h = height.max(1);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | extra_usage,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Self {
-            texture,
-            view,
-            width: w,
-            height: h,
-        }
-    }
-}
-
-pub fn halton(index: u32, base: u32) -> f32 {
-    let mut result = 0.0_f32;
-    let mut f = 1.0_f32 / base as f32;
-    let mut i = index;
-    while i > 0 {
-        result += f * (i % base) as f32;
-        i /= base;
-        f /= base as f32;
-    }
-    result
-}
-
 pub struct PostPipeline {
     pub scene_hdr_format: wgpu::TextureFormat,
     pub scene_storage_required: bool,
@@ -431,6 +178,7 @@ pub struct PostPipeline {
     was_progressive: bool,
     last_tuning: Option<PostTuning>,
     pub glass_blur_dirty: bool,
+    drag_cache: Option<ScaledTargetBank>,
     pub auto_exposure: bool,
     pub exposure_ev_bias: f32,
     auto_exposure_snap: bool,
@@ -548,7 +296,7 @@ impl PostPipeline {
         force_f16: Option<bool>,
     ) -> Self {
         let device_has_f16 = device.features().contains(wgpu::Features::SHADER_F16);
-        let shader_f16 = match force_f16 {
+        let mut shader_f16 = match force_f16 {
             Some(requested) => requested && device_has_f16,
             None => device_has_f16,
         };
@@ -570,16 +318,7 @@ impl PostPipeline {
             })
         };
 
-        let src_bloom_pre = shaders::apply_shader_f16(shaders::POST_BLOOM_PREFILTER, shader_f16);
-        let src_bloom_down = shaders::apply_shader_f16(shaders::POST_BLOOM_DOWNSAMPLE, shader_f16);
-        let src_bloom_up = shaders::apply_shader_f16(shaders::POST_BLOOM_UPSAMPLE, shader_f16);
-        let src_ana = shaders::apply_shader_f16(shaders::POST_ANAMORPHIC, shader_f16);
-
         let mod_taa = make_mod("post-taa", shaders::POST_TAA);
-        let mod_bloom_pre = make_mod("post-bloom-pre", src_bloom_pre.as_ref());
-        let mod_bloom_down = make_mod("post-bloom-down", src_bloom_down.as_ref());
-        let mod_bloom_up = make_mod("post-bloom-up", src_bloom_up.as_ref());
-        let mod_ana = make_mod("post-ana", src_ana.as_ref());
         let mod_comp = make_mod("post-comp", shaders::POST_COMPOSITE);
         let mod_hist = make_mod("post-histogram", shaders::POST_HISTOGRAM);
         let mod_exp = make_mod("post-exposure", shaders::POST_EXPOSURE);
@@ -680,28 +419,58 @@ impl PostPipeline {
         });
 
         let taa_pipeline = make_fs_pipe(device, "taa-pipe", &taa_bgl, &mod_taa, hdr_format);
-        let bloom_pre_pipeline = make_cs_pipe(
-            device,
-            "bloom-pre-pipe",
-            &bloom_sampled_compute_bgl,
-            &mod_bloom_pre,
-            "cs_main",
-        );
-        let bloom_down_pipeline = make_cs_pipe(
-            device,
-            "bloom-down-pipe",
-            &bloom_sampled_compute_bgl,
-            &mod_bloom_down,
-            "cs_main",
-        );
-        let bloom_up_pipeline = make_cs_pipe(
-            device,
-            "bloom-up-pipe",
-            &bloom_up_compute_bgl,
-            &mod_bloom_up,
-            "cs_main",
-        );
-        let ana_pipeline = make_cs_pipe(device, "ana-pipe", &ana_compute_bgl, &mod_ana, "cs_main");
+        let build_f16_post_pipelines = |use_f16: bool| {
+            let src_bloom_pre = shaders::apply_shader_f16(shaders::POST_BLOOM_PREFILTER, use_f16);
+            let src_bloom_down = shaders::apply_shader_f16(shaders::POST_BLOOM_DOWNSAMPLE, use_f16);
+            let src_bloom_up = shaders::apply_shader_f16(shaders::POST_BLOOM_UPSAMPLE, use_f16);
+            let src_ana = shaders::apply_shader_f16(shaders::POST_ANAMORPHIC, use_f16);
+
+            let mod_bloom_pre = make_mod("post-bloom-pre", src_bloom_pre.as_ref());
+            let mod_bloom_down = make_mod("post-bloom-down", src_bloom_down.as_ref());
+            let mod_bloom_up = make_mod("post-bloom-up", src_bloom_up.as_ref());
+            let mod_ana = make_mod("post-ana", src_ana.as_ref());
+
+            let bloom_pre = make_cs_pipe(
+                device,
+                "bloom-pre-pipe",
+                &bloom_sampled_compute_bgl,
+                &mod_bloom_pre,
+                "cs_main",
+            );
+            let bloom_down = make_cs_pipe(
+                device,
+                "bloom-down-pipe",
+                &bloom_sampled_compute_bgl,
+                &mod_bloom_down,
+                "cs_main",
+            );
+            let bloom_up = make_cs_pipe(
+                device,
+                "bloom-up-pipe",
+                &bloom_up_compute_bgl,
+                &mod_bloom_up,
+                "cs_main",
+            );
+            let ana = make_cs_pipe(device, "ana-pipe", &ana_compute_bgl, &mod_ana, "cs_main");
+            (bloom_pre, bloom_down, bloom_up, ana)
+        };
+
+        let (bloom_pre_pipeline, bloom_down_pipeline, bloom_up_pipeline, ana_pipeline) =
+            if shader_f16 {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let pipes = build_f16_post_pipelines(true);
+                if let Some(err) = pollster::block_on(scope.pop()) {
+                    eprintln!(
+                        "[wgpu] shader-f16 post validation failed ({err}); falling back to f32 post shaders"
+                    );
+                    shader_f16 = false;
+                    build_f16_post_pipelines(false)
+                } else {
+                    pipes
+                }
+            } else {
+                build_f16_post_pipelines(false)
+            };
         let comp_pipeline =
             make_fs_pipe(device, "comp-pipe", &comp_bgl, &mod_comp, composite_format);
         let glass_blur_pipeline = make_fs_pipe(
@@ -885,6 +654,7 @@ impl PostPipeline {
             was_progressive: false,
             last_tuning: None,
             glass_blur_dirty: true,
+            drag_cache: None,
             auto_exposure: false,
             exposure_ev_bias: 0.0,
             auto_exposure_snap: true,
@@ -931,26 +701,26 @@ impl PostPipeline {
             cinema_idle_frames: 0,
             cur_taa_cam: None,
             prev_taa_cam: None,
-            scene_rt: targets.scene_rt,
-            taa_rts: targets.taa_rts,
-            bloom_down_rts: targets.bloom_down_rts,
-            bloom_up_rts: targets.bloom_up_rts,
-            ana_rt_a: targets.ana_rt_a,
-            ana_rt_b: targets.ana_rt_b,
-            composite_rt: targets.composite_rt,
+            scene_rt: targets.scaled.scene_rt,
+            taa_rts: targets.scaled.taa_rts,
+            bloom_down_rts: targets.scaled.bloom_down_rts,
+            bloom_up_rts: targets.scaled.bloom_up_rts,
+            ana_rt_a: targets.scaled.ana_rt_a,
+            ana_rt_b: targets.scaled.ana_rt_b,
+            composite_rt: targets.scaled.composite_rt,
             glass_temp_rt: targets.glass_temp_rt,
             glass_backdrop_rt: targets.glass_backdrop_rt,
-            taa_bgs: bgs.taa_bgs,
-            bloom_pre_bgs: bgs.bloom_pre_bgs,
-            bloom_down_bgs: bgs.bloom_down_bgs,
-            bloom_up_bgs: bgs.bloom_up_bgs,
-            ana_bg_0: bgs.ana_bg_0,
-            ana_bg_1: bgs.ana_bg_1,
-            comp_bgs: bgs.comp_bgs,
-            glass_bg_0: bgs.glass_bg_0,
+            taa_bgs: bgs.scaled.taa_bgs,
+            bloom_pre_bgs: bgs.scaled.bloom_pre_bgs,
+            bloom_down_bgs: bgs.scaled.bloom_down_bgs,
+            bloom_up_bgs: bgs.scaled.bloom_up_bgs,
+            ana_bg_0: bgs.scaled.ana_bg_0,
+            ana_bg_1: bgs.scaled.ana_bg_1,
+            comp_bgs: bgs.scaled.comp_bgs,
+            glass_bg_0: bgs.scaled.glass_bg_0,
             glass_bg_1: bgs.glass_bg_1,
-            blit_bg: bgs.blit_bg,
-            histogram_bgs: bgs.histogram_bgs,
+            blit_bg: bgs.scaled.blit_bg,
+            histogram_bgs: bgs.scaled.histogram_bgs,
             exposure_bg,
             s_linear_clamp,
         };
@@ -1287,10 +1057,11 @@ impl PostPipeline {
         let scale = resolution_scale.clamp(0.25, 1.0);
         let (next_rw, next_rh) = compute_render_dims(win_w, win_h, dpr, cap, scale);
 
-        if next_rw == self.render_width
-            && next_rh == self.render_height
-            && win_w == self.window_width
-            && win_h == self.window_height
+        let win_changed = win_w != self.window_width || win_h != self.window_height;
+        let render_changed = next_rw != self.render_width || next_rh != self.render_height;
+
+        if !win_changed
+            && !render_changed
             && (dpr - self.scale_factor).abs() < 1e-4
             && (cap - self.max_render_dpr).abs() < 1e-4
             && (scale - self.resolution_scale).abs() < 1e-4
@@ -1298,6 +1069,8 @@ impl PostPipeline {
             return false;
         }
 
+        let prev_rw = self.render_width;
+        let prev_rh = self.render_height;
         self.render_width = next_rw;
         self.render_height = next_rh;
         self.window_width = win_w;
@@ -1306,72 +1079,177 @@ impl PostPipeline {
         self.max_render_dpr = cap;
         self.resolution_scale = scale;
 
-        let targets = create_targets(
-            device,
-            queue,
-            self.scene_hdr_format,
-            self.scene_storage_required,
-            self.hdr_format,
-            self.composite_format,
-            next_rw,
-            next_rh,
-            win_w,
-            win_h,
-        );
-        let bgs = create_bind_groups(
-            device,
-            &self.taa_bgl,
-            &self.single_src_post_bgl,
-            &self.bloom_sampled_compute_bgl,
-            &self.bloom_up_compute_bgl,
-            &self.ana_compute_bgl,
-            &self.comp_bgl,
-            &self.blit_bgl,
-            &self.histogram_bgl,
-            &self.s_linear_clamp,
-            &self.taa_ubo,
-            &self.bloom_pre_ubo,
-            &self.bloom_down_ubos,
-            &self.bloom_up_ubos,
-            &self.ana_ubo_0,
-            &self.ana_ubo_1,
-            &self.comp_ubo,
-            &self.glass_ubo_0,
-            &self.glass_ubo_1,
-            &self.histogram_ubo,
-            &self.histogram_buf,
-            &self.exposure_state_buf,
-            &targets,
-        );
+        if !win_changed && !render_changed {
+            return false;
+        }
 
-        self.scene_rt = targets.scene_rt;
-        self.taa_rts = targets.taa_rts;
-        self.bloom_down_rts = targets.bloom_down_rts;
-        self.bloom_up_rts = targets.bloom_up_rts;
-        self.ana_rt_a = targets.ana_rt_a;
-        self.ana_rt_b = targets.ana_rt_b;
-        self.composite_rt = targets.composite_rt;
-        self.glass_temp_rt = targets.glass_temp_rt;
-        self.glass_backdrop_rt = targets.glass_backdrop_rt;
+        if win_changed {
+            // Window dimensions changed: drop drag cache and rebuild both scaled + glass RTs
+            self.drag_cache = None;
+            let targets = create_targets(
+                device,
+                queue,
+                self.scene_hdr_format,
+                self.scene_storage_required,
+                self.hdr_format,
+                self.composite_format,
+                next_rw,
+                next_rh,
+                win_w,
+                win_h,
+            );
+            let bgs = create_bind_groups(
+                device,
+                &self.taa_bgl,
+                &self.single_src_post_bgl,
+                &self.bloom_sampled_compute_bgl,
+                &self.bloom_up_compute_bgl,
+                &self.ana_compute_bgl,
+                &self.comp_bgl,
+                &self.blit_bgl,
+                &self.histogram_bgl,
+                &self.s_linear_clamp,
+                &self.taa_ubo,
+                &self.bloom_pre_ubo,
+                &self.bloom_down_ubos,
+                &self.bloom_up_ubos,
+                &self.ana_ubo_0,
+                &self.ana_ubo_1,
+                &self.comp_ubo,
+                &self.glass_ubo_0,
+                &self.glass_ubo_1,
+                &self.histogram_ubo,
+                &self.histogram_buf,
+                &self.exposure_state_buf,
+                &targets,
+            );
 
-        self.taa_bgs = bgs.taa_bgs;
-        self.bloom_pre_bgs = bgs.bloom_pre_bgs;
-        self.bloom_down_bgs = bgs.bloom_down_bgs;
-        self.bloom_up_bgs = bgs.bloom_up_bgs;
-        self.ana_bg_0 = bgs.ana_bg_0;
-        self.ana_bg_1 = bgs.ana_bg_1;
-        self.comp_bgs = bgs.comp_bgs;
-        self.glass_bg_0 = bgs.glass_bg_0;
-        self.glass_bg_1 = bgs.glass_bg_1;
-        self.blit_bg = bgs.blit_bg;
-        self.histogram_bgs = bgs.histogram_bgs;
+            self.scene_rt = targets.scaled.scene_rt;
+            self.taa_rts = targets.scaled.taa_rts;
+            self.bloom_down_rts = targets.scaled.bloom_down_rts;
+            self.bloom_up_rts = targets.scaled.bloom_up_rts;
+            self.ana_rt_a = targets.scaled.ana_rt_a;
+            self.ana_rt_b = targets.scaled.ana_rt_b;
+            self.composite_rt = targets.scaled.composite_rt;
+            self.glass_temp_rt = targets.glass_temp_rt;
+            self.glass_backdrop_rt = targets.glass_backdrop_rt;
+
+            self.taa_bgs = bgs.scaled.taa_bgs;
+            self.bloom_pre_bgs = bgs.scaled.bloom_pre_bgs;
+            self.bloom_down_bgs = bgs.scaled.bloom_down_bgs;
+            self.bloom_up_bgs = bgs.scaled.bloom_up_bgs;
+            self.ana_bg_0 = bgs.scaled.ana_bg_0;
+            self.ana_bg_1 = bgs.scaled.ana_bg_1;
+            self.comp_bgs = bgs.scaled.comp_bgs;
+            self.glass_bg_0 = bgs.scaled.glass_bg_0;
+            self.glass_bg_1 = bgs.glass_bg_1;
+            self.blit_bg = bgs.scaled.blit_bg;
+            self.histogram_bgs = bgs.scaled.histogram_bgs;
+        } else if let Some(cached) = self
+            .drag_cache
+            .as_mut()
+            .filter(|c| c.render_width == next_rw && c.render_height == next_rh)
+        {
+            // Render-scale toggle matches cached drag bank: zero GPU allocations, glass RTs intact
+            std::mem::swap(&mut self.scene_rt, &mut cached.scene_rt);
+            std::mem::swap(&mut self.taa_rts, &mut cached.taa_rts);
+            std::mem::swap(&mut self.bloom_down_rts, &mut cached.bloom_down_rts);
+            std::mem::swap(&mut self.bloom_up_rts, &mut cached.bloom_up_rts);
+            std::mem::swap(&mut self.ana_rt_a, &mut cached.ana_rt_a);
+            std::mem::swap(&mut self.ana_rt_b, &mut cached.ana_rt_b);
+            std::mem::swap(&mut self.composite_rt, &mut cached.composite_rt);
+
+            std::mem::swap(&mut self.taa_bgs, &mut cached.taa_bgs);
+            std::mem::swap(&mut self.bloom_pre_bgs, &mut cached.bloom_pre_bgs);
+            std::mem::swap(&mut self.bloom_down_bgs, &mut cached.bloom_down_bgs);
+            std::mem::swap(&mut self.bloom_up_bgs, &mut cached.bloom_up_bgs);
+            std::mem::swap(&mut self.ana_bg_0, &mut cached.ana_bg_0);
+            std::mem::swap(&mut self.ana_bg_1, &mut cached.ana_bg_1);
+            std::mem::swap(&mut self.comp_bgs, &mut cached.comp_bgs);
+            std::mem::swap(&mut self.glass_bg_0, &mut cached.glass_bg_0);
+            std::mem::swap(&mut self.blit_bg, &mut cached.blit_bg);
+            std::mem::swap(&mut self.histogram_bgs, &mut cached.histogram_bgs);
+
+            cached.render_width = prev_rw;
+            cached.render_height = prev_rh;
+        } else {
+            // Render-scale changed without window change: keep glass RTs intact and cache previous bank
+            let scaled_targets = create_scaled_targets(
+                device,
+                queue,
+                self.scene_hdr_format,
+                self.scene_storage_required,
+                self.hdr_format,
+                self.composite_format,
+                next_rw,
+                next_rh,
+            );
+            let scaled_bgs = create_scaled_bind_groups(
+                device,
+                &self.taa_bgl,
+                &self.single_src_post_bgl,
+                &self.bloom_sampled_compute_bgl,
+                &self.bloom_up_compute_bgl,
+                &self.ana_compute_bgl,
+                &self.comp_bgl,
+                &self.blit_bgl,
+                &self.histogram_bgl,
+                &self.s_linear_clamp,
+                &self.taa_ubo,
+                &self.bloom_pre_ubo,
+                &self.bloom_down_ubos,
+                &self.bloom_up_ubos,
+                &self.ana_ubo_0,
+                &self.ana_ubo_1,
+                &self.comp_ubo,
+                &self.glass_ubo_0,
+                &self.histogram_ubo,
+                &self.histogram_buf,
+                &self.exposure_state_buf,
+                &scaled_targets,
+            );
+            let old_bank = ScaledTargetBank {
+                render_width: prev_rw,
+                render_height: prev_rh,
+                scene_rt: std::mem::replace(&mut self.scene_rt, scaled_targets.scene_rt),
+                taa_rts: std::mem::replace(&mut self.taa_rts, scaled_targets.taa_rts),
+                bloom_down_rts: std::mem::replace(
+                    &mut self.bloom_down_rts,
+                    scaled_targets.bloom_down_rts,
+                ),
+                bloom_up_rts: std::mem::replace(
+                    &mut self.bloom_up_rts,
+                    scaled_targets.bloom_up_rts,
+                ),
+                ana_rt_a: std::mem::replace(&mut self.ana_rt_a, scaled_targets.ana_rt_a),
+                ana_rt_b: std::mem::replace(&mut self.ana_rt_b, scaled_targets.ana_rt_b),
+                composite_rt: std::mem::replace(
+                    &mut self.composite_rt,
+                    scaled_targets.composite_rt,
+                ),
+                taa_bgs: std::mem::replace(&mut self.taa_bgs, scaled_bgs.taa_bgs),
+                bloom_pre_bgs: std::mem::replace(&mut self.bloom_pre_bgs, scaled_bgs.bloom_pre_bgs),
+                bloom_down_bgs: std::mem::replace(
+                    &mut self.bloom_down_bgs,
+                    scaled_bgs.bloom_down_bgs,
+                ),
+                bloom_up_bgs: std::mem::replace(&mut self.bloom_up_bgs, scaled_bgs.bloom_up_bgs),
+                ana_bg_0: std::mem::replace(&mut self.ana_bg_0, scaled_bgs.ana_bg_0),
+                ana_bg_1: std::mem::replace(&mut self.ana_bg_1, scaled_bgs.ana_bg_1),
+                comp_bgs: std::mem::replace(&mut self.comp_bgs, scaled_bgs.comp_bgs),
+                glass_bg_0: std::mem::replace(&mut self.glass_bg_0, scaled_bgs.glass_bg_0),
+                blit_bg: std::mem::replace(&mut self.blit_bg, scaled_bgs.blit_bg),
+                histogram_bgs: std::mem::replace(&mut self.histogram_bgs, scaled_bgs.histogram_bgs),
+            };
+            self.drag_cache = Some(old_bank);
+        }
 
         self.last_tuning = None;
         self.glass_blur_dirty = true;
         self.release_cinema_accum();
         self.write_size_invariant_ubos(queue);
         self.reset_accumulation(true);
-        true
+        win_changed
     }
 
     pub fn set_scene_storage_required(&mut self, device: &wgpu::Device, required: bool) {
@@ -1379,6 +1257,7 @@ impl PostPipeline {
             return;
         }
         self.scene_storage_required = required;
+        self.drag_cache = None;
         let effective_scene_fmt = if required {
             wgpu::TextureFormat::Rgba16Float
         } else {
@@ -1799,739 +1678,4 @@ impl PostPipeline {
             &self.blit_bg,
         );
     }
-}
-
-pub struct FramePlan {
-    pub run_raytrace: bool,
-    pub run_post: bool,
-    pub jitter: [f32; 2],
-    pub blend_factor: f32,
-    pub is_progressive: bool,
-}
-
-fn compute_render_dims(
-    window_width: u32,
-    window_height: u32,
-    scale_factor: f32,
-    max_render_dpr: f32,
-    scale: f32,
-) -> (u32, u32) {
-    let dpr = scale_factor.max(1.0);
-    let cap = max_render_dpr.max(1.0);
-    let dpr_scale = if dpr > cap { cap / dpr } else { 1.0 };
-    let eff = (scale.clamp(0.25, 1.0) * dpr_scale).clamp(0.2, 1.0);
-    let rw = ((window_width as f32) * eff).round().max(64.0) as u32;
-    let rh = ((window_height as f32) * eff).round().max(64.0) as u32;
-    (rw, rh)
-}
-
-struct Targets {
-    scene_rt: RenderTarget,
-    taa_rts: [RenderTarget; 2],
-    bloom_down_rts: Vec<RenderTarget>,
-    bloom_up_rts: Vec<RenderTarget>,
-    ana_rt_a: RenderTarget,
-    ana_rt_b: RenderTarget,
-    composite_rt: RenderTarget,
-    glass_temp_rt: RenderTarget,
-    glass_backdrop_rt: RenderTarget,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_targets(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    scene_hdr_format: wgpu::TextureFormat,
-    scene_storage_required: bool,
-    taa_hdr_format: wgpu::TextureFormat,
-    composite_format: wgpu::TextureFormat,
-    render_w: u32,
-    render_h: u32,
-    win_w: u32,
-    win_h: u32,
-) -> Targets {
-    let effective_scene_fmt = if scene_storage_required {
-        wgpu::TextureFormat::Rgba16Float
-    } else {
-        scene_hdr_format
-    };
-    let scene_extra_usage = wgpu::TextureUsages::COPY_DST
-        | if scene_storage_required {
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC
-        } else {
-            wgpu::TextureUsages::empty()
-        };
-    let scene_rt = RenderTarget::new(
-        device,
-        "scene-rt",
-        render_w,
-        render_h,
-        effective_scene_fmt,
-        scene_extra_usage,
-    );
-    let taa_rts = [
-        RenderTarget::new(
-            device,
-            "taa-rt-0",
-            render_w,
-            render_h,
-            taa_hdr_format,
-            wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-        ),
-        RenderTarget::new(
-            device,
-            "taa-rt-1",
-            render_w,
-            render_h,
-            taa_hdr_format,
-            wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-        ),
-    ];
-
-    let mut bloom_down_rts = Vec::with_capacity(BLOOM_MIP_COUNT);
-    let mut bloom_up_rts = Vec::with_capacity(BLOOM_MIP_COUNT - 1);
-    let mut mip_w = (render_w >> 1).max(1);
-    let mut mip_h = (render_h >> 1).max(1);
-    for i in 0..BLOOM_MIP_COUNT {
-        bloom_down_rts.push(RenderTarget::new(
-            device,
-            &format!("bloom-down-{i}"),
-            mip_w,
-            mip_h,
-            taa_hdr_format,
-            wgpu::TextureUsages::STORAGE_BINDING,
-        ));
-        if i < BLOOM_MIP_COUNT - 1 {
-            let up_extra = if i == 0 {
-                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC
-            } else {
-                wgpu::TextureUsages::STORAGE_BINDING
-            };
-            bloom_up_rts.push(RenderTarget::new(
-                device,
-                &format!("bloom-up-{i}"),
-                mip_w,
-                mip_h,
-                taa_hdr_format,
-                up_extra,
-            ));
-        }
-        mip_w = (mip_w >> 1).max(1);
-        mip_h = (mip_h >> 1).max(1);
-    }
-
-    let ana_w = (render_w >> 2).max(1);
-    let ana_h = (render_h >> 2).max(1);
-    let ana_rt_a = RenderTarget::new(
-        device,
-        "ana-rt-a",
-        ana_w,
-        ana_h,
-        taa_hdr_format,
-        wgpu::TextureUsages::STORAGE_BINDING,
-    );
-    let ana_rt_b = RenderTarget::new(
-        device,
-        "ana-rt-b",
-        ana_w,
-        ana_h,
-        taa_hdr_format,
-        wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-    );
-
-    let composite_rt = RenderTarget::new(
-        device,
-        "composite-rt",
-        render_w,
-        render_h,
-        composite_format,
-        wgpu::TextureUsages::COPY_SRC,
-    );
-
-    let glass_w = (win_w / 4).max(64);
-    let glass_h = (win_h / 4).max(64);
-    let glass_temp_rt = RenderTarget::new(
-        device,
-        "glass-temp-rt",
-        glass_w,
-        glass_h,
-        composite_format,
-        wgpu::TextureUsages::empty(),
-    );
-    let glass_backdrop_rt = RenderTarget::new(
-        device,
-        "glass-backdrop-rt",
-        glass_w,
-        glass_h,
-        composite_format,
-        wgpu::TextureUsages::empty(),
-    );
-
-    // Clear taa_rts, bloom_up_rts[0], ana_rt_b, composite_rt, glass_backdrop_rt once on resize
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("clear-rts"),
-    });
-    for view in [
-        &taa_rts[0].view,
-        &taa_rts[1].view,
-        &bloom_up_rts[0].view,
-        &ana_rt_b.view,
-        &composite_rt.view,
-        &glass_backdrop_rt.view,
-    ] {
-        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clear-rt"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-    }
-    queue.submit([encoder.finish()]);
-
-    Targets {
-        scene_rt,
-        taa_rts,
-        bloom_down_rts,
-        bloom_up_rts,
-        ana_rt_a,
-        ana_rt_b,
-        composite_rt,
-        glass_temp_rt,
-        glass_backdrop_rt,
-    }
-}
-
-struct BindGroups {
-    taa_bgs: [wgpu::BindGroup; 2],
-    bloom_pre_bgs: [wgpu::BindGroup; 2],
-    bloom_down_bgs: Vec<Option<wgpu::BindGroup>>,
-    bloom_up_bgs: Vec<wgpu::BindGroup>,
-    ana_bg_0: wgpu::BindGroup,
-    ana_bg_1: wgpu::BindGroup,
-    comp_bgs: [wgpu::BindGroup; 2],
-    glass_bg_0: wgpu::BindGroup,
-    glass_bg_1: wgpu::BindGroup,
-    blit_bg: wgpu::BindGroup,
-    histogram_bgs: [wgpu::BindGroup; 2],
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_bind_groups(
-    device: &wgpu::Device,
-    taa_bgl: &wgpu::BindGroupLayout,
-    single_src_bgl: &wgpu::BindGroupLayout,
-    bloom_sampled_compute_bgl: &wgpu::BindGroupLayout,
-    bloom_up_compute_bgl: &wgpu::BindGroupLayout,
-    ana_compute_bgl: &wgpu::BindGroupLayout,
-    comp_bgl: &wgpu::BindGroupLayout,
-    blit_bgl: &wgpu::BindGroupLayout,
-    histogram_bgl: &wgpu::BindGroupLayout,
-    s_linear: &wgpu::Sampler,
-    taa_ubo: &wgpu::Buffer,
-    bloom_pre_ubo: &wgpu::Buffer,
-    bloom_down_ubos: &[wgpu::Buffer],
-    bloom_up_ubos: &[wgpu::Buffer],
-    ana_ubo_0: &wgpu::Buffer,
-    ana_ubo_1: &wgpu::Buffer,
-    comp_ubo: &wgpu::Buffer,
-    glass_ubo_0: &wgpu::Buffer,
-    glass_ubo_1: &wgpu::Buffer,
-    histogram_ubo: &wgpu::Buffer,
-    histogram_buf: &wgpu::Buffer,
-    exposure_state_buf: &wgpu::Buffer,
-    t: &Targets,
-) -> BindGroups {
-    let make_taa_bg = |read_idx: usize| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("taa-bg-{read_idx}")),
-            layout: taa_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: taa_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&t.scene_rt.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&t.taa_rts[read_idx].view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(s_linear),
-                },
-            ],
-        })
-    };
-
-    let make_bloom_pre_bg = |read_idx: usize| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("bloom-pre-bg-{read_idx}")),
-            layout: bloom_sampled_compute_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: bloom_pre_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&t.taa_rts[read_idx].view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(s_linear),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&t.bloom_down_rts[0].view),
-                },
-            ],
-        })
-    };
-
-    let make_comp_bg = |read_idx: usize| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("comp-bg-{read_idx}")),
-            layout: comp_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: comp_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&t.taa_rts[read_idx].view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&t.bloom_up_rts[0].view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&t.ana_rt_b.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(s_linear),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: exposure_state_buf.as_entire_binding(),
-                },
-            ],
-        })
-    };
-
-    let make_histogram_bg = |read_idx: usize| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("histogram-bg-{read_idx}")),
-            layout: histogram_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: histogram_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&t.taa_rts[read_idx].view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: histogram_buf.as_entire_binding(),
-                },
-            ],
-        })
-    };
-
-    let taa_bgs = [make_taa_bg(0), make_taa_bg(1)];
-    let bloom_pre_bgs = [make_bloom_pre_bg(0), make_bloom_pre_bg(1)];
-    let comp_bgs = [make_comp_bg(0), make_comp_bg(1)];
-    let histogram_bgs = [make_histogram_bg(0), make_histogram_bg(1)];
-
-    let mut bloom_down_bgs = vec![None];
-    for (i, ubo) in bloom_down_ubos.iter().enumerate().skip(1) {
-        bloom_down_bgs.push(Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("bloom-down-bg-{i}")),
-            layout: bloom_sampled_compute_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&t.bloom_down_rts[i - 1].view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(s_linear),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&t.bloom_down_rts[i].view),
-                },
-            ],
-        })));
-    }
-
-    let mut bloom_up_bgs = Vec::with_capacity(BLOOM_MIP_COUNT - 1);
-    for (i, ubo) in bloom_up_ubos.iter().enumerate().take(BLOOM_MIP_COUNT - 1) {
-        let low_src = if i == BLOOM_MIP_COUNT - 2 {
-            &t.bloom_down_rts[i + 1].view
-        } else {
-            &t.bloom_up_rts[i + 1].view
-        };
-        let high_src = &t.bloom_down_rts[i].view;
-        bloom_up_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("bloom-up-bg-{i}")),
-            layout: bloom_up_compute_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(low_src),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(high_src),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&t.bloom_up_rts[i].view),
-                },
-            ],
-        }));
-    }
-
-    let ana_bg_0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("ana-bg-0"),
-        layout: ana_compute_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ana_ubo_0.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&t.bloom_down_rts[1].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&t.ana_rt_a.view),
-            },
-        ],
-    });
-    let ana_bg_1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("ana-bg-1"),
-        layout: ana_compute_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ana_ubo_1.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&t.ana_rt_a.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&t.ana_rt_b.view),
-            },
-        ],
-    });
-
-    let glass_bg_0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("glass-bg-0"),
-        layout: single_src_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: glass_ubo_0.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&t.composite_rt.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(s_linear),
-            },
-        ],
-    });
-    let glass_bg_1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("glass-bg-1"),
-        layout: single_src_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: glass_ubo_1.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&t.glass_temp_rt.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(s_linear),
-            },
-        ],
-    });
-
-    let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("blit-bg"),
-        layout: blit_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&t.composite_rt.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(s_linear),
-            },
-        ],
-    });
-
-    BindGroups {
-        taa_bgs,
-        bloom_pre_bgs,
-        bloom_down_bgs,
-        bloom_up_bgs,
-        ana_bg_0,
-        ana_bg_1,
-        comp_bgs,
-        glass_bg_0,
-        glass_bg_1,
-        blit_bg,
-        histogram_bgs,
-    }
-}
-
-pub fn run_fs_pass(
-    encoder: &mut wgpu::CommandEncoder,
-    label: &str,
-    dst_view: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
-) {
-    run_fs_pass_timed(encoder, label, dst_view, pipeline, bind_group, None);
-}
-
-pub fn run_fs_pass_timed(
-    encoder: &mut wgpu::CommandEncoder,
-    label: &str,
-    dst_view: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
-    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: dst_view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                store: wgpu::StoreOp::Store,
-            },
-            depth_slice: None,
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
-}
-
-fn ubo_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    ubo_stage_entry(binding, wgpu::ShaderStages::FRAGMENT)
-}
-
-fn ubo_stage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn storage_entry(
-    binding: u32,
-    visibility: wgpu::ShaderStages,
-    read_only: bool,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn tex2d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn tex2d_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        count: None,
-    }
-}
-
-fn tex2d_compute_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn sampler_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        count: None,
-    }
-}
-
-fn storage_tex_write_entry(
-    binding: u32,
-    format: wgpu::TextureFormat,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-        count: None,
-    }
-}
-
-pub fn make_fs_pipe(
-    device: &wgpu::Device,
-    label: &str,
-    bgl: &wgpu::BindGroupLayout,
-    module: &wgpu::ShaderModule,
-    target_format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(&format!("{label}-layout")),
-        bind_group_layouts: &[Some(bgl)],
-        immediate_size: 0,
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: target_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-fn make_cs_pipe(
-    device: &wgpu::Device,
-    label: &str,
-    bgl: &wgpu::BindGroupLayout,
-    module: &wgpu::ShaderModule,
-    entry_point: &str,
-) -> wgpu::ComputePipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(&format!("{label}-layout")),
-        bind_group_layouts: &[Some(bgl)],
-        immediate_size: 0,
-    });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    })
 }

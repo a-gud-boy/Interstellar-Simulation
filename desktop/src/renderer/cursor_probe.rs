@@ -1,5 +1,10 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+const MAP_IDLE: u8 = 0;
+const MAP_PENDING: u8 = 1;
+const MAP_READY: u8 = 2;
+const MAP_FAILED: u8 = 3;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -32,7 +37,7 @@ pub struct CursorProbeSnapshot {
 
 struct ProbeStagingSlot {
     buffer: Arc<wgpu::Buffer>,
-    mapped_ready: Arc<AtomicBool>,
+    map_state: Arc<AtomicU8>,
     in_flight: bool,
 }
 
@@ -125,7 +130,7 @@ impl CursorProbe {
             }));
             ring.push(ProbeStagingSlot {
                 buffer,
-                mapped_ready: Arc::new(AtomicBool::new(false)),
+                map_state: Arc::new(AtomicU8::new(MAP_IDLE)),
                 in_flight: false,
             });
         }
@@ -259,7 +264,7 @@ impl CursorProbe {
         );
         let slot = &mut self.ring[slot_idx];
         slot.in_flight = true;
-        slot.mapped_ready.store(false, Ordering::Release);
+        slot.map_state.store(MAP_PENDING, Ordering::Release);
         self.pending_slot_idx = Some(slot_idx);
         self.dirty = false;
     }
@@ -269,30 +274,35 @@ impl CursorProbe {
             return;
         };
         let slot = &self.ring[slot_idx];
-        let ready_flag = slot.mapped_ready.clone();
+        let map_state = slot.map_state.clone();
         slot.buffer
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| {
-                if res.is_ok() {
-                    ready_flag.store(true, Ordering::Release);
-                }
+                let next = if res.is_ok() { MAP_READY } else { MAP_FAILED };
+                map_state.store(next, Ordering::Release);
             });
     }
 
     pub fn poll_completed(&mut self) {
         for slot in &mut self.ring {
-            if !slot.in_flight || !slot.mapped_ready.load(Ordering::Acquire) {
+            if !slot.in_flight {
                 continue;
             }
-            if let Ok(view) = slot.buffer.slice(..).get_mapped_range()
-                && view.len() >= CURSOR_PROBE_BYTES as usize
-            {
-                let data = *bytemuck::from_bytes::<CursorProbeData>(&view[..64]);
-                self.latest = data;
-                self.valid = data.probe_meta[2] > 0.5;
+            let state = slot.map_state.load(Ordering::Acquire);
+            if state != MAP_READY && state != MAP_FAILED {
+                continue;
             }
-            slot.buffer.unmap();
-            slot.mapped_ready.store(false, Ordering::Release);
+            if state == MAP_READY {
+                if let Ok(view) = slot.buffer.slice(..).get_mapped_range()
+                    && view.len() >= CURSOR_PROBE_BYTES as usize
+                {
+                    let data = *bytemuck::from_bytes::<CursorProbeData>(&view[..64]);
+                    self.latest = data;
+                    self.valid = data.probe_meta[2] > 0.5;
+                }
+                slot.buffer.unmap();
+            }
+            slot.map_state.store(MAP_IDLE, Ordering::Release);
             slot.in_flight = false;
         }
     }

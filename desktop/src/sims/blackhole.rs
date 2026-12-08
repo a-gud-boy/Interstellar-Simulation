@@ -1,4 +1,4 @@
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -6,9 +6,11 @@ use crate::renderer::adaptive_tiles::{ADAPTIVE_TILE_SIZE, AdaptiveTilePass};
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
 use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{BlackholePipelines, SharedGpuAssets};
+use crate::sims::camera::{CameraBounds, CameraPose, DEG2RAD, OrbitCamera};
+use crate::sims::control_keys;
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
-    StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped, wrap_angle_delta,
+    StepOutcome, TelemetryCell,
 };
 
 const MRI_RAD_SIZE: u32 = 96;
@@ -23,22 +25,31 @@ struct DiskSimUniforms {
     dens_reset_pad: [f32; 4],
 }
 
-const DEG2RAD: f32 = PI / 180.0;
+const CAMERA_BOUNDS: CameraBounds = CameraBounds {
+    min_radius: 2.8,
+    max_radius: 70.0,
+    min_elevation: -85.0 * DEG2RAD,
+    max_elevation: 85.0 * DEG2RAD,
+    min_roll: -90.0 * DEG2RAD,
+    max_roll: 90.0 * DEG2RAD,
+    min_fov: 22.0 * DEG2RAD,
+    max_fov: 85.0 * DEG2RAD,
+    spring_omega: 13.5,
+    interaction_cooldown: 2.4,
+    auto_orbit_speed: 0.045,
+    auto_breath_amp: 0.010,
+    auto_breath_freq: 0.22,
+};
 
-const MIN_RADIUS: f32 = 2.8;
-const MAX_RADIUS: f32 = 70.0;
-const MIN_ELEVATION: f32 = -85.0 * DEG2RAD;
-const MAX_ELEVATION: f32 = 85.0 * DEG2RAD;
-const MIN_ROLL: f32 = -90.0 * DEG2RAD;
-const MAX_ROLL: f32 = 90.0 * DEG2RAD;
-const MIN_FOV: f32 = 22.0 * DEG2RAD;
-const MAX_FOV: f32 = 85.0 * DEG2RAD;
-
-const SPRING_OMEGA: f32 = 13.5;
-const AUTO_ORBIT_SPEED: f32 = 0.045;
-const AUTO_BREATH_AMP: f32 = 0.010;
-const AUTO_BREATH_FREQ: f32 = 0.22;
-const INTERACTION_COOLDOWN: f32 = 2.4;
+fn preset_pose(p: &BlackholePreset) -> CameraPose {
+    CameraPose {
+        radius: p.radius,
+        elevation_deg: p.elevation_deg,
+        azimuth_deg: p.azimuth_deg,
+        roll_deg: p.roll_deg,
+        fov_deg: p.fov_deg,
+    }
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -88,6 +99,22 @@ struct BlackholePreset {
     azimuth_deg: f32,
     roll_deg: f32,
     fov_deg: f32,
+}
+
+pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
+    PRESETS
+        .iter()
+        .enumerate()
+        .map(|(index, p)| super::PresetOracleRow {
+            sim: "blackhole",
+            index,
+            id: p.meta.id,
+            exposure: p.exposure as f64,
+            fov_deg: p.fov_deg as f64,
+            key_name: "spin",
+            key_value: p.spin as f64,
+        })
+        .collect()
 }
 
 const PRESETS: [BlackholePreset; 6] = [
@@ -346,386 +373,6 @@ pub fn compute_kerr_telemetry(
     }
 }
 
-struct CameraFlight {
-    elapsed: f32,
-    duration: f32,
-    start_log_r: f32,
-    start_el: f32,
-    start_az: f32,
-    start_roll: f32,
-    start_fov: f32,
-    end_log_r: f32,
-    end_el: f32,
-    end_az: f32,
-    end_roll: f32,
-    end_fov: f32,
-}
-
-struct OrbitCamera {
-    log_radius: f32,
-    elevation: f32,
-    azimuth: f32,
-    roll: f32,
-    fov: f32,
-
-    target_log_radius: f32,
-    target_elevation: f32,
-    target_azimuth: f32,
-    target_roll: f32,
-    target_fov: f32,
-
-    vel_log_radius: f32,
-    vel_elevation: f32,
-    vel_azimuth: f32,
-    vel_roll: f32,
-    vel_fov: f32,
-
-    flight: Option<CameraFlight>,
-    auto_orbit_time: f32,
-    auto_base_elevation: f32,
-    interaction_cooldown: f32,
-
-    pos: [f32; 3],
-    basis: [f32; 9],
-    moved: bool,
-    prev_sig: Option<[f32; 10]>,
-}
-
-impl OrbitCamera {
-    fn from_preset(p: &BlackholePreset) -> Self {
-        let r0 = p.radius.clamp(MIN_RADIUS, MAX_RADIUS);
-        let el0 = (p.elevation_deg * DEG2RAD).clamp(MIN_ELEVATION, MAX_ELEVATION);
-        let az0 = p.azimuth_deg * DEG2RAD;
-        let roll0 = (p.roll_deg * DEG2RAD).clamp(MIN_ROLL, MAX_ROLL);
-        let fov0 = (p.fov_deg * DEG2RAD).clamp(MIN_FOV, MAX_FOV);
-        let log_r = r0.ln();
-
-        let mut cam = Self {
-            log_radius: log_r,
-            elevation: el0,
-            azimuth: az0,
-            roll: roll0,
-            fov: fov0,
-            target_log_radius: log_r,
-            target_elevation: el0,
-            target_azimuth: az0,
-            target_roll: roll0,
-            target_fov: fov0,
-            vel_log_radius: 0.0,
-            vel_elevation: 0.0,
-            vel_azimuth: 0.0,
-            vel_roll: 0.0,
-            vel_fov: 0.0,
-            flight: None,
-            auto_orbit_time: 0.0,
-            auto_base_elevation: el0,
-            interaction_cooldown: 0.0,
-            pos: [0.0, 0.0, r0],
-            basis: [0.0; 9],
-            moved: true,
-            prev_sig: None,
-        };
-        cam.recompute_basis();
-        cam
-    }
-
-    fn radius(&self) -> f32 {
-        self.log_radius.exp()
-    }
-
-    fn fly_to(&mut self, p: &BlackholePreset, duration: f32) {
-        let dest_r = p.radius.clamp(MIN_RADIUS, MAX_RADIUS);
-        let dest_log_r = dest_r.ln();
-        let dest_el = (p.elevation_deg * DEG2RAD).clamp(MIN_ELEVATION, MAX_ELEVATION);
-        let dest_az_raw = p.azimuth_deg * DEG2RAD;
-        let dest_az = self.azimuth + wrap_angle_delta(dest_az_raw - self.azimuth);
-        let dest_roll = (p.roll_deg * DEG2RAD).clamp(MIN_ROLL, MAX_ROLL);
-        let dest_fov = (p.fov_deg * DEG2RAD).clamp(MIN_FOV, MAX_FOV);
-
-        if duration <= 0.0 {
-            self.flight = None;
-            self.log_radius = dest_log_r;
-            self.target_log_radius = dest_log_r;
-            self.elevation = dest_el;
-            self.target_elevation = dest_el;
-            self.azimuth = dest_az_raw;
-            self.target_azimuth = dest_az_raw;
-            self.roll = dest_roll;
-            self.target_roll = dest_roll;
-            self.fov = dest_fov;
-            self.target_fov = dest_fov;
-            self.vel_log_radius = 0.0;
-            self.vel_elevation = 0.0;
-            self.vel_azimuth = 0.0;
-            self.vel_roll = 0.0;
-            self.vel_fov = 0.0;
-            self.auto_base_elevation = dest_el;
-            self.auto_orbit_time = 0.0;
-            self.interaction_cooldown = 0.0;
-            self.recompute_basis();
-            self.moved = true;
-            return;
-        }
-
-        self.flight = Some(CameraFlight {
-            elapsed: 0.0,
-            duration,
-            start_log_r: self.log_radius,
-            start_el: self.elevation,
-            start_az: self.azimuth,
-            start_roll: self.roll,
-            start_fov: self.fov,
-            end_log_r: dest_log_r,
-            end_el: dest_el,
-            end_az: dest_az,
-            end_roll: dest_roll,
-            end_fov: dest_fov,
-        });
-        self.vel_log_radius = 0.0;
-        self.vel_elevation = 0.0;
-        self.vel_azimuth = 0.0;
-        self.vel_roll = 0.0;
-        self.vel_fov = 0.0;
-        self.interaction_cooldown = 0.0;
-    }
-
-    fn cancel_flight(&mut self) {
-        if self.flight.take().is_some() {
-            self.target_log_radius = self.log_radius;
-            self.target_elevation = self.elevation;
-            self.target_azimuth = self.azimuth;
-            self.target_roll = self.roll;
-            self.target_fov = self.fov;
-        }
-    }
-
-    fn mark_interaction(&mut self) {
-        self.cancel_flight();
-        self.interaction_cooldown = INTERACTION_COOLDOWN;
-        self.auto_base_elevation = self.target_elevation;
-        self.auto_orbit_time = 0.0;
-    }
-
-    fn update(&mut self, dt: f32, paused: bool, auto_orbit: bool, input: &SimInput) {
-        let cdt = dt.clamp(0.0, 0.05);
-
-        let scale = 1.0 / input.viewport_w.min(input.viewport_h).max(320.0);
-        let mut interacting = false;
-
-        if input.primary_drag || input.secondary_drag {
-            interacting = true;
-            let dx = input.drag_delta[0];
-            let dy = input.drag_delta[1];
-            if dx.abs() > 0.0 || dy.abs() > 0.0 {
-                if input.secondary_drag || input.shift_down {
-                    self.target_roll =
-                        (self.target_roll + dx * scale * 2.2).clamp(MIN_ROLL, MAX_ROLL);
-                } else {
-                    self.target_azimuth -= dx * scale * 3.1;
-                    self.target_elevation = (self.target_elevation + dy * scale * 2.4)
-                        .clamp(MIN_ELEVATION, MAX_ELEVATION);
-                }
-                self.mark_interaction();
-            } else {
-                self.cancel_flight();
-                self.interaction_cooldown = INTERACTION_COOLDOWN;
-            }
-        }
-
-        if input.scroll_y.abs() > 0.0 {
-            interacting = true;
-            let delta = input.scroll_y.clamp(-240.0, 240.0);
-            self.target_log_radius =
-                (self.target_log_radius + delta * 0.00115).clamp(MIN_RADIUS.ln(), MAX_RADIUS.ln());
-            self.mark_interaction();
-        }
-
-        if input.any_key_held() {
-            interacting = true;
-            self.cancel_flight();
-            let orbit_rate = 0.85 * cdt;
-            let elev_rate = 0.65 * cdt;
-            let zoom_rate = 0.72 * cdt;
-            let roll_rate = 0.75 * cdt;
-
-            if input.key_a || input.key_left {
-                self.target_azimuth -= orbit_rate;
-            }
-            if input.key_d || input.key_right {
-                self.target_azimuth += orbit_rate;
-            }
-            if input.key_up {
-                self.target_elevation =
-                    (self.target_elevation + elev_rate).clamp(MIN_ELEVATION, MAX_ELEVATION);
-            }
-            if input.key_down {
-                self.target_elevation =
-                    (self.target_elevation - elev_rate).clamp(MIN_ELEVATION, MAX_ELEVATION);
-            }
-            if input.key_w {
-                self.target_log_radius =
-                    (self.target_log_radius - zoom_rate).clamp(MIN_RADIUS.ln(), MAX_RADIUS.ln());
-            }
-            if input.key_s {
-                self.target_log_radius =
-                    (self.target_log_radius + zoom_rate).clamp(MIN_RADIUS.ln(), MAX_RADIUS.ln());
-            }
-            if input.key_q {
-                self.target_roll = (self.target_roll - roll_rate).clamp(MIN_ROLL, MAX_ROLL);
-            }
-            if input.key_e {
-                self.target_roll = (self.target_roll + roll_rate).clamp(MIN_ROLL, MAX_ROLL);
-            }
-            self.interaction_cooldown = INTERACTION_COOLDOWN;
-            self.auto_base_elevation = self.target_elevation;
-        }
-
-        if let Some(mut f) = self.flight.take() {
-            f.elapsed += cdt;
-            let t = (f.elapsed / f.duration).clamp(0.0, 1.0);
-            let e = ease_out_cubic(t);
-
-            self.log_radius = f.start_log_r + (f.end_log_r - f.start_log_r) * e;
-            self.elevation = f.start_el + (f.end_el - f.start_el) * e;
-            self.azimuth = f.start_az + (f.end_az - f.start_az) * e;
-            self.roll = f.start_roll + (f.end_roll - f.start_roll) * e;
-            self.fov = f.start_fov + (f.end_fov - f.start_fov) * e;
-
-            self.target_log_radius = self.log_radius;
-            self.target_elevation = self.elevation;
-            self.target_azimuth = self.azimuth;
-            self.target_roll = self.roll;
-            self.target_fov = self.fov;
-
-            if t >= 1.0 {
-                self.auto_base_elevation = self.elevation;
-                self.auto_orbit_time = 0.0;
-            } else {
-                self.flight = Some(f);
-            }
-        } else {
-            if self.interaction_cooldown > 0.0 && !interacting {
-                self.interaction_cooldown = (self.interaction_cooldown - cdt).max(0.0);
-            }
-
-            if auto_orbit && !paused && !interacting && self.interaction_cooldown <= 0.0 {
-                self.auto_orbit_time += cdt;
-                let ramp = (self.auto_orbit_time / 1.5).clamp(0.0, 1.0);
-                self.target_azimuth += AUTO_ORBIT_SPEED * ramp * cdt;
-                self.target_elevation = (self.auto_base_elevation
-                    + (self.auto_orbit_time * AUTO_BREATH_FREQ).sin() * AUTO_BREATH_AMP * ramp)
-                    .clamp(MIN_ELEVATION, MAX_ELEVATION);
-            }
-
-            if cdt > 0.0 {
-                (self.log_radius, self.vel_log_radius) = step_critically_damped(
-                    self.log_radius,
-                    self.vel_log_radius,
-                    self.target_log_radius,
-                    SPRING_OMEGA,
-                    cdt,
-                );
-                (self.elevation, self.vel_elevation) = step_critically_damped(
-                    self.elevation,
-                    self.vel_elevation,
-                    self.target_elevation,
-                    SPRING_OMEGA,
-                    cdt,
-                );
-                (self.azimuth, self.vel_azimuth) = step_critically_damped(
-                    self.azimuth,
-                    self.vel_azimuth,
-                    self.target_azimuth,
-                    SPRING_OMEGA,
-                    cdt,
-                );
-                (self.roll, self.vel_roll) = step_critically_damped(
-                    self.roll,
-                    self.vel_roll,
-                    self.target_roll,
-                    SPRING_OMEGA,
-                    cdt,
-                );
-                (self.fov, self.vel_fov) = step_critically_damped(
-                    self.fov,
-                    self.vel_fov,
-                    self.target_fov,
-                    SPRING_OMEGA,
-                    cdt,
-                );
-            }
-        }
-
-        self.recompute_basis();
-    }
-
-    fn recompute_basis(&mut self) {
-        let r = self.log_radius.exp();
-        let cos_el = self.elevation.cos();
-        let sin_el = self.elevation.sin();
-        let cos_az = self.azimuth.cos();
-        let sin_az = self.azimuth.sin();
-
-        let px = r * cos_el * sin_az;
-        let py = r * sin_el;
-        let pz = r * cos_el * cos_az;
-        self.pos = [px, py, pz];
-
-        let inv_r = 1.0 / r.max(1e-6);
-        let fx = -px * inv_r;
-        let fy = -py * inv_r;
-        let fz = -pz * inv_r;
-
-        let mut r0x = -fz;
-        let r0y = 0.0_f32;
-        let mut r0z = fx;
-        let r0_len = r0x.hypot(r0z);
-        if r0_len < 1e-6 {
-            r0x = cos_az;
-            r0z = -sin_az;
-        } else {
-            r0x /= r0_len;
-            r0z /= r0_len;
-        }
-
-        let mut u0x = r0y * fz - r0z * fy;
-        let mut u0y = r0z * fx - r0x * fz;
-        let mut u0z = r0x * fy - r0y * fx;
-        let u0_len = (u0x * u0x + u0y * u0y + u0z * u0z).sqrt().max(1e-6);
-        u0x /= u0_len;
-        u0y /= u0_len;
-        u0z /= u0_len;
-
-        let cos_r = self.roll.cos();
-        let sin_r = self.roll.sin();
-
-        let rx = cos_r * r0x + sin_r * u0x;
-        let ry = cos_r * r0y + sin_r * u0y;
-        let rz = cos_r * r0z + sin_r * u0z;
-
-        let ux = -sin_r * r0x + cos_r * u0x;
-        let uy = -sin_r * r0y + cos_r * u0y;
-        let uz = -sin_r * r0z + cos_r * u0z;
-
-        self.basis = [rx, ry, rz, ux, uy, uz, fx, fy, fz];
-
-        let sig = [px, py, pz, rx, ry, rz, ux, uy, uz, self.fov];
-        if let Some(prev) = self.prev_sig {
-            let mut max_diff = 0.0_f32;
-            for i in 0..sig.len() {
-                max_diff = max_diff.max((sig[i] - prev[i]).abs());
-            }
-            self.moved = max_diff > 1e-6;
-            if self.moved {
-                self.prev_sig = Some(sig);
-            }
-        } else {
-            self.moved = true;
-            self.prev_sig = Some(sig);
-        }
-    }
-}
-
 pub struct BlackholeSim {
     active_preset: Option<usize>,
 
@@ -768,6 +415,7 @@ pub struct BlackholeSim {
     mri_needs_init: bool,
     last_mri_spin: f32,
     last_mri_outer: f32,
+    cached_g2_bgs: Option<(wgpu::TextureView, u32, [wgpu::BindGroup; 2])>,
 }
 
 impl BlackholeSim {
@@ -894,7 +542,7 @@ impl BlackholeSim {
             paused: false,
             auto_orbit: true,
             sim_time: 0.0,
-            camera: OrbitCamera::from_preset(p),
+            camera: OrbitCamera::from_pose(preset_pose(p), CAMERA_BOUNDS),
             pipelines,
             adaptive_tiles,
             ubo,
@@ -907,6 +555,7 @@ impl BlackholeSim {
             mri_needs_init: true,
             last_mri_spin: p.spin,
             last_mri_outer: p.disk_outer_radius,
+            cached_g2_bgs: None,
         };
         sim.bootstrap_mri_disk(assets);
         sim
@@ -1195,7 +844,7 @@ impl Simulation for BlackholeSim {
             self.sky_intensity = p.sky_intensity;
             self.sky_mode = p.sky_mode;
             self.sky_rot = p.sky_rot;
-            self.camera.fly_to(p, 1.15);
+            self.camera.fly_to_pose(preset_pose(p), 1.15);
         }
     }
 
@@ -1332,7 +981,7 @@ impl Simulation for BlackholeSim {
                 default_open: true,
                 items: &[
                     ControlItem {
-                        key: "exposure",
+                        key: control_keys::EXPOSURE,
                         label: "Exposure",
                         kind: ControlKind::Range {
                             min: 0.3,
@@ -1342,7 +991,7 @@ impl Simulation for BlackholeSim {
                         },
                     },
                     ControlItem {
-                        key: "bloomIntensity",
+                        key: control_keys::BLOOM_INTENSITY,
                         label: "HDR Bloom",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1352,7 +1001,7 @@ impl Simulation for BlackholeSim {
                         },
                     },
                     ControlItem {
-                        key: "anamorphicIntensity",
+                        key: control_keys::ANAMORPHIC_INTENSITY,
                         label: "Anamorphic Streak",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1362,7 +1011,7 @@ impl Simulation for BlackholeSim {
                         },
                     },
                     ControlItem {
-                        key: "skyIntensity",
+                        key: control_keys::SKY_INTENSITY,
                         label: "Sky Brightness",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1372,7 +1021,7 @@ impl Simulation for BlackholeSim {
                         },
                     },
                     ControlItem {
-                        key: "skyMode",
+                        key: control_keys::SKY_MODE,
                         label: "Background Sky Source",
                         kind: ControlKind::Select {
                             options: &[
@@ -1383,14 +1032,14 @@ impl Simulation for BlackholeSim {
                         },
                     },
                     ControlItem {
-                        key: "quality",
+                        key: control_keys::QUALITY,
                         label: "Ray-Trace Quality",
                         kind: ControlKind::Segmented {
                             options: &[(0, "Medium"), (1, "High"), (2, "Ultra Cinema")],
                         },
                     },
                     ControlItem {
-                        key: "resolutionScale",
+                        key: control_keys::RESOLUTION_SCALE,
                         label: "Render Resolution",
                         kind: ControlKind::Segmented {
                             options: &[(50, "0.5×"), (75, "0.75×"), (100, "1.0×")],
@@ -1414,10 +1063,10 @@ impl Simulation for BlackholeSim {
             "turbulence" => self.turbulence,
             "orbitSpeed" => self.orbit_speed,
             "jetIntensity" => self.jet_intensity,
-            "exposure" => self.exposure,
-            "bloomIntensity" => self.bloom_intensity,
-            "anamorphicIntensity" => self.anamorphic_intensity,
-            "skyIntensity" => self.sky_intensity,
+            control_keys::EXPOSURE => self.exposure,
+            control_keys::BLOOM_INTENSITY => self.bloom_intensity,
+            control_keys::ANAMORPHIC_INTENSITY => self.anamorphic_intensity,
+            control_keys::SKY_INTENSITY => self.sky_intensity,
             _ => 0.0,
         }
     }
@@ -1435,19 +1084,19 @@ impl Simulation for BlackholeSim {
             "turbulence" => self.turbulence = val,
             "orbitSpeed" => self.orbit_speed = val,
             "jetIntensity" => self.jet_intensity = val,
-            "exposure" => {
+            control_keys::EXPOSURE => {
                 self.exposure = val;
                 reset_primary = false;
             }
-            "bloomIntensity" => {
+            control_keys::BLOOM_INTENSITY => {
                 self.bloom_intensity = val;
                 reset_primary = false;
             }
-            "anamorphicIntensity" => {
+            control_keys::ANAMORPHIC_INTENSITY => {
                 self.anamorphic_intensity = val;
                 reset_primary = false;
             }
-            "skyIntensity" => self.sky_intensity = val,
+            control_keys::SKY_INTENSITY => self.sky_intensity = val,
             _ => {}
         }
         if reset_primary {
@@ -1459,9 +1108,9 @@ impl Simulation for BlackholeSim {
     fn get_i32(&self, key: &str) -> i32 {
         match key {
             "polarizationMode" => self.polarization_mode,
-            "skyMode" => self.sky_mode,
-            "quality" => self.quality,
-            "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
+            control_keys::SKY_MODE => self.sky_mode,
+            control_keys::QUALITY => self.quality,
+            control_keys::RESOLUTION_SCALE => (self.resolution_scale * 100.0).round() as i32,
             _ => 0,
         }
     }
@@ -1469,9 +1118,11 @@ impl Simulation for BlackholeSim {
     fn set_i32(&mut self, key: &str, val: i32) -> bool {
         match key {
             "polarizationMode" => self.polarization_mode = val.clamp(0, 2),
-            "skyMode" => self.sky_mode = val,
-            "quality" => self.quality = val,
-            "resolutionScale" => self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0),
+            control_keys::SKY_MODE => self.sky_mode = val,
+            control_keys::QUALITY => self.quality = val,
+            control_keys::RESOLUTION_SCALE => {
+                self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0)
+            }
             _ => {}
         }
         true
@@ -1489,10 +1140,10 @@ impl Simulation for BlackholeSim {
             "turbulence" => format!("{:.2}", self.turbulence),
             "orbitSpeed" => format!("{:.2}×", self.orbit_speed),
             "jetIntensity" => format!("{:.2}", self.jet_intensity),
-            "exposure" => format!("{:.2}", self.exposure),
-            "bloomIntensity" => format!("{:.2}", self.bloom_intensity),
-            "anamorphicIntensity" => format!("{:.2}", self.anamorphic_intensity),
-            "skyIntensity" => format!("{:.2}", self.sky_intensity),
+            control_keys::EXPOSURE => format!("{:.2}", self.exposure),
+            control_keys::BLOOM_INTENSITY => format!("{:.2}", self.bloom_intensity),
+            control_keys::ANAMORPHIC_INTENSITY => format!("{:.2}", self.anamorphic_intensity),
+            control_keys::SKY_INTENSITY => format!("{:.2}", self.sky_intensity),
             _ => String::new(),
         }
     }
@@ -1515,7 +1166,7 @@ impl Simulation for BlackholeSim {
 
     fn reset_camera(&mut self) {
         let idx = self.active_preset.unwrap_or(0);
-        self.camera.fly_to(&PRESETS[idx], 1.1);
+        self.camera.fly_to_pose(preset_pose(&PRESETS[idx]), 1.1);
     }
 
     fn hud_metadata(
@@ -1548,7 +1199,7 @@ impl Simulation for BlackholeSim {
             secondary_badge_warm: false,
             drawer_title: "PHYSICS & OPTICS",
             drawer_subtitle: format!(
-                "r+ {:.2} M · θsh {:.1}°",
+                "r_+ {:.2} M · θ_sh {:.1}°",
                 kerr.horizon_r, kerr.shadow_angular_deg
             ),
             hint_text: "Drag to orbit · Scroll to zoom · Right-drag to tilt · Space for Cinema Still · H hides HUD",
@@ -1614,7 +1265,7 @@ impl Simulation for BlackholeSim {
         render_height: u32,
         frame_index: u32,
         jitter: [f32; 2],
-        _dt: f32,
+        dt: f32,
         _hard_reset: bool,
         profiler: Option<&mut GpuPassProfiler>,
     ) {
@@ -1626,6 +1277,7 @@ impl Simulation for BlackholeSim {
             render_height,
             frame_index,
             jitter,
+            dt,
             profiler,
         );
     }
@@ -1639,7 +1291,7 @@ impl Simulation for BlackholeSim {
         render_height: u32,
         frame_index: u32,
         jitter: [f32; 2],
-        _dt: f32,
+        dt: f32,
         _hard_reset: bool,
         _timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
@@ -1651,6 +1303,7 @@ impl Simulation for BlackholeSim {
             render_height,
             frame_index,
             jitter,
+            dt,
             None,
         );
     }
@@ -1667,16 +1320,22 @@ impl BlackholeSim {
         render_height: u32,
         frame_index: u32,
         jitter: [f32; 2],
+        dt: f32,
         mut profiler: Option<&mut GpuPassProfiler>,
     ) {
         self.adaptive_tiles
             .ensure_size(&assets.device, &assets.queue, render_width, render_height);
+        let clamped_dt = if dt.is_finite() {
+            dt.clamp(0.001, 0.05)
+        } else {
+            0.016
+        };
 
         let param_changed = self.mri_needs_init
             || (self.spin - self.last_mri_spin).abs() > 0.02
             || (self.disk_outer_radius - self.last_mri_outer).abs() > 0.25;
         if param_changed {
-            let init_u = self.build_disk_sim_uniforms(0.016, true);
+            let init_u = self.build_disk_sim_uniforms(clamped_dt, true);
             assets
                 .queue
                 .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&init_u));
@@ -1696,7 +1355,7 @@ impl BlackholeSim {
             self.last_mri_spin = self.spin;
             self.last_mri_outer = self.disk_outer_radius;
         } else if !self.paused {
-            let step_u = self.build_disk_sim_uniforms(0.016, false);
+            let step_u = self.build_disk_sim_uniforms(clamped_dt, false);
             assets
                 .queue
                 .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&step_u));
@@ -1719,33 +1378,48 @@ impl BlackholeSim {
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
 
-        let g2_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blackhole-g2-bg"),
-            layout: &self.pipelines.group2_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self
-                        .adaptive_tiles
-                        .tile_worklist_buffer()
-                        .as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.mri_disk_views[self.mri_read_idx],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.pipelines.s_disk_wrap),
-                },
-            ],
-        });
+        let worklist_buf = self.adaptive_tiles.tile_worklist_buffer();
+        let worklist_cap = worklist_buf.size() as u32;
+        let needs_g2_rebuild = match &self.cached_g2_bgs {
+            Some((cached_view, cached_cap, _)) => {
+                *cached_view != *scene_view || *cached_cap != worklist_cap
+            }
+            None => true,
+        };
+        if needs_g2_rebuild {
+            let make_g2 = |mri_idx: usize| {
+                assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(if mri_idx == 0 {
+                        "blackhole-g2-bg-0"
+                    } else {
+                        "blackhole-g2-bg-1"
+                    }),
+                    layout: &self.pipelines.group2_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(scene_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: worklist_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.mri_disk_views[mri_idx],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.pipelines.s_disk_wrap),
+                        },
+                    ],
+                })
+            };
+            self.cached_g2_bgs = Some((scene_view.clone(), worklist_cap, [make_g2(0), make_g2(1)]));
+        }
+        let g2_bg = &self.cached_g2_bgs.as_ref().unwrap().2[self.mri_read_idx];
 
         let wg_x = render_width.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
         let wg_y = render_height.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
@@ -1761,7 +1435,7 @@ impl BlackholeSim {
             pass.set_pipeline(&self.pipelines.primary_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
-            pass.set_bind_group(2, &g2_bg, &[]);
+            pass.set_bind_group(2, g2_bg, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
@@ -1771,7 +1445,7 @@ impl BlackholeSim {
                 .set_thresholds(&assets.queue, 0.14, 0.30, 0.075);
         } else {
             self.adaptive_tiles
-                .set_thresholds(&assets.queue, 0.72, 0.96, 0.50);
+                .set_thresholds(&assets.queue, 0.72, 0.84, 0.50);
         }
 
         let ts_classify = profiler
@@ -1790,7 +1464,7 @@ impl BlackholeSim {
             pass.set_pipeline(&self.pipelines.refine_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
-            pass.set_bind_group(2, &g2_bg, &[]);
+            pass.set_bind_group(2, g2_bg, &[]);
             pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
         }
     }

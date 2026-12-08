@@ -1,5 +1,7 @@
 pub mod binary;
 pub mod blackhole;
+pub mod camera;
+pub mod control_keys;
 pub mod lens_cluster;
 pub mod pulsar;
 pub mod registry;
@@ -474,6 +476,31 @@ pub trait Simulation {
             None,
         );
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct PresetOracleRow {
+    pub sim: &'static str,
+    pub index: usize,
+    pub id: &'static str,
+    pub exposure: f64,
+    pub fov_deg: f64,
+    pub key_name: &'static str,
+    pub key_value: f64,
+}
+
+pub fn all_preset_oracle_rows() -> Vec<PresetOracleRow> {
+    let mut rows = Vec::with_capacity(54);
+    rows.extend(blackhole::preset_oracle_rows());
+    rows.extend(wormhole::preset_oracle_rows());
+    rows.extend(binary::preset_oracle_rows());
+    rows.extend(warp::preset_oracle_rows());
+    rows.extend(supernova::preset_oracle_rows());
+    rows.extend(pulsar::preset_oracle_rows());
+    rows.extend(starflight::preset_oracle_rows());
+    rows.extend(lens_cluster::preset_oracle_rows());
+    rows.extend(tde::preset_oracle_rows());
+    rows
 }
 
 pub fn create_simulation(id: SimId, assets: &mut SharedGpuAssets) -> Box<dyn Simulation> {

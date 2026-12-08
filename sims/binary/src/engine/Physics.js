@@ -337,8 +337,8 @@ export function evalCartesianTTGW(x, y, z, vx, vy, vz, bin, gwAmplitude = 0.0) {
   const C1 = qv + 0.5 * vp2 * qn;
   const C2 = uv + 0.5 * vp2 * un;
 
-  const S = c * C1 + s * C2;
-  const dSdPhi = s * C1 - c * C2; // dS/dR = 2 * omegaWave * dSdPhi at fixed n, v_perp
+  const S = c * C1 - s * C2;
+  const dSdPhi = s * C1 + c * C2; // dS/dR = 2 * omegaWave * dSdPhi at fixed n, v_perp
 
   const radialCoeff = 0.5 * (2.0 * omegaWave * A * dSdPhi + dAdR * S);
   const iswIntegrand = 1.8 * omegaWave * A * (-dSdPhi);

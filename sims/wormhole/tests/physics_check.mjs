@@ -302,10 +302,30 @@ console.log('\n=== 2. Null Hamiltonian Conservation, Critical b_c & Orientation 
   ];
   const nPsiDotN0Off = dot3(nPsiOff, n0);
   const dSkyShaderOff = [
-    nPsiOff[0] - 2.0 * nPsiDotN0Off * n0[0],
-    nPsiOff[1] - 2.0 * nPsiDotN0Off * n0[1],
-    nPsiOff[2] - 2.0 * nPsiDotN0Off * n0[2],
+    -nPsiOff[0],
+    -nPsiOff[1],
+    -nPsiOff[2],
   ];
+
+  // Side-B flat-space translation invariance check under observer-independent -nPsi:
+  // Counter-rotating az=+30deg by yaw=-30deg on Side B preserves fixed world sky direction.
+  const az30 = (30.0 * Math.PI) / 180.0;
+  const n0B = [Math.sin(az30), 0.0, Math.cos(az30)];
+  const r0B = [Math.cos(az30), 0.0, -Math.sin(az30)];
+  const f0B = [-n0B[0], 0.0, -n0B[2]];
+  const yawM30 = -az30;
+  const dB = [
+    Math.cos(yawM30) * f0B[0] + Math.sin(yawM30) * r0B[0],
+    0.0,
+    Math.cos(yawM30) * f0B[2] + Math.sin(yawM30) * r0B[2],
+  ];
+  const plB = dot3(dB, n0B);
+  const tB = [dB[0] - plB * n0B[0], 0.0, dB[2] - plB * n0B[2]];
+  const sinAB = Math.hypot(tB[0], tB[2]);
+  const tHatB = sinAB > 1e-9 ? [tB[0] / sinAB, 0.0, tB[2] / sinAB] : [0, 0, 0];
+  const psiB = Math.atan2(sinAB, Math.abs(plB));
+  const nPsiB = [Math.cos(psiB) * n0B[0] + Math.sin(psiB) * tHatB[0], 0.0, Math.cos(psiB) * n0B[2] + Math.sin(psiB) * tHatB[2]];
+  const sideBInvarDot = dot3([-nPsiB[0], 0.0, -nPsiB[2]], [0.0, 0.0, -1.0]);
 
   assert(
     radialRes.traversed &&
@@ -315,9 +335,10 @@ console.log('\n=== 2. Null Hamiltonian Conservation, Critical b_c & Orientation 
       offRes.traversed &&
       dot3(dSkyOff, dInward) > 0.95 &&
       dot3(dSkyShaderOff, dInward) > 0.95 &&
-      dot3(dSkyShaderOff, tHatOff) > 0.0,
-    'Orientation-preserving sign(l)*n(psi): radial photon lands at +n0 on opposite side with continuous dSky',
-    `dot(nPsi,n0)=${nPsiDotN0.toFixed(6)}, dot(dSky,dIn)=${dSkyDotInward.toFixed(6)}, offAxisPsi=${offRes.psi.toFixed(4)}rad`
+      dot3(dSkyShaderOff, dSkyOff) > 0.999999 &&
+      sideBInvarDot > 0.999999,
+    'Orientation-preserving sign(l)*n(psi): radial photon lands at -n0 on opposite side with continuous dSky and Side-B invariance',
+    `dot(nPsi,n0)=${nPsiDotN0.toFixed(6)}, dot(dSky,dIn)=${dSkyDotInward.toFixed(6)}, invarDot=${sideBInvarDot.toFixed(6)}`
   );
 
   // Shader-matching adaptive RK4 with exact escapeL boundary crossing & asymptotic flat-space tail
@@ -379,8 +400,8 @@ console.log('\n=== 2. Null Hamiltonian Conservation, Critical b_c & Orientation 
       const tr = traceShaderAdaptive(camLVal, ang, 1, 1e-5, 0.0, 1.0, 1);
       const rad = (ang * Math.PI) / 180.0;
       const nPsiF = [Math.sin(tr.psiFinal), 0, Math.cos(tr.psiFinal)];
-      const dSkyF = tr.l >= 0 ? nPsiF : [nPsiF[0], 0, -nPsiF[2]];
-      const dOrigF = [Math.sin(rad), 0, Math.cos(rad)];
+      const dSkyF = tr.l >= 0 ? nPsiF : [-nPsiF[0], 0, -nPsiF[2]];
+      const dOrigF = tr.l >= 0 ? [Math.sin(rad), 0, Math.cos(rad)] : [-Math.sin(rad), 0, Math.cos(rad)];
       minFlatDot = Math.min(minFlatDot, dot3(dSkyF, dOrigF));
     }
   }

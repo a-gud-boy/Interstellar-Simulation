@@ -3,7 +3,6 @@
     windows_subsystem = "windows"
 )]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,375 +11,38 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use interstellar_desktop::APP_VERSION;
 use interstellar_desktop::assets::{icon, sky};
 use interstellar_desktop::recorder::{CinemaRecorder, RecorderMode};
-use interstellar_desktop::renderer::post::{MAX_PROGRESSIVE_SAMPLES, MAX_RENDER_DPR, PostPipeline};
+use interstellar_desktop::renderer::post::{MAX_PROGRESSIVE_SAMPLES, PostPipeline};
 use interstellar_desktop::renderer::profiler::GpuPassProfiler;
 use interstellar_desktop::renderer::{
-    SharedGpuAssets, format_adapter_label, optional_device_features, readback_rgba8_texture,
+    SharedGpuAssets, format_adapter_label, readback_rgba8_texture, request_device_with_fallback,
 };
 use interstellar_desktop::settings::DesktopSettings;
-use interstellar_desktop::sims::{SimId, SimInput, Simulation, create_simulation};
+use interstellar_desktop::sims::{SimId, Simulation, create_simulation};
 use interstellar_desktop::ui::hud::HelpTab;
 use interstellar_desktop::ui::tour_data::preset_tour;
 use interstellar_desktop::ui::{
     HomeAction, HomeState, HudAction, HudState, configure_fonts, draw_homepage, draw_hud,
 };
 
-const DEFAULT_MAX_FPS: u32 = 165;
+mod app;
+
+use app::cli::{
+    CliArgs, formatted_home_title, formatted_window_title, needs_procedural_sky, parse_cli_args,
+    pick_present_mode,
+};
+use app::export::run_export_parity;
+use app::input::InputTracker;
+use app::screenshot::screenshot_dir;
 
 #[derive(Debug)]
 enum AppEvent {
     SkyReady,
-}
-
-struct CliArgs {
-    start_sim: Option<SimId>,
-    width: u32,
-    height: u32,
-    vsync: bool,
-    vsync_explicit: bool,
-    max_fps: u32,
-    max_fps_explicit: bool,
-    max_dpr: f32,
-    max_dpr_explicit: bool,
-    smoke_frames: Option<u32>,
-    export_parity: Option<PathBuf>,
-    parity_sims: Option<String>,
-}
-
-fn parse_bool_flag(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "on" | "true" | "1" | "yes" => Some(true),
-        "off" | "false" | "0" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-fn parse_sim_arg(val: &str) -> Result<Option<SimId>, String> {
-    let key = val.trim().to_ascii_lowercase();
-    if matches!(key.as_str(), "home" | "hub" | "index" | "observatory") {
-        return Ok(None);
-    }
-    SimId::from_cli_name(val)
-        .map(Some)
-        .ok_or_else(|| val.to_string())
-}
-
-fn parse_cli_args() -> CliArgs {
-    let mut out = CliArgs {
-        start_sim: None,
-        width: 1280,
-        height: 720,
-        vsync: true,
-        vsync_explicit: false,
-        max_fps: DEFAULT_MAX_FPS,
-        max_fps_explicit: false,
-        max_dpr: MAX_RENDER_DPR,
-        max_dpr_explicit: false,
-        smoke_frames: None,
-        export_parity: None,
-        parity_sims: None,
-    };
-    let mut width_explicit = false;
-    let mut height_explicit = false;
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        if arg == "--home" || arg == "--hub" {
-            out.start_sim = None;
-        } else if arg == "--sim" {
-            if let Some(val) = it.next() {
-                if val.contains(',') || val.eq_ignore_ascii_case("all") {
-                    out.parity_sims = Some(val);
-                } else {
-                    match parse_sim_arg(&val) {
-                        Ok(sim) => out.start_sim = sim,
-                        Err(bad) => {
-                            eprintln!(
-                                "[interstellar-desktop] Unknown --sim '{bad}', opening homepage."
-                            );
-                        }
-                    }
-                }
-            }
-        } else if let Some(val) = arg.strip_prefix("--sim=") {
-            if val.contains(',') || val.eq_ignore_ascii_case("all") {
-                out.parity_sims = Some(val.to_string());
-            } else if let Ok(sim) = parse_sim_arg(val) {
-                out.start_sim = sim;
-            }
-        } else if arg == "--export-parity" {
-            if let Some(val) = it.next() {
-                out.export_parity = Some(PathBuf::from(val));
-            }
-        } else if let Some(val) = arg.strip_prefix("--export-parity=") {
-            out.export_parity = Some(PathBuf::from(val));
-        } else if arg == "--width" {
-            if let Some(val) = it.next()
-                && let Ok(w) = val.parse::<u32>()
-            {
-                out.width = w.clamp(640, 7680);
-                width_explicit = true;
-            }
-        } else if let Some(val) = arg.strip_prefix("--width=") {
-            if let Ok(w) = val.parse::<u32>() {
-                out.width = w.clamp(640, 7680);
-                width_explicit = true;
-            }
-        } else if arg == "--height" {
-            if let Some(val) = it.next()
-                && let Ok(h) = val.parse::<u32>()
-            {
-                out.height = h.clamp(360, 4320);
-                height_explicit = true;
-            }
-        } else if let Some(val) = arg.strip_prefix("--height=") {
-            if let Ok(h) = val.parse::<u32>() {
-                out.height = h.clamp(360, 4320);
-                height_explicit = true;
-            }
-        } else if arg == "--vsync" {
-            if let Some(val) = it.next()
-                && let Some(b) = parse_bool_flag(&val)
-            {
-                out.vsync = b;
-                out.vsync_explicit = true;
-            }
-        } else if let Some(val) = arg.strip_prefix("--vsync=") {
-            if let Some(b) = parse_bool_flag(val) {
-                out.vsync = b;
-                out.vsync_explicit = true;
-            }
-        } else if arg == "--max-fps" {
-            if let Some(val) = it.next()
-                && let Ok(n) = val.parse::<u32>()
-            {
-                out.max_fps = n.clamp(15, 1000);
-                out.max_fps_explicit = true;
-            }
-        } else if let Some(val) = arg.strip_prefix("--max-fps=") {
-            if let Ok(n) = val.parse::<u32>() {
-                out.max_fps = n.clamp(15, 1000);
-                out.max_fps_explicit = true;
-            }
-        } else if arg == "--max-dpr" {
-            if let Some(val) = it.next()
-                && let Ok(d) = val.parse::<f32>()
-            {
-                out.max_dpr = d.clamp(1.0, 4.0);
-                out.max_dpr_explicit = true;
-            }
-        } else if let Some(val) = arg.strip_prefix("--max-dpr=") {
-            if let Ok(d) = val.parse::<f32>() {
-                out.max_dpr = d.clamp(1.0, 4.0);
-                out.max_dpr_explicit = true;
-            }
-        } else if arg == "--smoke-frames" {
-            if let Some(val) = it.next()
-                && let Ok(n) = val.parse::<u32>()
-            {
-                out.smoke_frames = Some(n.max(1));
-            }
-        } else if let Some(val) = arg.strip_prefix("--smoke-frames=") {
-            if let Ok(n) = val.parse::<u32>() {
-                out.smoke_frames = Some(n.max(1));
-            }
-        } else if arg == "--version" || arg == "-V" {
-            println!("Interstellar Desktop {APP_VERSION}");
-            std::process::exit(0);
-        } else if arg == "--help" || arg == "-h" {
-            println!(
-                "Interstellar Desktop {APP_VERSION} — Relativistic GPU Simulator Suite\n\n\
-                 USAGE:\n  interstellar-desktop [OPTIONS]\n\n\
-                 OPTIONS:\n  \
-                   --home, --hub           Open Observatory Homepage (default)\n  \
-                   --sim <name>            home | blackhole | wormhole | binary | warp | supernova | pulsar | starflight | lens-cluster | tde\n  \
-                   --width <px>            Initial window width (default: 1280)\n  \
-                   --height <px>           Initial window height (default: 720)\n  \
-                   --vsync <on|off>        Initial VSync mode (default: on)\n  \
-                   --max-fps <n>           Maximum frame rate cap (default: {DEFAULT_MAX_FPS})\n  \
-                   --max-dpr <f>           Render target DPR cap (default: {MAX_RENDER_DPR:.1})\n  \
-                   --smoke-frames <n>      Render N live windowed frames and exit cleanly\n  \
-                   --export-parity <dir>   Headless clean-canvas PNG export for parity diffing\n  \
-                   --version, -V           Print version information\n"
-            );
-            std::process::exit(0);
-        }
-    }
-    if out.export_parity.is_some() {
-        if !width_explicit {
-            out.width = 960;
-        }
-        if !height_explicit {
-            out.height = 540;
-        }
-    }
-    out
-}
-
-fn pick_present_mode(present_modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
-    if vsync {
-        wgpu::PresentMode::Fifo
-    } else if present_modes.contains(&wgpu::PresentMode::Mailbox) {
-        wgpu::PresentMode::Mailbox
-    } else if present_modes.contains(&wgpu::PresentMode::Immediate) {
-        wgpu::PresentMode::Immediate
-    } else {
-        wgpu::PresentMode::Fifo
-    }
-}
-
-fn screenshot_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join("Pictures").join("Interstellar");
-        }
-    }
-    PathBuf::from("screenshots")
-}
-
-fn formatted_home_title() -> String {
-    format!("Interstellar Observatory · v{}", APP_VERSION)
-}
-
-fn formatted_window_title(sim: SimId) -> String {
-    format!("{} · v{}", sim.window_title(), APP_VERSION)
-}
-
-struct InputTracker {
-    modifiers: ModifiersState,
-    cursor_pos: Option<[f64; 2]>,
-    pending_drag_delta: [f32; 2],
-    pending_primary_click_pos: Option<[f32; 2]>,
-    pending_scroll_y: f32,
-    left_down_canvas: bool,
-    right_down_canvas: bool,
-    middle_down_canvas: bool,
-    last_left_click_at: Option<(Instant, [f64; 2])>,
-    key_w: bool,
-    key_s: bool,
-    key_a: bool,
-    key_d: bool,
-    key_q: bool,
-    key_e: bool,
-    key_up: bool,
-    key_down: bool,
-    key_left: bool,
-    key_right: bool,
-}
-
-impl Default for InputTracker {
-    fn default() -> Self {
-        Self {
-            modifiers: ModifiersState::empty(),
-            cursor_pos: None,
-            pending_drag_delta: [0.0; 2],
-            pending_primary_click_pos: None,
-            pending_scroll_y: 0.0,
-            left_down_canvas: false,
-            right_down_canvas: false,
-            middle_down_canvas: false,
-            last_left_click_at: None,
-            key_w: false,
-            key_s: false,
-            key_a: false,
-            key_d: false,
-            key_q: false,
-            key_e: false,
-            key_up: false,
-            key_down: false,
-            key_left: false,
-            key_right: false,
-        }
-    }
-}
-
-impl InputTracker {
-    fn clear(&mut self) {
-        self.pending_drag_delta = [0.0; 2];
-        self.pending_primary_click_pos = None;
-        self.pending_scroll_y = 0.0;
-        self.left_down_canvas = false;
-        self.right_down_canvas = false;
-        self.middle_down_canvas = false;
-        self.key_w = false;
-        self.key_s = false;
-        self.key_a = false;
-        self.key_d = false;
-        self.key_q = false;
-        self.key_e = false;
-        self.key_up = false;
-        self.key_down = false;
-        self.key_left = false;
-        self.key_right = false;
-    }
-
-    fn set_nav_key(&mut self, code: KeyCode, pressed: bool) {
-        match code {
-            KeyCode::KeyW => self.key_w = pressed,
-            KeyCode::KeyS => self.key_s = pressed,
-            KeyCode::KeyA => self.key_a = pressed,
-            KeyCode::KeyD => self.key_d = pressed,
-            KeyCode::KeyQ => self.key_q = pressed,
-            KeyCode::KeyE => self.key_e = pressed,
-            KeyCode::ArrowUp => self.key_up = pressed,
-            KeyCode::ArrowDown => self.key_down = pressed,
-            KeyCode::ArrowLeft => self.key_left = pressed,
-            KeyCode::ArrowRight => self.key_right = pressed,
-            _ => {}
-        }
-    }
-
-    fn is_dragging(&self) -> bool {
-        self.left_down_canvas || self.right_down_canvas || self.middle_down_canvas
-    }
-
-    fn any_key_held(&self) -> bool {
-        self.key_w
-            || self.key_s
-            || self.key_a
-            || self.key_d
-            || self.key_q
-            || self.key_e
-            || self.key_up
-            || self.key_down
-            || self.key_left
-            || self.key_right
-    }
-
-    fn take_sim_input(&mut self, viewport_w: f32, viewport_h: f32) -> SimInput {
-        let delta = self.pending_drag_delta;
-        let click_pos = self.pending_primary_click_pos.take();
-        let scroll = self.pending_scroll_y;
-        self.pending_drag_delta = [0.0; 2];
-        self.pending_scroll_y = 0.0;
-
-        SimInput {
-            viewport_w,
-            viewport_h,
-            primary_drag: self.left_down_canvas || self.middle_down_canvas,
-            secondary_drag: self.right_down_canvas,
-            shift_down: self.modifiers.shift_key() || self.middle_down_canvas,
-            drag_delta: delta,
-            primary_click_pos: click_pos,
-            scroll_y: scroll,
-            key_w: self.key_w,
-            key_s: self.key_s,
-            key_a: self.key_a,
-            key_d: self.key_d,
-            key_q: self.key_q,
-            key_e: self.key_e,
-            key_up: self.key_up,
-            key_down: self.key_down,
-            key_left: self.key_left,
-            key_right: self.key_right,
-        }
-    }
+    Repaint(Duration),
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -468,16 +130,9 @@ impl RuntimeState {
 
         let adapter_info = adapter.get_info();
         let adapter_label = format_adapter_label(&adapter_info);
-        let required_features = optional_device_features(&adapter, true);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("interstellar-desktop-device"),
-            required_features,
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        }))
-        .expect("Failed to open wgpu device");
+        let (device, queue) =
+            request_device_with_fallback(&adapter, "interstellar-desktop-device", true)
+                .expect("Failed to open wgpu device");
 
         let device = Arc::new(device);
         let queue = Arc::new(queue);
@@ -529,6 +184,10 @@ impl RuntimeState {
 
         let egui_ctx = egui::Context::default();
         configure_fonts(&egui_ctx);
+        let repaint_proxy = proxy.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let _ = repaint_proxy.send_event(AppEvent::Repaint(info.delay));
+        });
 
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -655,7 +314,9 @@ impl RuntimeState {
                 sim.set_i32("quality", self.settings.quality_tier);
                 sim.set_i32("resolutionScale", self.settings.resolution_scale);
             }
-            if sim.get_i32("skyMode") == 2 && assets.ensure_procedural_sky_a() {
+            if needs_procedural_sky(sim_id, sim.get_i32("skyMode"))
+                && assets.ensure_procedural_sky_a()
+            {
                 sim.rebuild_bind_groups(&mut assets);
             }
             let res_scale = (sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
@@ -701,7 +362,9 @@ impl RuntimeState {
                 sr.sim
                     .set_i32("resolutionScale", self.settings.resolution_scale);
             }
-            if sr.sim.get_i32("skyMode") == 2 && sr.assets.ensure_procedural_sky_a() {
+            if needs_procedural_sky(sim_id, sr.sim.get_i32("skyMode"))
+                && sr.assets.ensure_procedural_sky_a()
+            {
                 sr.sim.rebuild_bind_groups(&mut sr.assets);
             }
             let res_scale = (sr.sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
@@ -811,13 +474,13 @@ impl RuntimeState {
             match sr.sim.id() {
                 SimId::Supernova | SimId::Wormhole => sr.sim.trigger_special_action(),
                 SimId::BinaryBh => {
-                    let _ = sr.sim.set_i32("inspiralEnabled", 1);
+                    let _ = sr.sim.set_i32("inspiralMode", 1);
                 }
                 SimId::LensCluster => {
                     let _ = sr.sim.set_f32("sourceOrbitSpeed", 0.65);
                 }
                 SimId::WarpDrive => {
-                    let _ = sr.sim.set_f32("warpSpeed", 0.6);
+                    let _ = sr.sim.set_f32("warpVelocity", 0.6);
                 }
                 SimId::Starflight => {
                     let _ = sr.sim.set_i32("flightMode", 0);
@@ -1669,7 +1332,8 @@ impl RuntimeState {
 
             let sky_loaded_now = sr.assets.poll_background_sky();
             if sky_loaded_now
-                || (sr.sim.get_i32("skyMode") == 2 && sr.assets.ensure_procedural_sky_a())
+                || (needs_procedural_sky(sr.sim.id(), sr.sim.get_i32("skyMode"))
+                    && sr.assets.ensure_procedural_sky_a())
             {
                 sr.sim.rebuild_bind_groups(&mut sr.assets);
                 sr.post.reset_accumulation(true);
@@ -1697,7 +1361,7 @@ impl RuntimeState {
             if let Some((RecorderMode::Evolution, u)) = rec_mode_u {
                 match sr.sim.id() {
                     SimId::WarpDrive => {
-                        let _ = sr.sim.set_f32("warpSpeed", 0.6 + 2.9 * u);
+                        let _ = sr.sim.set_f32("warpVelocity", 0.6 + 2.9 * u);
                     }
                     SimId::Starflight => {
                         let _ = sr.sim.set_f32("rapidity", 0.25 + 3.95 * u);
@@ -2041,7 +1705,7 @@ impl RuntimeState {
             || sky_loaded_now
             || repaint_delay.is_zero();
 
-        if sim_still_active || !self.interactive_drag_scale_enabled {
+        if sim_still_active {
             self.needs_redraw = true;
             self.next_repaint_at = None;
             self.last_sim_idle = false;
@@ -2127,6 +1791,20 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
                     rt.needs_redraw = true;
                     rt.last_sim_idle = false;
                 }
+                AppEvent::Repaint(delay) => {
+                    if delay.is_zero() {
+                        rt.needs_redraw = true;
+                        rt.next_repaint_at = None;
+                        rt.last_sim_idle = false;
+                        rt.window.request_redraw();
+                    } else {
+                        let deadline = Instant::now() + delay;
+                        rt.next_repaint_at = Some(
+                            rt.next_repaint_at
+                                .map_or(deadline, |prev| prev.min(deadline)),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2150,6 +1828,7 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                rt.stop_recording(false);
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
@@ -2276,6 +1955,7 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
                     && rt.input.modifiers.super_key()
                     && matches!(code, KeyCode::KeyQ | KeyCode::KeyW)
                 {
+                    rt.stop_recording(false);
                     event_loop.exit();
                     return;
                 }
@@ -2335,7 +2015,8 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(rt) = self.runtime.take() {
+        if let Some(mut rt) = self.runtime.take() {
+            rt.stop_recording(false);
             let _ = rt.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }
@@ -2367,165 +2048,6 @@ mod win_timer {
             }
         }
     }
-}
-
-fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
-    std::fs::create_dir_all(out_dir).expect("Failed to create parity export directory");
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .or_else(|_| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..Default::default()
-        }))
-    })
-    .expect("No GPU adapter available for --export-parity");
-
-    let adapter_info = adapter.get_info();
-    let required_features = optional_device_features(&adapter, false);
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("export-parity-device"),
-        required_features,
-        required_limits: wgpu::Limits::default(),
-        memory_hints: wgpu::MemoryHints::Performance,
-        trace: wgpu::Trace::Off,
-        experimental_features: wgpu::ExperimentalFeatures::disabled(),
-    }))
-    .expect("Failed to create device for --export-parity");
-
-    let device = Arc::new(device);
-    let queue = Arc::new(queue);
-    let mut assets = SharedGpuAssets::new(
-        device.clone(),
-        queue.clone(),
-        adapter_info,
-        true,
-        None,
-        None,
-    );
-
-    let targets: Vec<SimId> = if let Some(csv) = &cli.parity_sims {
-        if csv.eq_ignore_ascii_case("all") {
-            SimId::ALL.to_vec()
-        } else {
-            csv.split(',')
-                .filter_map(|s| SimId::from_cli_name(s.trim()))
-                .collect()
-        }
-    } else if let Some(one) = cli.start_sim {
-        vec![one]
-    } else {
-        SimId::ALL.to_vec()
-    };
-
-    let mut post = PostPipeline::new(
-        &assets.device,
-        &assets.queue,
-        assets.s_linear_clamp.clone(),
-        wgpu::TextureFormat::Rgba8Unorm,
-        cli.width,
-        cli.height,
-        1.0,
-        1.5,
-        1.0,
-    );
-
-    let mut manifest_entries = Vec::new();
-    for sim_id in targets {
-        let mut sim = create_simulation(sim_id, &mut assets);
-        post.set_scene_storage_required(&assets.device, sim.requires_scene_storage());
-        sim.apply_preset(0);
-        sim.set_paused(true);
-        let input = SimInput {
-            viewport_w: cli.width as f32,
-            viewport_h: cli.height as f32,
-            ..Default::default()
-        };
-        let _ = sim.step(0.0, &input);
-        for _ in 0..40 {
-            let _ = sim.step(0.05, &input);
-        }
-        if sim.get_i32("skyMode") == 2 && assets.ensure_procedural_sky_a() {
-            sim.rebuild_bind_groups(&mut assets);
-        }
-        post.reset_accumulation(true);
-        let mut post_params = sim.post_params(false, 0.0);
-        post_params.paused = true;
-
-        let plan = interstellar_desktop::renderer::post::FramePlan {
-            run_raytrace: true,
-            run_post: true,
-            jitter: [0.0, 0.0],
-            blend_factor: 1.0,
-            is_progressive: true,
-        };
-        let mut encoder = assets
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("parity-export-enc"),
-            });
-        sim.encode_frame(
-            &assets,
-            &mut encoder,
-            &post.scene_rt.view,
-            post.render_width,
-            post.render_height,
-            1,
-            [0.0, 0.0],
-            0.0,
-            true,
-        );
-        post.set_camera_frame(sim.taa_camera_frame());
-        post.encode_taa(&assets.device, &assets.queue, &mut encoder, &plan);
-        post.encode_post_and_composite(&assets.queue, &mut encoder, &post_params, false);
-        assets.queue.submit([encoder.finish()]);
-        let _ = assets.device.poll(wgpu::PollType::wait_indefinitely());
-
-        let rgba = readback_rgba8_texture(
-            &assets.device,
-            &assets.queue,
-            &post.composite_rt.texture,
-            post.render_width,
-            post.render_height,
-        );
-        let filename = format!("{}.png", sim_id.cli_name());
-        image::save_buffer(
-            out_dir.join(&filename),
-            &rgba,
-            post.render_width,
-            post.render_height,
-            image::ColorType::Rgba8,
-        )
-        .expect("Failed to write parity PNG");
-        println!(
-            "[export-parity] {} -> {} ({}x{})",
-            sim_id.cli_name(),
-            filename,
-            post.render_width,
-            post.render_height
-        );
-        manifest_entries.push(format!(
-            "  {{\"id\":\"{}\",\"file\":\"{}\",\"width\":{},\"height\":{}}}",
-            sim_id.cli_name(),
-            filename,
-            post.render_width,
-            post.render_height
-        ));
-    }
-
-    let manifest = format!("[\n{}\n]\n", manifest_entries.join(",\n"));
-    std::fs::write(out_dir.join("manifest.json"), manifest)
-        .expect("Failed to write parity manifest.json");
 }
 
 fn main() {

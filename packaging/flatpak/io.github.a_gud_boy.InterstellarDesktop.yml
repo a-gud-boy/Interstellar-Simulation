@@ -28,4 +28,5 @@ modules:
     sources:
       - type: git
         url: https://github.com/a-gud-boy/Interstellar-Simulation.git
-        tag: v0.1.5.2-beta
+        tag: v0.1.5.3-beta
+      - cargo-sources.json

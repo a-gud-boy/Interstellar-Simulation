@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-
 pub const BLACKBODY_T_MIN: f32 = 800.0;
 pub const BLACKBODY_T_MAX: f32 = 40000.0;
 
@@ -189,18 +186,6 @@ pub fn generate_blackbody_data(size: usize) -> BlackbodyLutData {
         half_data,
         byte_data,
     }
-}
-
-pub fn get_blackbody_data(size: usize) -> &'static BlackbodyLutData {
-    static CACHE: OnceLock<Mutex<HashMap<usize, &'static BlackbodyLutData>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap();
-    if let Some(&entry) = guard.get(&size) {
-        return entry;
-    }
-    let leaked: &'static BlackbodyLutData = Box::leak(Box::new(generate_blackbody_data(size)));
-    guard.insert(size, leaked);
-    leaked
 }
 
 struct Mulberry32(u32);
@@ -528,19 +513,6 @@ pub fn generate_blue_noise_rgba(size: usize) -> Vec<u8> {
         rgba[base + 3] = ch3[i];
     }
     rgba
-}
-
-pub fn get_blue_noise_data(size: usize) -> &'static [u8] {
-    static CACHE: OnceLock<Mutex<HashMap<usize, &'static [u8]>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap();
-    if let Some(&entry) = guard.get(&size) {
-        return entry;
-    }
-
-    let leaked: &'static [u8] = Box::leak(generate_blue_noise_rgba(size).into_boxed_slice());
-    guard.insert(size, leaked);
-    leaked
 }
 
 pub fn create_blackbody_lut_texture(

@@ -230,9 +230,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let sigma = adv.r;
   let temp = clamp(adv.g, 0.8, 3.2);
 
-  // Barotropic ideal-gas pressure gradient -grad(c_s^2 * Sigma) / Sigma
+  // Barotropic ideal-gas pressure gradient -c_s0^2(r) * grad(Sigma * T) / Sigma (no double T^2)
   let rCom = length(posRot);
-  let cs2Center = 0.018 * temp / max(sqrt(max(rCom, 1.5)), 1.0);
+  let cs2Center = 0.018 / max(sqrt(max(rCom, 1.5)), 1.0);
   let pPx = ppx.r * clamp(ppx.g, 0.8, 3.2);
   let pMx = pmx.r * clamp(pmx.g, 0.8, 3.2);
   let pPy = ppy.r * clamp(ppy.g, 0.8, 3.2);
@@ -241,10 +241,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let pressGate = smoothstep(0.01, 0.12, sigma);
   let accPress = -cs2Center * pressGate * gradP / max(sigma, 0.14);
 
-  // Shakura-Sunyaev alpha-viscosity Laplacian transport (unconditionally stable coef <= 0.20)
+  // Resolution- and FPS-independent Shakura-Sunyaev alpha-viscosity (2D CFL clamp <= 0.20)
   let lapVel = (ppx.ba + pmx.ba + ppy.ba + pmy.ba - 4.0 * curState.ba);
-  let nuVisc = (0.045 + 0.030 * clamp(bridgeIntensity, 0.0, 2.0)) * min(dtFluid / 0.25, 1.4);
-  let accVisc = nuVisc * lapVel / dtFluid;
+  let invCell2 = 1.0 / max(cellWorld * cellWorld, 1e-4);
+  let nuPhys = 0.0050 + 0.0033 * clamp(bridgeIntensity, 0.0, 2.0);
+  let alphaVisc = min(nuPhys * dtFluid * invCell2, 0.20);
 
   // Live two-body Paczynski-Wiita binary gravitational acceleration
   let accGrav = evalBinaryGravity(posRot, m1, m2, c1, c2);
@@ -266,14 +267,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     vNext += radOut * (0.28 * wave * dtFluid);
   }
 
-  vNext += (accGrav + accPress + accVisc) * dtFluid;
+  vNext += (accGrav + accPress) * dtFluid + alphaVisc * lapVel;
 
   // Compressible velocity divergence div(u_corot) = dv_lab/dx + dv_lab/dy
   let divU = ((ppx.b - pmx.b) + (ppy.a - pmy.a)) * inv2Cell;
   let lapSigma = (ppx.r + pmx.r + ppy.r + pmy.r - 4.0 * curState.r);
+  let alphaDiff = min(0.0039 * dtFluid * invCell2, 0.20);
 
-  // Compressible continuity update + shock-capturing mild diffusion
-  var sigmaNext = sigma * exp(clamp(-divU * dtFluid, -0.32, 0.32)) + 0.035 * lapSigma;
+  // Compressible continuity update + CFL-bounded resolution-independent shock-capturing diffusion
+  var sigmaNext = sigma * exp(clamp(-divU * dtFluid, -0.32, 0.32)) + alphaDiff * lapSigma;
 
   // Inner black hole horizon absorption sinks + mini-disk angular momentum replenishment
   let dVec1 = posRot - c1;

@@ -366,6 +366,219 @@ fn tde_hills_limit_fallback_and_precession_parity() {
     let graze = compute_tde_telemetry(3.2, 1.0, 1.0, 0.55, 0.78);
     assert!(deep.precess_deg > graze.precess_deg);
 
-    let schw_hills = compute_tde_telemetry(135.0, 1.0, 1.0, 0.50, 0.0);
+    let hills_ok = compute_tde_telemetry(35.0, 1.0, 1.0, 0.50, 0.0);
+    assert!(!hills_ok.swallowed_direct);
+    let schw_hills = compute_tde_telemetry(45.0, 1.0, 1.0, 0.50, 0.0);
     assert!(schw_hills.swallowed_direct);
+    assert!((hills_ok.hills_mass_m6 - (47.1_f64 / 4.0).powf(1.5)).abs() < 1e-3);
+}
+
+#[test]
+fn live_js_rust_physics_and_preset_oracle_parity() {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::process::Command;
+
+    use interstellar_desktop::sims::all_preset_oracle_rows;
+    use interstellar_desktop::sims::tde::{compute_kerr_radii, compute_tde_telemetry};
+
+    let oracle_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("scripts")
+        .join("export-physics-oracle.mjs");
+
+    let output = match Command::new("node")
+        .arg(&oracle_script)
+        .arg("--kv")
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping JS->Rust oracle parity test: `node` binary not found in PATH");
+            return;
+        }
+        Err(err) => panic!("failed to spawn node oracle: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "export-physics-oracle.mjs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    type PresetKey = (String, usize, String);
+    type PresetValues = (f64, f64, String, f64);
+
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 oracle output");
+    let mut js_metrics: HashMap<String, f64> = HashMap::new();
+    let mut js_presets: HashMap<PresetKey, PresetValues> = HashMap::new();
+
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("metric:") {
+            let (k, v) = rest.split_once('=').expect("metric key=val");
+            let val: f64 = v
+                .parse()
+                .unwrap_or_else(|e| panic!("bad metric float `{k}={v}`: {e}"));
+            js_metrics.insert(k.to_string(), val);
+        } else if let Some(rest) = line.strip_prefix("preset:") {
+            let (lhs, rhs) = rest.split_once('=').expect("preset key=val");
+            let parts_lhs: Vec<&str> = lhs.splitn(3, ':').collect();
+            assert_eq!(parts_lhs.len(), 3, "malformed preset key `{lhs}`");
+            let sim = parts_lhs[0].to_string();
+            let index: usize = parts_lhs[1].parse().expect("preset index");
+            let id = parts_lhs[2].to_string();
+
+            let parts_rhs: Vec<&str> = rhs.split(',').collect();
+            assert_eq!(parts_rhs.len(), 4, "malformed preset rhs `{rhs}`");
+            let exposure: f64 = parts_rhs[0].parse().expect("preset exposure");
+            let fov_deg: f64 = parts_rhs[1].parse().expect("preset fovDeg");
+            let key_name = parts_rhs[2].to_string();
+            let key_val: f64 = parts_rhs[3].parse().expect("preset keyValue");
+            js_presets.insert((sim, index, id), (exposure, fov_deg, key_name, key_val));
+        }
+    }
+
+    let bh_schw = compute_kerr_telemetry(0.0, 20.0, 0.0);
+    let bh_ext = compute_kerr_telemetry(0.998, 20.0, 0.14);
+    let wh_a = compute_wormhole_telemetry(0, 2.2, 0.6, 1.4, 15.0);
+    let wh_b = compute_wormhole_telemetry(0, 2.2, 0.6, 1.4, -15.0);
+    let bin_state = compute_binary_state(1.0, 12.0, 0.5);
+    let bin_roche = eggleton_roche_radius(10.0, 0.5, 0.5);
+    let bin_pm_rate = peters_mathews_rate(10.0, 0.25);
+    let warp_shape = eval_shape(0.0, 2.0, 3.0);
+    let warp_alc = eval_warp_metric([2.0, 0.0, 0.8], 0, 2.0, 3.0, 2.5, 1.0);
+    let warp_nat = eval_warp_metric([2.0, 0.0, 0.8], 1, 2.0, 3.0, 2.5, 1.0);
+    let warp_twin = eval_warp_metric([2.0, 0.0, 0.8], 3, 2.0, 3.0, 2.5, 1.0);
+    let warp_tel = compute_warp_telemetry(0, 2.0, 3.0, 2.5);
+    let sn_break = eval_sedov_taylor(0.002);
+    let sn_veil = eval_sedov_taylor(11000.0);
+    let sn_hg = eval_dual_hg(0.5, 0.65);
+    let sn_tel = compute_supernova_telemetry(972.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.0, 2);
+    let pul_z = compute_surface_redshift(0.21);
+    let pul_r_app = compute_apparent_radius(0.21, true);
+    let pul_psi_max = compute_max_visible_angle(0.21, true);
+    let pul_frac = compute_visible_surface_fraction(0.21, true);
+    let pul_tel = compute_pulsar_telemetry(0.21, 33.0, 1.0, 1, 45.0);
+    let sf_kin = kinematics_from_rapidity(7.65);
+    let (sf_brach_eta, sf_brach_t, _) = compute_brachistochrone_rapidity_and_coord_time(1.35, 1.0);
+    let sf_tel = compute_starflight_telemetry(0, 1.472219, 1.0, 0.0, 1, 1.0);
+    let lc_nfw = eval_nfw_functions(1.0);
+    let lc_cross = compute_lens_telemetry(1, 1.85, 0.34, 0.08, 18.0, -28.0, 0.0, 0.07, 0.05);
+    let (tde_schw_hor, tde_schw_isco, tde_schw_ibco) = compute_kerr_radii(0.0);
+    let (_, _, tde_kerr_ibco) = compute_kerr_radii(0.95);
+    let tde_peak = compute_tde_telemetry(2.0, 1.0, 1.8, 0.42, 0.72);
+    let tde_hills = compute_tde_telemetry(35.0, 1.0, 1.0, 0.50, 0.0);
+
+    let rust_metrics: [(&str, f64); 59] = [
+        ("blackhole.schw.horizonR", bh_schw.horizon_r),
+        ("blackhole.schw.iscoR", bh_schw.isco_r),
+        ("blackhole.schw.photonProgradeR", bh_schw.photon_prograde_r),
+        ("blackhole.ext.horizonR", bh_ext.horizon_r),
+        ("blackhole.ext.iscoR", bh_ext.isco_r),
+        ("blackhole.ext.shadowAngularDeg", bh_ext.shadow_angular_deg),
+        ("wormhole.a.rOfL", wh_a.r_of_l),
+        ("wormhole.a.drdl", wh_a.drdl),
+        ("wormhole.b.rOfL", wh_b.r_of_l),
+        ("wormhole.b.apparentThroatDeg", wh_b.apparent_throat_deg),
+        ("binary.state.eta", bin_state.eta),
+        ("binary.state.omega", bin_state.omega),
+        ("binary.state.vOrbitalC", bin_state.v_orbital_c),
+        ("binary.state.timeToMergerM", bin_state.time_to_merger_m),
+        ("binary.roche", bin_roche),
+        ("binary.pmRate", bin_pm_rate),
+        ("warp.shape.f", warp_shape.f),
+        ("warp.alc.theta", warp_alc.theta),
+        ("warp.alc.t00", warp_alc.t00),
+        ("warp.nat.theta", warp_nat.theta),
+        ("warp.nat.t00", warp_nat.t00),
+        ("warp.twin.theta", warp_twin.theta),
+        ("warp.twin.t00", warp_twin.t00),
+        ("warp.tel.peakYork", warp_tel.peak_york),
+        ("warp.tel.peakEnergyDensity", warp_tel.peak_energy_density),
+        ("warp.tel.gForward", warp_tel.g_forward),
+        ("supernova.breakout.rLy", sn_break.shock_radius_ly),
+        ("supernova.breakout.vKms", sn_break.expansion_velocity_kms),
+        ("supernova.veil.rLy", sn_veil.shock_radius_ly),
+        ("supernova.veil.vKms", sn_veil.expansion_velocity_kms),
+        ("supernova.dualHg", sn_hg),
+        ("supernova.tel.opticalDepth", sn_tel.optical_depth),
+        ("supernova.tel.centralTempK", sn_tel.central_temp_k),
+        ("pulsar.surfaceRedshift", pul_z),
+        ("pulsar.apparentRadius", pul_r_app),
+        ("pulsar.maxVisibleAngle", pul_psi_max),
+        ("pulsar.visibleFraction", pul_frac),
+        ("pulsar.tel.spinFreqHz", pul_tel.spin_freq_hz),
+        ("pulsar.tel.omegaVis", pul_tel.omega_vis),
+        ("starflight.kin.oneMinusBeta", sf_kin.one_minus_beta),
+        ("starflight.kin.gamma", sf_kin.gamma),
+        ("starflight.kin.dopplerFwd", sf_kin.doppler_fwd),
+        ("starflight.brach.eta", sf_brach_eta),
+        ("starflight.brach.coordTimeYr", sf_brach_t),
+        ("starflight.tel.trueBeta", sf_tel.true_beta),
+        ("starflight.tel.cmbPeakTempK", sf_tel.cmb_peak_temp_k),
+        ("lens.nfw.F", lc_nfw.f),
+        ("lens.nfw.g", lc_nfw.g),
+        ("lens.cross.totalMag", lc_cross.total_magnification),
+        ("lens.cross.timeDelayDays", lc_cross.time_delay_days),
+        ("tde.schw.horizonR", tde_schw_hor),
+        ("tde.schw.iscoR", tde_schw_isco),
+        ("tde.schw.ibcoR", tde_schw_ibco),
+        ("tde.kerr.ibcoR", tde_kerr_ibco),
+        ("tde.peak.rTidalRg", tde_peak.r_tidal_rg),
+        ("tde.peak.precessDeg", tde_peak.precess_deg),
+        ("tde.peak.eddingtonRatio", tde_peak.eddington_ratio),
+        ("tde.hills.hillsMassM6", tde_hills.hills_mass_m6),
+        (
+            "tde.hills.swallowedDirect",
+            if tde_hills.swallowed_direct { 1.0 } else { 0.0 },
+        ),
+    ];
+
+    assert_eq!(
+        js_metrics.len(),
+        rust_metrics.len(),
+        "metric count mismatch"
+    );
+    for (key, rust_val) in rust_metrics {
+        let js_val = *js_metrics
+            .get(key)
+            .unwrap_or_else(|| panic!("missing JS oracle metric `{key}`"));
+        let scale = js_val.abs().max(rust_val.abs()).max(1.0);
+        let diff = (js_val - rust_val).abs();
+        assert!(
+            diff <= scale * 1e-4,
+            "JS<->Rust physics oracle drift for `{key}`: js={js_val} rust={rust_val} diff={diff}"
+        );
+    }
+
+    let rust_presets = all_preset_oracle_rows();
+    assert_eq!(
+        js_presets.len(),
+        rust_presets.len(),
+        "preset count mismatch"
+    );
+    for row in rust_presets {
+        let key = (row.sim.to_string(), row.index, row.id.to_string());
+        let (js_exp, js_fov, js_kname, js_kval) = js_presets
+            .get(&key)
+            .unwrap_or_else(|| panic!("missing JS preset {:?}", key));
+        assert_eq!(
+            js_kname, row.key_name,
+            "preset key_name mismatch for {:?}",
+            key
+        );
+        for (field, j, r) in [
+            ("exposure", *js_exp, row.exposure),
+            ("fov_deg", *js_fov, row.fov_deg),
+            (row.key_name, *js_kval, row.key_value),
+        ] {
+            let scale = j.abs().max(r.abs()).max(1.0);
+            let diff = (j - r).abs();
+            assert!(
+                diff <= scale * 1e-4,
+                "JS<->Rust preset `{:?}` field `{field}` drift: js={j} rust={r} diff={diff}",
+                key
+            );
+        }
+    }
 }

@@ -8,7 +8,8 @@ use egui::{
 use crate::sims::{SimId, SimTheme};
 use crate::ui::theme::{
     HUD_PAD, INST_BG, INST_BG_HOVER, build_glass_shapes, display_family, draw_badge,
-    draw_close_icon, paint_top_accent_rule, semibold_family, tracked_job, with_alpha,
+    draw_close_icon, math_layout_job, paint_top_accent_rule, semibold_family, tracked_job,
+    with_alpha,
 };
 use crate::ui::tour_data::preset_tour;
 use crate::ui::{HudAction, HudState};
@@ -247,7 +248,7 @@ pub(crate) fn draw_physics_tour(
                         });
 
                         // Formula strip
-                        let mut f_job = tracked_job(
+                        let mut f_job = math_layout_job(
                             tour.formula,
                             FontId::monospace(10.8),
                             theme.accent_bright,

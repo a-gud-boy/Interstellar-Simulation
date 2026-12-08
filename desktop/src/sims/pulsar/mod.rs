@@ -1,4 +1,8 @@
-use std::f64::consts::{PI, TAU};
+pub mod physics;
+pub mod presets;
+
+pub use physics::*;
+pub use presets::*;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -8,12 +12,6 @@ use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
     StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped, wrap_angle_delta,
 };
-
-const MAG_VOL_SIZE: u32 = 96;
-const PWN_PARTICLE_COUNT: u32 = 32_768;
-const PWN_GRID_X: u32 = 96;
-const PWN_GRID_Y: u32 = 32;
-const PWN_GRID_Z: u32 = 96;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -29,33 +27,6 @@ struct PwnSimUniforms {
     jet_lc_reset_pad: [f32; 4],
 }
 
-const DEG2RAD: f32 = std::f32::consts::PI / 180.0;
-
-const SCHWARZSCHILD_RADIUS_1_4_KM: f64 = 4.13455;
-const C_KMS: f64 = 299792.458;
-const COMPACTNESS_MIN: f64 = 0.12;
-const COMPACTNESS_MAX: f64 = 0.30;
-const BETA_EQ_MAX: f64 = 0.38;
-const CHI_MAX: f64 = 0.45;
-
-const MIN_DISTANCE: f32 = 2.2;
-const MAX_DISTANCE: f32 = 36.0;
-const MAX_PIVOT_RADIUS: f32 = 0.5;
-const MIN_ELEVATION: f32 = -85.0 * DEG2RAD;
-const MAX_ELEVATION: f32 = 85.0 * DEG2RAD;
-const MIN_LOOK_PITCH: f32 = -85.0 * DEG2RAD;
-const MAX_LOOK_PITCH: f32 = 85.0 * DEG2RAD;
-const MIN_ROLL: f32 = -90.0 * DEG2RAD;
-const MAX_ROLL: f32 = 90.0 * DEG2RAD;
-const MIN_FOV: f32 = 22.0 * DEG2RAD;
-const MAX_FOV: f32 = 85.0 * DEG2RAD;
-
-const SPRING_OMEGA: f32 = 13.5;
-const AUTO_ORBIT_SPEED: f32 = 0.042;
-const AUTO_BREATH_AMP: f32 = 0.010;
-const AUTO_BREATH_FREQ: f32 = 0.20;
-const INTERACTION_COOLDOWN: f32 = 2.4;
-
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct PulsarUniforms {
@@ -70,379 +41,6 @@ struct PulsarUniforms {
     sky_params: [f32; 4],
     quality_params: [f32; 4],
     extra_params: [f32; 4],
-}
-
-#[derive(Clone, Copy)]
-struct PulsarPreset {
-    meta: PresetMeta,
-    compactness: f32,
-    spin_period_ms: f32,
-    obliquity_deg: f32,
-    twist_shear: f32,
-    beam_intensity: f32,
-    plasma_density: f32,
-    pwn_visibility: f32,
-    polar_cap_temp_k: f32,
-    crust_temp_k: f32,
-    beam_cone_half_angle: f32,
-    magnetar_crack_glow: f32,
-    pwn_jet_power: f32,
-    lensing_mode: i32,
-    spin_visual_speed: f32,
-    exposure: f32,
-    bloom: f32,
-    anamorphic: f32,
-    sky_intensity: f32,
-    sky_mode: i32,
-    sky_rot: [f32; 2],
-    distance: f32,
-    pivot: [f32; 3],
-    azimuth_deg: f32,
-    elevation_deg: f32,
-    roll_deg: f32,
-    fov_deg: f32,
-    look_yaw_deg: f32,
-    look_pitch_deg: f32,
-    auto_orbit: bool,
-}
-
-const PRESETS: [PulsarPreset; 6] = [
-    PulsarPreset {
-        meta: PresetMeta {
-            id: "crab",
-            full_name: "Crab-like Young Pulsar",
-            short_label: "Crab Pulsar",
-            hotkey: "1",
-        },
-        compactness: 0.21,
-        spin_period_ms: 33.0,
-        obliquity_deg: 45.0,
-        twist_shear: 0.45,
-        beam_intensity: 1.35,
-        plasma_density: 1.05,
-        pwn_visibility: 1.05,
-        polar_cap_temp_k: 6.5e6,
-        crust_temp_k: 1.4e6,
-        beam_cone_half_angle: 0.30,
-        magnetar_crack_glow: 0.0,
-        pwn_jet_power: 1.45,
-        lensing_mode: 1,
-        spin_visual_speed: 1.0,
-        exposure: 1.02,
-        bloom: 0.62,
-        anamorphic: 0.48,
-        sky_intensity: 0.90,
-        sky_mode: 0,
-        sky_rot: [0.40, 0.14],
-        distance: 12.0,
-        pivot: [0.0, 0.0, 0.0],
-        azimuth_deg: 28.0,
-        elevation_deg: 22.0,
-        roll_deg: -2.0,
-        fov_deg: 48.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        auto_orbit: true,
-    },
-    PulsarPreset {
-        meta: PresetMeta {
-            id: "millisecond",
-            full_name: "Millisecond Recycled Pulsar",
-            short_label: "Millisecond",
-            hotkey: "2",
-        },
-        compactness: 0.24,
-        spin_period_ms: 1.50,
-        obliquity_deg: 52.0,
-        twist_shear: 0.25,
-        beam_intensity: 1.32,
-        plasma_density: 0.92,
-        pwn_visibility: 0.22,
-        polar_cap_temp_k: 5.8e6,
-        crust_temp_k: 1.1e6,
-        beam_cone_half_angle: 0.34,
-        magnetar_crack_glow: 0.0,
-        pwn_jet_power: 0.50,
-        lensing_mode: 1,
-        spin_visual_speed: 1.0,
-        exposure: 0.98,
-        bloom: 0.54,
-        anamorphic: 0.44,
-        sky_intensity: 0.90,
-        sky_mode: 0,
-        sky_rot: [-0.28, 0.18],
-        distance: 9.6,
-        pivot: [0.0, 0.0, 0.0],
-        azimuth_deg: -22.0,
-        elevation_deg: 16.0,
-        roll_deg: 2.0,
-        fov_deg: 46.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        auto_orbit: true,
-    },
-    PulsarPreset {
-        meta: PresetMeta {
-            id: "magnetar",
-            full_name: "Ultra-Compact Magnetar",
-            short_label: "Magnetar",
-            hotkey: "3",
-        },
-        compactness: 0.29,
-        spin_period_ms: 320.0,
-        obliquity_deg: 38.0,
-        twist_shear: 2.10,
-        beam_intensity: 0.90,
-        plasma_density: 1.40,
-        pwn_visibility: 0.15,
-        polar_cap_temp_k: 9.0e6,
-        crust_temp_k: 2.4e6,
-        beam_cone_half_angle: 0.26,
-        magnetar_crack_glow: 1.45,
-        pwn_jet_power: 0.40,
-        lensing_mode: 1,
-        spin_visual_speed: 1.0,
-        exposure: 1.00,
-        bloom: 0.62,
-        anamorphic: 0.42,
-        sky_intensity: 0.88,
-        sky_mode: 0,
-        sky_rot: [0.62, -0.10],
-        distance: 7.2,
-        pivot: [0.0, 0.0, 0.0],
-        azimuth_deg: 42.0,
-        elevation_deg: 20.0,
-        roll_deg: -2.0,
-        fov_deg: 44.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        auto_orbit: true,
-    },
-    PulsarPreset {
-        meta: PresetMeta {
-            id: "polar_cap",
-            full_name: "Polar Cap View",
-            short_label: "Polar Cap",
-            hotkey: "4",
-        },
-        compactness: 0.26,
-        spin_period_ms: 18.0,
-        obliquity_deg: 36.0,
-        twist_shear: 0.85,
-        beam_intensity: 1.10,
-        plasma_density: 1.05,
-        pwn_visibility: 0.20,
-        polar_cap_temp_k: 8.0e6,
-        crust_temp_k: 1.6e6,
-        beam_cone_half_angle: 0.28,
-        magnetar_crack_glow: 0.0,
-        pwn_jet_power: 0.45,
-        lensing_mode: 1,
-        spin_visual_speed: 1.0,
-        exposure: 1.02,
-        bloom: 0.58,
-        anamorphic: 0.38,
-        sky_intensity: 0.90,
-        sky_mode: 0,
-        sky_rot: [0.18, 0.22],
-        distance: 4.8,
-        pivot: [0.0, 0.0, 0.0],
-        azimuth_deg: 15.0,
-        elevation_deg: 58.0,
-        roll_deg: 0.0,
-        fov_deg: 45.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        auto_orbit: true,
-    },
-    PulsarPreset {
-        meta: PresetMeta {
-            id: "edge_on",
-            full_name: "Edge-On Lighthouse",
-            short_label: "Lighthouse",
-            hotkey: "5",
-        },
-        compactness: 0.22,
-        spin_period_ms: 12.0,
-        obliquity_deg: 72.0,
-        twist_shear: 0.40,
-        beam_intensity: 2.15,
-        plasma_density: 1.05,
-        pwn_visibility: 0.50,
-        polar_cap_temp_k: 7.2e6,
-        crust_temp_k: 1.3e6,
-        beam_cone_half_angle: 0.24,
-        magnetar_crack_glow: 0.0,
-        pwn_jet_power: 0.80,
-        lensing_mode: 1,
-        spin_visual_speed: 1.0,
-        exposure: 1.05,
-        bloom: 0.60,
-        anamorphic: 0.65,
-        sky_intensity: 0.90,
-        sky_mode: 0,
-        sky_rot: [-0.50, 0.08],
-        distance: 10.8,
-        pivot: [0.0, 0.0, 0.0],
-        azimuth_deg: 22.0,
-        elevation_deg: 6.0,
-        roll_deg: 0.0,
-        fov_deg: 48.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        auto_orbit: true,
-    },
-    PulsarPreset {
-        meta: PresetMeta {
-            id: "pwn_torus",
-            full_name: "Torus & Jet PWN",
-            short_label: "Torus & Jet",
-            hotkey: "6",
-        },
-        compactness: 0.20,
-        spin_period_ms: 33.0,
-        obliquity_deg: 42.0,
-        twist_shear: 0.35,
-        beam_intensity: 1.25,
-        plasma_density: 0.90,
-        pwn_visibility: 1.55,
-        polar_cap_temp_k: 6.5e6,
-        crust_temp_k: 1.4e6,
-        beam_cone_half_angle: 0.30,
-        magnetar_crack_glow: 0.0,
-        pwn_jet_power: 1.75,
-        lensing_mode: 1,
-        spin_visual_speed: 1.0,
-        exposure: 1.08,
-        bloom: 0.62,
-        anamorphic: 0.44,
-        sky_intensity: 0.90,
-        sky_mode: 0,
-        sky_rot: [0.32, -0.16],
-        distance: 14.5,
-        pivot: [0.0, 0.0, 0.0],
-        azimuth_deg: -34.0,
-        elevation_deg: 28.0,
-        roll_deg: -3.0,
-        fov_deg: 50.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        auto_orbit: true,
-    },
-];
-
-#[derive(Clone, Debug)]
-pub struct PulsarTelemetry {
-    pub compactness: f64,
-    pub stellar_radius_km: f64,
-    pub schwarzschild_radius: f64,
-    pub spin_a: f64,
-    pub chi: f64,
-    pub beta_eq: f64,
-    pub surface_redshift_z: f64,
-    pub apparent_radius: f64,
-    pub max_visible_angle_rad: f64,
-    pub visible_surface_fraction: f64,
-    pub r_light_cyl_km: f64,
-    pub r_light_cyl_norm: f64,
-    pub r_light_cyl_vis: f64,
-    pub spin_freq_hz: f64,
-    pub omega_vis: f64,
-    pub lensing_strength: f64,
-    pub obliquity_rad: f64,
-}
-
-pub fn compute_surface_redshift(compactness: f64) -> f64 {
-    let u = compactness.clamp(0.0, 0.33);
-    1.0 / (1.0 - 2.0 * u).sqrt() - 1.0
-}
-
-pub fn compute_apparent_radius(compactness: f64, lensing_on: bool) -> f64 {
-    if !lensing_on {
-        return 1.0;
-    }
-    let u = compactness.clamp(0.0, 0.33);
-    1.0 / (1.0 - 2.0 * u).sqrt()
-}
-
-pub fn compute_max_visible_angle(compactness: f64, lensing_on: bool) -> f64 {
-    if !lensing_on {
-        return PI * 0.5;
-    }
-    let u = compactness.clamp(0.0, 0.33);
-    let steps = 64usize;
-    let dt = 1.0 / steps as f64;
-    let mut sum = 0.0;
-    for i in 0..steps {
-        let t = (i as f64 + 0.5) * dt;
-        let t2 = t * t;
-        let radicand = ((2.0 - t2) - 2.0 * u * (3.0 - 3.0 * t2 + t2 * t2)).max(1e-12);
-        sum += (2.0 / radicand.sqrt()) * dt;
-    }
-    sum
-}
-
-pub fn compute_visible_surface_fraction(compactness: f64, lensing_on: bool) -> f64 {
-    if !lensing_on {
-        return 0.5;
-    }
-    let psi_max = compute_max_visible_angle(compactness, true);
-    0.5 * (1.0 - psi_max.min(PI).cos())
-}
-
-pub fn compute_pulsar_telemetry(
-    compactness: f64,
-    spin_period_ms: f64,
-    spin_visual_speed: f64,
-    lensing_mode: i32,
-    obliquity_deg: f64,
-) -> PulsarTelemetry {
-    let u = compactness.clamp(COMPACTNESS_MIN, COMPACTNESS_MAX);
-    let p_ms = spin_period_ms.max(0.1);
-    let vis_speed = spin_visual_speed.max(0.0);
-    let p_sec = p_ms / 1000.0;
-
-    let stellar_radius_km = SCHWARZSCHILD_RADIUS_1_4_KM / (2.0 * u);
-    let schwarzschild_radius = 2.0 * u;
-
-    let beta_eq = ((TAU * stellar_radius_km) / (C_KMS * p_sec)).clamp(0.0, BETA_EQ_MAX);
-    let chi = ((0.35 * beta_eq) / u).clamp(0.0, CHI_MAX);
-    let spin_a = chi * u;
-    let spin_freq_hz = 1000.0 / p_ms;
-    let omega_vis = vis_speed * (0.45 + 0.55 * (1.0 + spin_freq_hz / 10.0).ln()).clamp(0.35, 3.2);
-
-    let r_light_cyl_km = (C_KMS * p_sec) / TAU;
-    let r_light_cyl_norm = r_light_cyl_km / stellar_radius_km;
-    let r_light_cyl_vis = (2.8 + 1.55 * (1.0 + p_ms / 1.5).ln()).clamp(3.4, 10.8);
-
-    let lensing_on = lensing_mode != 0;
-    let lensing_strength = if lensing_on { 1.0 } else { 0.0 };
-    let obliquity_rad = obliquity_deg.clamp(0.0, 90.0).to_radians();
-
-    let surface_redshift_z = compute_surface_redshift(u);
-    let apparent_radius = compute_apparent_radius(u, lensing_on);
-    let max_visible_angle_rad = compute_max_visible_angle(u, lensing_on);
-    let visible_surface_fraction = compute_visible_surface_fraction(u, lensing_on);
-
-    PulsarTelemetry {
-        compactness: u,
-        stellar_radius_km,
-        schwarzschild_radius,
-        spin_a,
-        chi,
-        beta_eq,
-        surface_redshift_z,
-        apparent_radius,
-        max_visible_angle_rad,
-        visible_surface_fraction,
-        r_light_cyl_km,
-        r_light_cyl_norm,
-        r_light_cyl_vis,
-        spin_freq_hz,
-        omega_vis,
-        lensing_strength,
-        obliquity_rad,
-    }
 }
 
 fn clamp_pivot(p: [f32; 3]) -> [f32; 3] {
@@ -1034,6 +632,14 @@ pub struct PulsarSim {
 }
 
 impl PulsarSim {
+    pub fn pwn_particles_buffer(&self) -> &wgpu::Buffer {
+        &self._pwn_particles_buf
+    }
+
+    pub fn pwn_particle_count(&self) -> u32 {
+        PWN_PARTICLE_COUNT
+    }
+
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
         let pipelines = assets.get_or_create_pulsar_pipelines();
@@ -1099,13 +705,13 @@ impl PulsarSim {
         let pwn_particles_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pulsar-pwn-particles"),
             size: (PWN_PARTICLE_COUNT * 32) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let pwn_splat_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pulsar-pwn-splat"),
             size: (PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z * 8) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
 
@@ -1883,16 +1489,22 @@ impl Simulation for PulsarSim {
         render_height: u32,
         frame_index: u32,
         jitter: [f32; 2],
-        _dt: f32,
+        dt: f32,
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        let clamped_dt = if dt.is_finite() {
+            dt.clamp(0.001, 0.05)
+        } else {
+            0.018
+        };
         let tel = self.telemetry();
         let obl_rad = tel.obliquity_rad as f32;
         let twist = self.twist_shear.max(0.0);
         let r_lc_vis = (tel.r_light_cyl_vis as f32).max(1.5);
         let p_dens = self.plasma_density.max(0.0);
         let mag_half = (r_lc_vis * 1.45).max(7.5);
+        let pwn_half_xz = (r_lc_vis * 2.45).max(9.5);
         let mag_sig = [obl_rad, twist, r_lc_vis, p_dens];
         if self
             .last_mag_sig
@@ -1920,7 +1532,7 @@ impl Simulation for PulsarSim {
             let pwn_u = PwnSimUniforms {
                 time_dt_spin_pwn: [
                     self.sim_time,
-                    0.018,
+                    clamped_dt,
                     self.spin_visual_speed.max(0.0),
                     self.pwn_visibility.max(0.0),
                 ],
@@ -1968,7 +1580,7 @@ impl Simulation for PulsarSim {
 
         let meta = [
             mag_half,
-            9.5_f32,
+            pwn_half_xz,
             2.4_f32,
             if self.pwn_ready { 1.0 } else { 0.0 },
         ];

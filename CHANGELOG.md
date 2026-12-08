@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.5.3-beta] - 2026-12-08
+
+- **Cross-Engine Parity, Desktop Safety, Oracles, Packaging & Architecture Modularization (WebGPU + Native Rust `wgpu` Desktop)**:
+  - **All-9-Sim Physics, Uniform & Visual Parity**: Synchronized Kerr–Schild, Morris–Thorne, Binary BH 2.5PN/tidal hydrodynamics, Alcubierre/Natário/Lentz warp, Supernova remnant, Magnetar/Pulsar, Relativistic Starflight, Lens Cluster, and Tidal Disruption Event equations, compute bakes, cursor probes, and Physics Tour / registry metadata (`scripts/sync-metadata.mjs`), refreshed `home/previews/{supernova,tde}.webp` (`scripts/capture-previews.mjs`), and verified `9/9` live WebGPU vs. Native Desktop visual parity (`44.69–50.76 dB` PSNR, `0.988–0.998` SSIM).
+  - **Desktop Sandbox Safety, Windows DXC & HUD Hygiene**: Hardened `desktop/src/assets/icon.rs` with `is_packaged_linux_sandbox()` (`APPIMAGE`/`FLATPAK_ID`) guards and quoted `.desktop` paths, bundled Windows SDK `dxcompiler.dll`/`dxil.dll` in Windows release builds, verified full-viewport HUD dock bounds across all 9 simulators in `desktop/tests/headless_render.rs`, and added `pwn_particles_buffer` `COPY_SRC` support for GPU physics validation.
+  - **Cross-Platform Oracles, CI & Multi-Platform Packaging**: Added the live 59-metric + 54-preset JS↔Rust oracle (`scripts/export-physics-oracle.mjs`, `desktop/tests/physics_parity.rs`), stale-binary auto-rebuilding in `scripts/parity-diff.mjs`, offline Flatpak crate vendoring (`scripts/generate-flatpak-cargo-sources.mjs`, 354 crates in `packaging/flatpak/cargo-sources.json`), auto NVIDIA/Mesa detection in `launch.sh`, and synchronized versioned manifests via `scripts/render-packaging.mjs`.
+  - **Web & Desktop Architecture Modularization**:
+    - Extracted shared `shared/engine/BaseWebGPURenderer.js` across all 9 `sims/*/src/engine/Renderer.js` subclasses.
+    - Split `shared/ui/base.css` into `shared/ui/css/{tokens,layout,controls,overlays,responsive}.css` (bumped PWA `sw.js` cache to `v8`) and extracted `shared/engine/shell/{diagnostics,graphicsPrefs,cinemaCapture,inputWiring}.js` from `shared/engine/SimAppShell.js`.
+    - Modularized `desktop/` into shared `sims/{camera,control_keys}.rs`, `renderer/{device,sky_bake,pipelines}.rs`, `renderer/post/{mod,passes,targets}.rs`, `app/{mod,cli,screenshot,input,export}.rs`, per-simulator `{mod,physics,presets}.rs` modules for `lens_cluster`, `pulsar`, `supernova`, `tde`, and `warp`, and `desktop/tests/shader_validation_suites/`.
+  - Bumped web and desktop versions to `0.1.5.3 beta` (`desktop/Cargo.toml` `0.1.5-beta.3`).
+
 ## [v0.1.5.2-beta] - 2026-12-07
 
 - **Visual, Performance, Responsive HUD & CI Stability Fixes (WebGPU + Native Rust `wgpu` Desktop)**:

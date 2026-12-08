@@ -20,7 +20,7 @@ function printHelp() {
 
 Options:
   --physics          Run shared/tests/shared_check.mjs and <sim>/tests/physics_check.mjs (default)
-  --desktop          Run cargo test --test physics_parity --test shader_validation in desktop/
+  --desktop          Run cargo test --lib --test physics_parity --test shader_validation in desktop/
   --homepage         Run shared/tests/homepage_qa.mjs (Chrome X11 NVIDIA; skips if prereqs absent)
   --browser          Run homepage_qa.mjs (when unscoped) and <sim>/tests/browser_qa.mjs (Chrome X11 NVIDIA)
   --firefox          Run <sim>/tests/firefox_qa.mjs (Firefox Wayland NVIDIA; skips if prereqs absent)
@@ -171,10 +171,11 @@ function main() {
       results.push({ label: 'desktop cargo tests', status: 'FAIL', reason: 'cargo not found in PATH' });
       console.error('[FAIL] desktop cargo tests — cargo not found in PATH');
     } else {
-      runStep(results, 'desktop physics_parity & shader_validation', 'cargo', [
+      runStep(results, 'desktop lib, physics_parity & shader_validation', 'cargo', [
         'test',
         '--manifest-path',
         'desktop/Cargo.toml',
+        '--lib',
         '--test',
         'physics_parity',
         '--test',

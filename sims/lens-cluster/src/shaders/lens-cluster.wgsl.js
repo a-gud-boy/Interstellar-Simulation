@@ -134,6 +134,40 @@ struct LensField {
   lambdaR: f32,
 };
 
+struct NfwVals {
+  g: f32,
+  F: f32,
+  hPsi: f32,
+};
+
+fn evalNfwFunctions(rawX: f32) -> NfwVals {
+  let x = max(rawX, 1e-4);
+  let lnHalfX = log(0.5 * x);
+  let d = x - 1.0;
+
+  var C : f32;
+  var F : f32;
+  if (abs(d) < 0.02) {
+    C = 1.0 + d * (-2.0 / 3.0 + d * (7.0 / 15.0 + d * (-12.0 / 35.0 + d * (83.0 / 315.0))));
+    F = (2.0 / 3.0 + d * (-7.0 / 15.0 + d * (12.0 / 35.0 - d * (83.0 / 315.0)))) / (2.0 + d);
+  } else if (x < 1.0) {
+    let oneMinusX2 = 1.0 - x * x;
+    let sq = sqrt(oneMinusX2);
+    let invX = 1.0 / x;
+    C = log(invX + sqrt(max(invX * invX - 1.0, 0.0))) / sq;
+    F = (C - 1.0) / oneMinusX2;
+  } else {
+    let x2Minus1 = x * x - 1.0;
+    let sq = sqrt(x2Minus1);
+    C = acos(1.0 / x) / sq;
+    F = (1.0 - C) / x2Minus1;
+  }
+
+  let g = lnHalfX + C;
+  let hPsi = lnHalfX * lnHalfX + (x * x - 1.0) * C * C;
+  return NfwVals(g, F, hPsi);
+}
+
 fn evalFarFieldMonopole(
   theta: vec2f,
   lensModel: i32,
@@ -158,6 +192,18 @@ fn evalFarFieldMonopole(
     psi = thetaE * r;
     kappa = 0.5 * thetaE * invR;
     gamma = kappa;
+  } else if (lensModel == 2) {
+    let rs = NFW_RS_RATIO * thetaE;
+    let xE = thetaE / rs;
+    let gXE = evalNfwFunctions(xE).g;
+    let fourKs = (thetaE * xE) / max(rs * gXE, 1e-6);
+    let uCoord = r / rs;
+    let nfw = evalNfwFunctions(uCoord);
+    let alphaOverR = fourKs * (nfw.g / max(uCoord * uCoord, 1e-8));
+    alpha = alphaOverR * theta;
+    psi = 0.5 * fourKs * rs * rs * nfw.hPsi;
+    kappa = 0.5 * fourKs * nfw.F;
+    gamma = max(alphaOverR - kappa, 0.0);
   } else {
     let te2 = thetaE * thetaE;
     alpha = te2 * theta * invR2;
@@ -166,9 +212,9 @@ fn evalFarFieldMonopole(
     gamma = te2 * invR2;
   }
 
-  var psiXX = kappa + gamma * (tx * tx - ty * ty) * invR2;
-  var psiYY = kappa - gamma * (tx * tx - ty * ty) * invR2;
-  var psiXY = gamma * (2.0 * tx * ty) * invR2;
+  var psiXX = kappa - gamma * (tx * tx - ty * ty) * invR2;
+  var psiYY = kappa + gamma * (tx * tx - ty * ty) * invR2;
+  var psiXY = -gamma * (2.0 * tx * ty) * invR2;
 
   if (extShear > 1e-5) {
     let g1 = extShear * cos(2.0 * shearAngleRad);
@@ -785,7 +831,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let muSigned = 1.0 / select(lf.detA, 1e-4, abs(lf.detA) < 1e-4);
     let muMag = min(abs(muSigned), 999.9);
     let alphaMag = length(lf.alpha);
-    let nearCrit = abs(lf.lambdaT) < 0.12 * thetaE || abs(lf.lambdaR) < 0.12 * thetaE;
+    let nearCrit = abs(lf.lambdaT) < 0.12 || abs(lf.lambdaR) < 0.12;
     let isArc = length(galaxies) > 0.05 || muMag > 3.0 || nearCrit;
     let isHalo = length(theta) < 1.8 * thetaE || lf.kappa > 0.08;
     let hitCode = select(select(0.0, 2.0, isHalo), 1.0, isArc);

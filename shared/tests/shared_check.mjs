@@ -126,7 +126,17 @@ assert(
 );
 
 console.log('\n=== 3. Shared HTML / CSS / Engine / Switcher Wiring Across All 9 Simulators ===');
-const baseCss = fs.readFileSync(path.join(REPO_ROOT, 'shared/ui/base.css'), 'utf8');
+const cssDir = path.join(REPO_ROOT, 'shared/ui/css');
+const baseCss = [
+  fs.readFileSync(path.join(REPO_ROOT, 'shared/ui/base.css'), 'utf8'),
+  ...(fs.existsSync(cssDir)
+    ? fs
+        .readdirSync(cssDir)
+        .filter((f) => f.endsWith('.css'))
+        .sort()
+        .map((f) => fs.readFileSync(path.join(cssDir, f), 'utf8'))
+    : []),
+].join('\n');
 assert(
   baseCss.includes('.sim-canvas') &&
     baseCss.includes('.sim-switcher') &&
@@ -134,7 +144,7 @@ assert(
     baseCss.includes('.sim-switch-popover') &&
     baseCss.includes('.help-modal-backdrop') &&
     baseCss.includes('.help-modal'),
-  'shared/ui/base.css defines .sim-canvas, .sim-switcher, .sim-switch-trigger, .sim-switch-popover, and .help-modal*'
+  'shared/ui/base.css (+ css/*.css) defines .sim-canvas, .sim-switcher, .sim-switch-trigger, .sim-switch-popover, and .help-modal*'
 );
 
 const simAppShellSrc = fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/SimAppShell.js'), 'utf8');
@@ -146,6 +156,7 @@ assert(
   'shared/engine/SimAppShell.js imports ../ui/simSwitcher.js, ../ui/helpMenu.js, and ../assets/skyLoader.js'
 );
 
+const baseRendererSrc = fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/BaseWebGPURenderer.js'), 'utf8');
 for (const sim of SIMULATORS) {
   const html = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'index.html'), 'utf8');
   const mainJs = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/main.js'), 'utf8');
@@ -159,12 +170,14 @@ for (const sim of SIMULATORS) {
     html.includes(`data-current-sim="${sim.id}"`) &&
     !html.includes('sim-switch-link') &&
     mainJs.includes('../../../shared/engine/SimAppShell.js') &&
-    rendererJs.includes('../../../../shared/engine/SharedPostPipeline.js') &&
+    rendererJs.includes('../../../../shared/engine/BaseWebGPURenderer.js') &&
+    rendererJs.includes('extends BaseWebGPURenderer') &&
+    baseRendererSrc.includes('./SharedPostPipeline.js') &&
     camJs.includes('../../../../shared/engine/BaseCamera.js') &&
     ffQaJs.includes('../../../shared/testing/firefoxQaRunner.mjs');
   assert(
     ok,
-    `${sim.dir} cleanly wired to base.css, SimAppShell, SharedPostPipeline, BaseCamera, and firefoxQaRunner`
+    `${sim.dir} cleanly wired to base.css, SimAppShell, BaseWebGPURenderer/SharedPostPipeline, BaseCamera, and firefoxQaRunner`
   );
 
   const engineDir = path.join(REPO_ROOT, sim.dir, 'src/engine');
@@ -285,7 +298,17 @@ const camReflowFree = SIMULATORS.every((sim) => {
   const src = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/CameraController.js'), 'utf8');
   return src.includes('createCanvasRectCache') && !src.includes('getBoundingClientRect');
 });
-const appShellSrc = fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/SimAppShell.js'), 'utf8');
+const shellSubDir = path.join(REPO_ROOT, 'shared/engine/shell');
+const appShellSrc = [
+  fs.readFileSync(path.join(REPO_ROOT, 'shared/engine/SimAppShell.js'), 'utf8'),
+  ...(fs.existsSync(shellSubDir)
+    ? fs
+        .readdirSync(shellSubDir)
+        .filter((f) => f.endsWith('.js'))
+        .sort()
+        .map((f) => fs.readFileSync(path.join(shellSubDir, f), 'utf8'))
+    : []),
+].join('\n');
 assert(
   camReflowFree &&
     appShellSrc.includes('fpsRing') &&
@@ -704,7 +727,7 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
   });
   assert(
     typeof helpMod.createHelpMenu === 'function' &&
-      helpMod.HELP_VERSION_LABEL === '0.1.5.2 beta' &&
+      helpMod.HELP_VERSION_LABEL === '0.1.5.3 beta' &&
       allSimsHaveHelpProfile,
     `helpMenu.js exports createHelpMenu & covers all ${SIMULATORS.length} simulators in SIM_HELP_PROFILES`
   );
@@ -834,13 +857,15 @@ const lgMod = await import(path.join(REPO_ROOT, 'shared/ui/liquidGlass.js'));
 }
 
 {
-  const allRenderersSupportMaxDpr = SIMULATORS.every((sim) => {
+  const baseSupportsMaxDpr =
+    baseRendererSrc.includes('this.maxDpr = maxDpr') && baseRendererSrc.includes('maxDpr = this.maxDpr');
+  const allRenderersExtendBase = SIMULATORS.every((sim) => {
     const gpu = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/Renderer.js'), 'utf8');
-    return gpu.includes('this.maxDpr = MAX_DPR') && gpu.includes('maxDpr = this.maxDpr');
+    return gpu.includes('extends BaseWebGPURenderer');
   });
   assert(
-    allRenderersSupportMaxDpr,
-    `All ${SIMULATORS.length} WebGPU Renderer.js modules accept and track dynamic maxDpr in resize()`
+    baseSupportsMaxDpr && allRenderersExtendBase,
+    `All ${SIMULATORS.length} WebGPU Renderer.js modules inherit dynamic maxDpr resize() from BaseWebGPURenderer`
   );
 }
 
@@ -879,10 +904,12 @@ const parityMod = await import(path.join(REPO_ROOT, 'scripts/parity-diff.mjs'));
   const metrics = prof.getMetrics();
   prof.dispose();
 
-  const allExposeProfiler = SIMULATORS.every((sim) => {
-    const gpu = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/Renderer.js'), 'utf8');
-    return gpu.includes('getProfilerMetrics');
-  });
+  const allExposeProfiler =
+    baseRendererSrc.includes('getProfilerMetrics') &&
+    SIMULATORS.every((sim) => {
+      const gpu = fs.readFileSync(path.join(REPO_ROOT, sim.dir, 'src/engine/Renderer.js'), 'utf8');
+      return gpu.includes('extends BaseWebGPURenderer');
+    });
   assert(
     metrics.hardwareSupported === false &&
       metrics.history.length === 1 &&
@@ -1245,33 +1272,34 @@ const parityMod = await import(path.join(REPO_ROOT, 'scripts/parity-diff.mjs'));
 
 console.log('\n=== 8. Fleet-Wide WebGPU f16, Cursor Probe, Bloom Parity & Warp HUD Contracts ===');
 {
-  const missingF16Req = [];
+  const baseHasF16Req = baseRendererSrc.includes('requestDeviceWithOptionalFeatures(adapter)');
+  const baseHasValidProbe =
+    baseRendererSrc.includes('cursorProbe?.setCursorNormalized(') &&
+    !baseRendererSrc.includes('cursorProbe?.setTarget(');
+  const nonExtending = [];
   const brokenProbeTarget = [];
   for (const sim of SIMULATORS) {
     const rendererPath = path.join(REPO_ROOT, `sims/${sim.id}/src/engine/Renderer.js`);
     const rendererSrc = fs.readFileSync(rendererPath, 'utf8');
-    if (!rendererSrc.includes('requestDeviceWithOptionalFeatures(adapter)')) {
-      missingF16Req.push(sim.id);
+    if (!rendererSrc.includes('extends BaseWebGPURenderer')) {
+      nonExtending.push(sim.id);
     }
-    if (
-      !rendererSrc.includes('cursorProbe?.setCursorNormalized(') ||
-      rendererSrc.includes('cursorProbe?.setTarget(')
-    ) {
+    if (rendererSrc.includes('cursorProbe?.setTarget(')) {
       brokenProbeTarget.push(sim.id);
     }
   }
   assert(
-    missingF16Req.length === 0,
-    'All 9 WebGPU Renderer.js modules request optional features (including shader-f16) via requestDeviceWithOptionalFeatures',
-    missingF16Req.length ? `missing=[${missingF16Req.join(',')}]` : '9/9 OK'
+    baseHasF16Req && nonExtending.length === 0,
+    'BaseWebGPURenderer requests optional features (including shader-f16) for all 9 WebGPU Renderer.js subclasses',
+    nonExtending.length ? `nonExtending=[${nonExtending.join(',')}]` : '9/9 OK'
   );
   assert(
-    brokenProbeTarget.length === 0,
-    'All 9 WebGPU Renderer.js modules wire setCursorProbeTarget to cursorProbe.setCursorNormalized (zero setTarget typos)',
+    baseHasValidProbe && brokenProbeTarget.length === 0,
+    'BaseWebGPURenderer & all 9 WebGPU Renderer.js subclasses wire setCursorProbeTarget cleanly (zero setTarget typos)',
     brokenProbeTarget.length ? `broken=[${brokenProbeTarget.join(',')}]` : '9/9 OK'
   );
 
-  const postRs = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/renderer/post.rs'), 'utf8');
+  const postRs = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/renderer/post/mod.rs'), 'utf8');
   const postRsUpsampleOk =
     postRs.includes('pub upsample_radius: f32') &&
     postRs.includes('pub upsample_weight: f32') &&
@@ -1289,7 +1317,7 @@ console.log('\n=== 8. Fleet-Wide WebGPU f16, Cursor Probe, Bloom Parity & Warp H
   );
 
   const warpHudSrc = fs.readFileSync(path.join(REPO_ROOT, 'sims/warp/src/ui/ControlsHUD.js'), 'utf8');
-  const warpRsSrc = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/sims/warp.rs'), 'utf8');
+  const warpRsSrc = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/sims/warp/mod.rs'), 'utf8');
   const sliceCount = (warpHudSrc.match(/key:\s*'energySliceOverlay'/g) || []).length;
   assert(
     sliceCount === 1 &&

@@ -11,8 +11,8 @@ use super::{
     hairline_soft,
 };
 use crate::ui::theme::{
-    display_family, draw_close_icon, paint_top_accent_rule, semibold_family, tracked_job,
-    with_alpha,
+    display_family, draw_close_icon, math_layout_job, paint_top_accent_rule, semibold_family,
+    tracked_job, with_alpha,
 };
 
 fn draw_square_close_button(ui: &mut egui::Ui) -> egui::Response {
@@ -170,12 +170,22 @@ pub(super) fn draw_dossier_modal(
                                         kg,
                                         TEXT_MUTED,
                                     );
-                                    let mut v_job = LayoutJob::simple(
-                                        v.to_string(),
-                                        FontId::new(11.5, egui::FontFamily::Proportional),
-                                        TEXT_PRIMARY,
-                                        half_w - 20.0,
-                                    );
+                                    let mut v_job = if k == "Metric equation" {
+                                        math_layout_job(
+                                            v,
+                                            FontId::new(11.5, egui::FontFamily::Proportional),
+                                            TEXT_PRIMARY,
+                                            0.0,
+                                        )
+                                    } else {
+                                        LayoutJob::simple(
+                                            v.to_string(),
+                                            FontId::new(11.5, egui::FontFamily::Proportional),
+                                            TEXT_PRIMARY,
+                                            half_w - 20.0,
+                                        )
+                                    };
+                                    v_job.wrap.max_width = half_w - 20.0;
                                     v_job.wrap.max_rows = 2;
                                     v_job.wrap.break_anywhere = false;
                                     let vg = ui.painter().layout_job(v_job);
@@ -209,7 +219,7 @@ pub(super) fn draw_dossier_modal(
                                         TEXT_MUTED,
                                         0.1,
                                     ));
-                                    let vg = ui.painter().layout_job(tracked_job(
+                                    let vg = ui.painter().layout_job(math_layout_job(
                                         v,
                                         FontId::new(12.0, semibold_family()),
                                         TEXT_PRIMARY,
@@ -436,7 +446,7 @@ pub(super) fn draw_controls_modal(
                         ("Scroll / W S", "Radial zoom / altitude"),
                         ("Right-Drag", "Camera tilt & roll"),
                         ("1 - 6", "Load physics preset"),
-                        ("Space", "Pause / 128x cinema still"),
+                        ("Space", "Pause / 128× cinema still"),
                         ("O", "Toggle orbital cruise"),
                         ("T", "Toggle special sim action"),
                         ("C", "Open / close controls drawer"),

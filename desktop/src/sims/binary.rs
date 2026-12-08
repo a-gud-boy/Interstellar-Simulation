@@ -104,6 +104,22 @@ struct BinaryPreset {
     auto_orbit: bool,
 }
 
+pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
+    PRESETS
+        .iter()
+        .enumerate()
+        .map(|(index, p)| super::PresetOracleRow {
+            sim: "binary",
+            index,
+            id: p.meta.id,
+            exposure: p.exposure as f64,
+            fov_deg: p.fov_deg as f64,
+            key_name: "massRatio",
+            key_value: p.mass_ratio as f64,
+        })
+        .collect()
+}
+
 const PRESETS: [BinaryPreset; 6] = [
     BinaryPreset {
         meta: PresetMeta {
@@ -1758,7 +1774,7 @@ impl Simulation for BinaryBhSim {
             secondary_badge_warm: false,
             drawer_title: "BINARY PHYSICS & OPTICS",
             drawer_subtitle: format!(
-                "m1 {:.2} · m2 {:.2} · rcav {:.1} M",
+                "m_1 {:.2} · m_2 {:.2} · r_cav {:.1} M",
                 bin.m1, bin.m2, bin.r_cavity
             ),
             hint_text: "Drag to orbit · Scroll to zoom · Right-drag to tilt · Space for Cinema Still · H hides HUD",

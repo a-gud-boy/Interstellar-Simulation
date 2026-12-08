@@ -13,12 +13,16 @@ struct PwnParticle {
 @group(0) @binding(2) var<storage, read_write> bSplat: array<atomic<u32>>;
 @group(0) @binding(3) var uOutPwnVol: texture_storage_3d<rgba16float, write>;
 
-const TAU     : f32 = 6.28318530718;
-const GRID_X  : u32 = 96u;
-const GRID_Y  : u32 = 32u;
-const GRID_Z  : u32 = 96u;
-const HALF_XZ : f32 = 9.5;
-const HALF_Y  : f32 = 2.4;
+const TAU    : f32 = 6.28318530718;
+const GRID_X : u32 = 96u;
+const GRID_Y : u32 = 32u;
+const GRID_Z : u32 = 96u;
+const HALF_Y : f32 = 2.4;
+
+fn getPwnHalfXZ() -> f32 {
+  let rLc = max(u.jet_lc_reset_pad.y, 3.0);
+  return max(9.5, rLc * 2.45);
+}
 
 fn hash11(nIn: u32) -> f32 {
   var n = nIn * 747796405u + 2891336453u;
@@ -32,8 +36,9 @@ fn spawnParticle(idx: u32, phaseShift: f32) -> PwnParticle {
   let u2 = hash11(idx * 5u + 37u);
   let u3 = hash11(idx * 7u + 71u);
 
+  let rLc = max(u.jet_lc_reset_pad.y, 3.0);
   let phi = (u1 + phaseShift) * TAU;
-  let rStart = 2.45 + u2 * 0.65;
+  let rStart = rLc * (0.92 + 0.22 * u2);
   let yOff = (u3 - 0.5) * 0.38;
 
   let cp = cos(phi);
@@ -41,8 +46,9 @@ fn spawnParticle(idx: u32, phaseShift: f32) -> PwnParticle {
   let pos = vec3f(rStart * cp, yOff, rStart * sp);
 
   let radialSpeed = 0.85 + 0.55 * u2;
-  let tangSpeed = 0.48 / max(sqrt(rStart), 1.0);
-  let vel = vec3f(cp * radialSpeed - sp * tangSpeed, (u3 - 0.5) * 0.14, sp * radialSpeed + cp * tangSpeed);
+  let tangSpeed = 0.55 / max(sqrt(rStart), 1.0);
+  // Prograde around +Y matches Kerr ZAMO and crust spin: (+z, 0, -x) = (sp, 0, -cp)
+  let vel = vec3f(cp * radialSpeed + sp * tangSpeed, (u3 - 0.5) * 0.14, sp * radialSpeed - cp * tangSpeed);
 
   var pt: PwnParticle;
   pt.pos_age = vec4f(pos, u2);
@@ -84,15 +90,17 @@ fn cs_step_pwn(@builtin(global_invocation_id) id: vec3u) {
   let cAz = pos.x / rho;
   let sAz = pos.z / rho;
 
-  // Relativistic striped wind termination shock around r_ts = 3.25 -> decelerates into wisp rings
-  let rTs : f32 = 3.25;
-  let tsBand = exp(-pow((r - rTs) / 0.35, 2.0));
-  let accelOut = mix(0.65, -0.35, smoothstep(2.9, 4.2, r));
+  // Relativistic striped wind termination shock outside light cylinder: r_ts = 1.18 * r_LC
+  let rLc = max(u.jet_lc_reset_pad.y, 3.0);
+  let rTs = rLc * 1.18;
+  let pwnHalfXZ = getPwnHalfXZ();
+  let tsBand = exp(-pow((r - rTs) / max(0.11 * rTs, 0.35), 2.0));
+  let accelOut = mix(0.65, -0.35, smoothstep(rTs * 0.89, rTs * 1.29, r));
   let rotForce = (0.55 + 0.25 * tsBand) / max(rho, 1.5);
   let vertRestore = -1.65 * pos.y;
 
   let radDir = vec3f(cAz, 0.0, sAz);
-  let tanDir = vec3f(-sAz, 0.0, cAz);
+  let tanDir = vec3f(sAz, 0.0, -cAz);
   vel += (radDir * accelOut + tanDir * rotForce + vec3f(0.0, vertRestore, 0.0)) * dt;
   vel *= exp(-0.32 * dt);
   pos += vel * dt;
@@ -100,7 +108,7 @@ fn cs_step_pwn(@builtin(global_invocation_id) id: vec3u) {
   // Compression amplification at termination shock + smooth outer fade
   eng = clamp(eng + tsBand * dt * 1.45 - 0.14 * dt, 0.1, 2.5);
 
-  if (age >= 1.0 || r > 8.9 || abs(pos.y) > 2.3) {
+  if (age >= 1.0 || r > pwnHalfXZ * 0.94 || abs(pos.y) > 2.3) {
     let nSeed = id.x + u32(u.time_dt_spin_pwn.x * 60.0);
     p = spawnParticle(nSeed, fract(u.time_dt_spin_pwn.x * 0.23));
     p.pos_age.w = 0.0;
@@ -132,9 +140,10 @@ fn cs_splat_pwn(@builtin(global_invocation_id) id: vec3u) {
   }
   let p = bParticles[id.x];
   let pos = p.pos_age.xyz;
-  let normX = (pos.x / HALF_XZ) * 0.5 + 0.5;
+  let pwnHalfXZ = getPwnHalfXZ();
+  let normX = (pos.x / pwnHalfXZ) * 0.5 + 0.5;
   let normY = (pos.y / HALF_Y) * 0.5 + 0.5;
-  let normZ = (pos.z / HALF_XZ) * 0.5 + 0.5;
+  let normZ = (pos.z / pwnHalfXZ) * 0.5 + 0.5;
   if (normX <= 0.01 || normX >= 0.99 || normY <= 0.02 || normY >= 0.98 || normZ <= 0.01 || normZ >= 0.99) {
     return;
   }
@@ -149,9 +158,11 @@ fn cs_splat_pwn(@builtin(global_invocation_id) id: vec3u) {
   let ty = fy - f32(iy);
   let tz = fz - f32(iz);
 
+  let pwnVisScale = clamp(u.time_dt_spin_pwn.w / 1.1, 0.15, 2.2);
+  let jetEngScale = 0.72 + 0.28 * clamp(u.jet_lc_reset_pad.x, 0.0, 2.5);
   let ageFade = smoothstep(0.0, 0.12, p.pos_age.w) * (1.0 - smoothstep(0.65, 1.0, p.pos_age.w));
-  let densW = 1024.0 * ageFade;
-  let engW = 1024.0 * ageFade * max(p.vel_energy.w, 0.0);
+  let densW = 1024.0 * ageFade * pwnVisScale;
+  let engW = 1024.0 * ageFade * pwnVisScale * jetEngScale * max(p.vel_energy.w, 0.0);
 
   for (var dz: i32 = 0; dz < 2; dz++) {
     let vz = iz + dz;

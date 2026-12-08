@@ -1788,7 +1788,7 @@ static CALLOUTS_TDE_HILLS_HORIZON: [TourCallout; 3] = [
         metric: "a/M = 0.996",
         x: 0.6200,
         y: 0.4500,
-        detail: "Prograde spin lowers M_Hills suppression window compared to a non-spinning Schwarzschild hole.",
+        detail: "Prograde spin shrinks r_ibco and opens a much higher M_Hills disruption window (~2.7×10⁸ M_☉) compared to a non-spinning Schwarzschild hole (~4.0×10⁷ M_☉).",
     },
 ];
 static TOURS_TDE: [PresetTour; 6] = [
@@ -1830,8 +1830,8 @@ static TOURS_TDE: [PresetTour; 6] = [
     PresetTour {
         preset_id: "hills_horizon",
         headline: "The Hills Limit: Direct Horizon Capture",
-        summary: "Tidal radius r_t/r_g shrinks as M_BH^(−2/3); above M_Hills ≈ 10⁸ M_☉ a solar star crosses r_ibco unbroken and vanishes cleanly into the dark.",
-        formula: "r_t ≲ r_ibco(a) · M_Hills ≈ 1.1×10⁸ M_☉ (a = 0)",
+        summary: "Tidal radius r_t/r_g shrinks as M_BH^(−2/3); above M_Hills ≈ 4.0×10⁷ M_☉ (a = 0) a solar star crosses r_ibco unbroken and vanishes cleanly into the dark.",
+        formula: "r_t ≲ r_ibco(a) · M_Hills ≈ 4.0×10⁷ M_☉ (a = 0) → 2.7×10⁸ M_☉ (a = 0.996)",
         callouts: &CALLOUTS_TDE_HILLS_HORIZON,
     },
 ];

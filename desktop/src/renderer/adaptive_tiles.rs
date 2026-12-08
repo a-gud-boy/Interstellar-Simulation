@@ -30,6 +30,7 @@ pub struct AdaptiveTilePass {
     contrast_threshold: f32,
     curvature_threshold: f32,
     grad_threshold: f32,
+    cached_classify_bg: Option<(wgpu::TextureView, u32, wgpu::BindGroup)>,
 }
 
 impl AdaptiveTilePass {
@@ -166,6 +167,7 @@ impl AdaptiveTilePass {
             contrast_threshold,
             curvature_threshold,
             grad_threshold,
+            cached_classify_bg: None,
         }
     }
 
@@ -240,7 +242,7 @@ impl AdaptiveTilePass {
     }
 
     pub fn encode_classify(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         scene_view: &wgpu::TextureView,
@@ -250,28 +252,40 @@ impl AdaptiveTilePass {
             return;
         }
 
-        let classify_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("adaptive-tile-classify-bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.dispatch_args_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.tile_worklist_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let needs_rebuild = match &self.cached_classify_bg {
+            Some((cached_view, cached_cap, _)) => {
+                *cached_view != *scene_view || *cached_cap != self.worklist_capacity
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let classify_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("adaptive-tile-classify-bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(scene_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.dispatch_args_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.tile_worklist_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_classify_bg =
+                Some((scene_view.clone(), self.worklist_capacity, classify_bg));
+        }
+
+        let (_, _, classify_bg) = self.cached_classify_bg.as_ref().unwrap();
 
         encoder.copy_buffer_to_buffer(&self.reset_src_buf, 0, &self.dispatch_args_buf, 0, 16);
 
@@ -280,7 +294,7 @@ impl AdaptiveTilePass {
             timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &classify_bg, &[]);
+        pass.set_bind_group(0, classify_bg, &[]);
         pass.dispatch_workgroups(self.tiles_x, self.tiles_y, 1);
     }
 

@@ -152,6 +152,7 @@ fn render_and_capture(
         ..Default::default()
     };
 
+    let mut last_dock_rect: Option<Rect> = None;
     let frames = 8;
     for f_idx in 0..frames {
         let outcome = sim.step(1.0 / 60.0, &sim_input);
@@ -257,6 +258,22 @@ fn render_and_capture(
             egui_renderer.free_texture(id);
         }
         full_output.textures_delta.clear();
+        if f_idx == frames - 1 {
+            last_dock_rect = egui_ctx.memory(|m| m.area_rect(egui::Id::unique("hud_bottom_dock")));
+        }
+    }
+
+    if !help_open {
+        let dock_rect = last_dock_rect
+            .unwrap_or_else(|| panic!("Expected hud_bottom_dock area rect for {out_name}"));
+        assert!(
+            dock_rect.min.x >= -1.0 && dock_rect.max.x <= WIDTH as f32 + 1.0,
+            "Bottom dock overflows {}x{} viewport for {}: {:?}",
+            WIDTH,
+            HEIGHT,
+            out_name,
+            dock_rect
+        );
     }
 
     let rgba = readback_rgba8_texture(&assets.device, &assets.queue, out_tex, WIDTH, HEIGHT);
@@ -293,7 +310,7 @@ fn render_and_capture(
 }
 
 #[test]
-fn render_all_seven_sims_with_hud() {
+fn render_all_nine_sims_with_hud() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle()

@@ -73,6 +73,7 @@ fn evalTwinBeta(pos: vec3<f32>, R: f32, sigma: f32, v_s: f32) -> vec4<f32> {
   let wBow = 0.62 * (1.0 - shBow.f);
   let wStern = 0.56 * (1.0 - shStern.f);
   let combined = clamp(wBow + wStern - 0.18 * wBow * wStern, 0.0, 1.15);
+  let twinFar = 0.62 + 0.56 - 0.18 * 0.62 * 0.56;
 
   // Asymmetric dipole diversion around bow (+outward) and stern (-inward) with mild off-axis shear
   let invDB = 1.0 / max(dBow, 0.12 * R);
@@ -83,7 +84,7 @@ fn evalTwinBeta(pos: vec3<f32>, R: f32, sigma: f32, v_s: f32) -> vec4<f32> {
 
   let bx = (divBow + divStern) * pos.x - azMix * pos.y;
   let by = (divBow + divStern) * pos.y + azMix * pos.x;
-  let bz = v_s * combined;
+  let bz = v_s * (combined / twinFar - 1.0);
   let rEff = min(dBow * (1.0 / 0.68), dStern * (1.0 / 0.78));
   return vec4<f32>(bx, by, bz, rEff);
 }
@@ -107,9 +108,9 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
   let r2 = dot(pos, pos);
   let r = sqrt(r2);
 
-  // Smooth taper to exact zero at the outer boundary of the baked box [0.90*E .. 0.99*E]
+  // Smooth taper of lab-frame residual near the outer boundary of the baked box [0.92*E .. 0.99*E]
   let maxCoord = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
-  let boxAtten = 1.0 - smoothstep(0.89 * extent, 0.99 * extent, maxCoord);
+  let boxAtten = 1.0 - smoothstep(0.92 * extent, 0.99 * extent, maxCoord);
 
   var beta = vec3<f32>(0.0);
   var dBdx = vec3<f32>(0.0);
@@ -122,7 +123,7 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (metricType == 0) {
     let sh = evalTopHatShape(r, R, sigma);
-    beta = vec3<f32>(0.0, 0.0, v_s * (1.0 - sh.f));
+    beta = vec3<f32>(0.0, 0.0, -v_s * sh.f);
     dBdx = vec3<f32>(0.0, 0.0, -v_s * sh.dfOverR * pos.x);
     dBdy = vec3<f32>(0.0, 0.0, -v_s * sh.dfOverR * pos.y);
     dBdz = vec3<f32>(0.0, 0.0, -v_s * sh.dfOverR * pos.z);
@@ -145,7 +146,7 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
     beta = vec3<f32>(
       halfVs * h * pos.x * pos.z,
       halfVs * h * pos.y * pos.z,
-      v_s * (1.0 - sh.f) - halfVs * h * rho2
+      -v_s * sh.f - halfVs * h * rho2
     );
     dBdx = vec3<f32>(
       halfVs * (dhOverR * pos.x * pos.x * pos.z + h * pos.z),
@@ -204,7 +205,7 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dscdy = c * tz * dgL * drdy;
     let dscdz = c * (tz * dgL * drdz + gL * dtz);
 
-    beta = vec3<f32>(sc * pos.x, sc * pos.y, v_s * (1.0 - sh.f));
+    beta = vec3<f32>(sc * pos.x, sc * pos.y, -v_s * sh.f);
     dBdx = vec3<f32>(sc + pos.x * dscdx, pos.y * dscdx, -v_s * sh.df * drdx);
     dBdy = vec3<f32>(pos.x * dscdy, sc + pos.y * dscdy, -v_s * sh.df * drdy);
     dBdz = vec3<f32>(pos.x * dscdz, pos.y * dscdz, -v_s * sh.df * drdz);
@@ -242,9 +243,9 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   beta *= boxAtten;
-  theta *= boxAtten;
-  t00 *= boxAtten;
-  kSqSum *= boxAtten;
+  theta = clamp(theta * boxAtten, -60000.0, 60000.0);
+  t00 = clamp(t00 * boxAtten, -60000.0, 60000.0);
+  kSqSum = clamp(kSqSum * boxAtten, 0.0, 60000.0);
 
   textureStore(uOutShift, gid, vec4<f32>(beta, rEff));
   textureStore(uOutEnergy, gid, vec4<f32>(t00, theta, kSqSum, 0.0));

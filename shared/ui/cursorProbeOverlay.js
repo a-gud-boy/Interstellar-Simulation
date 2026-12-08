@@ -149,6 +149,15 @@ export function formatCursorProbeReading(simId, reading) {
     const dens = Number(m0[3]) || 0;
     const hitCode = Math.round(Number(wh[3]) || 0);
     const region = hitCode === 2 ? 'PULSAR CORE' : hitCode === 1 ? 'EJECTA FILAMENTS' : 'DEEP SKY';
+    const ageYr = Number(m1[2]) || 0;
+    const ageLabel =
+      ageYr < 0.01
+        ? `${(ageYr * 8765.81).toFixed(1)} hr`
+        : ageYr < 1.0
+          ? `${(ageYr * 365.25).toFixed(1)} d`
+          : ageYr >= 1000
+            ? `${(ageYr / 1000).toFixed(2)} kyr`
+            : `${Math.round(ageYr)} yr`;
     return {
       region,
       cells: [
@@ -157,7 +166,7 @@ export function formatCursorProbeReading(simId, reading) {
         { label: 'Shock v', value: `${Math.round(shockV)} km/s` },
         { label: 'Density σ', value: dens.toFixed(3) },
       ],
-      footer: `r ${(Number(m1[0]) || 0).toFixed(2)} · Age ${Math.round(Number(m1[2]) || 0)} yr`,
+      footer: `r ${(Number(m1[0]) || 0).toFixed(2)} · Age ${ageLabel}`,
     };
   }
 

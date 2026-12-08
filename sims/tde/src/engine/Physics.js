@@ -10,7 +10,7 @@ const DEG2RAD = Math.PI / 180;
 
 export const TDE_CONSTANTS = Object.freeze({
   RT_COEFF_SOLAR: 47.1,       // r_t / r_g for M6 = 1, 1 M_sun, 1 R_sun star
-  HILLS_COEFF_M6: 110.0,      // M_Hills in 10^6 M_sun for solar star around Schwarzschild BH
+  HILLS_COEFF_M6: Math.pow(47.1 / 4.0, 1.5), // ≈40.405 in 10^6 M_sun: r_t = r_ibco (4 r_g) at a=0, β=1
   T_FB_DAYS_SOLAR: 41.0,      // Fallback timescale for 10^6 M_sun, 1 M_sun star
   MDOT_EDD_SOLAR: 133.0,      // Peak fallback Mdot / Mdot_Edd for M6 = 1, solar star
 });
@@ -111,10 +111,10 @@ export function computeTdeTelemetry(state = {}) {
   const ecc = clamp(0.68 + 0.06 * Math.min(beta, 2.5) - 0.14 * tdePhase, 0.46, 0.84);
   const semiLatus = rpVis * (1.0 + ecc);
 
-  // Self-intersection radius where outgoing and returning precessed ellipses cross: psi_int = pi - deltaPhi/2
+  // Self-intersection radius where outgoing and returning precessed ellipses cross (prograde -phi): psi_int = -pi + deltaPhi/2
   const halfPrec = 0.5 * precessRadVis;
-  const rShockVis = semiLatus / Math.max(1.0 + ecc * Math.cos(Math.PI - halfPrec), 0.18);
-  const shockAngle = Math.PI - halfPrec;
+  const rShockVis = semiLatus / Math.max(1.0 + ecc * Math.cos(-Math.PI + halfPrec), 0.18);
+  const shockAngle = -Math.PI + halfPrec;
   const shockPosLocal = [
     rShockVis * Math.cos(shockAngle),
     0.0,
@@ -125,8 +125,8 @@ export function computeTdeTelemetry(state = {}) {
   const shockVelocityC = clamp(Math.sqrt(2.0 / Math.max(rPrecessEff, 2.2)) * Math.sin(halfPrec), 0.02, 0.58);
   const shockTempK = clamp(16000.0 + 48000.0 * shockVelocityC * Math.pow(beta, 0.25), 14000.0, 42000.0);
 
-  // Bound stellar core position advancing along Keplerian arc for early phases
-  const coreAnomaly = -1.35 + tdePhase * 2.95;
+  // Bound stellar core position advancing prograde (-phi) along Keplerian arc for early phases
+  const coreAnomaly = 1.35 - tdePhase * 2.95;
   const rCoreVis = semiLatus / Math.max(1.0 + ecc * Math.cos(coreAnomaly), 0.22);
   const corePosLocal = [
     rCoreVis * Math.cos(coreAnomaly),

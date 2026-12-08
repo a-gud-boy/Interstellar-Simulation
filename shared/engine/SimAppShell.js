@@ -18,14 +18,7 @@ import { MAX_PROGRESSIVE_SAMPLES } from './SharedPostPipeline.js';
 import { createSonificationEngine } from './sonification.js';
 import { registerObservatorySw } from './pwaRegister.js';
 import { buildShareableUrl, parseUrlState } from './urlState.js';
-import {
-  DPR_CAP_OPTIONS,
-  GRAPHICS_PROFILES,
-  clampDprCap,
-  inferQualityProfile,
-  loadGraphicsPrefs,
-  saveGraphicsPrefs,
-} from './graphicsProfile.js';
+import { loadGraphicsPrefs } from './graphicsProfile.js';
 import {
   RECORDER_DURATIONS,
   RECORDER_FPS_OPTIONS,
@@ -33,6 +26,20 @@ import {
   RECORDER_MODES,
   createCinemaRecorder,
 } from './cinemaRecorder.js';
+import {
+  buildWebGPUErrorDiagnostic,
+  renderWebGPUErrorOverlay,
+  createFpsTracker,
+  buildShellDiagnostics,
+} from './shell/diagnostics.js';
+import {
+  createDrawerSegmented,
+  createGraphicsPrefsController,
+} from './shell/graphicsPrefs.js';
+import { createCinemaCaptureController } from './shell/cinemaCapture.js';
+import { isEditableTarget, bindShellInputHandlers } from './shell/inputWiring.js';
+
+export { buildWebGPUErrorDiagnostic, renderWebGPUErrorOverlay, isEditableTarget };
 
 const DEFAULT_POST_ONLY_KEYS = new Set([
   'exposure',
@@ -43,146 +50,6 @@ const DEFAULT_POST_ONLY_KEYS = new Set([
 ]);
 const TELEMETRY_INTERVAL_MS = 85;
 const FPS_RING_SIZE = 128;
-
-export function buildWebGPUErrorDiagnostic(err, { isDeviceLost = false, lostReason = '' } = {}) {
-  const rawDetail = String(err?.message || err || '').trim();
-  const explicitCode = err?.code || '';
-
-  if (isDeviceLost) {
-    return {
-      code: 'DEVICE_LOST',
-      title: 'WebGPU Device Lost',
-      summary: `The GPU device was interrupted (${lostReason || 'unknown reason'}). Reload to re-initialize the simulation.`,
-      hints: [
-        'Reload the page to acquire a fresh WebGPU device.',
-        'On Linux Wayland + NVIDIA laptops, launch via ./launch.sh (uses X11 Chrome Vulkan or Firefox WebGPU readback).',
-        'If GPU resets persist, try the Native Rust Desktop app (./launch.sh --desktop) for direct Vulkan/Metal/DX12 rendering.',
-      ],
-      detail: rawDetail || `device.lost (${lostReason || 'unknown'})`,
-    };
-  }
-
-  if (explicitCode === 'NO_ADAPTER' || (!explicitCode && /adapter/i.test(rawDetail))) {
-    return {
-      code: 'NO_ADAPTER',
-      title: 'No Compatible WebGPU Adapter',
-      summary:
-        'Your browser exposes WebGPU, but no compatible hardware GPU adapter could be acquired.',
-      hints: [
-        'Ensure hardware acceleration is enabled in browser settings and GPU/Vulkan drivers are installed.',
-        'On Linux NVIDIA/AMD systems, launch via ./launch.sh to configure Vulkan ICD & PRIME offload.',
-        'Alternatively, run the Native Rust Desktop app (./launch.sh --desktop) for direct hardware access.',
-      ],
-      detail: rawDetail || 'navigator.gpu.requestAdapter() returned null.',
-    };
-  }
-
-  if (
-    explicitCode === 'NO_NAVIGATOR_GPU' ||
-    (!explicitCode && (typeof navigator === 'undefined' || !navigator.gpu))
-  ) {
-    return {
-      code: 'NO_NAVIGATOR_GPU',
-      title: 'WebGPU Required',
-      summary:
-        'This relativistic ray-tracer requires WebGPU, which is not enabled or supported in this browser.',
-      hints: [
-        'Open in a WebGPU-capable browser: Chrome 113+, Edge 113+, Safari 26+, or Firefox with WebGPU enabled.',
-        'On Linux Chrome, launch via ./launch.sh or enable chrome://flags/#enable-unsafe-webgpu with Vulkan drivers.',
-        'Or run the Native Rust Desktop app (./launch.sh --desktop) for direct Vulkan/Metal/DX12 rendering without browser limits.',
-      ],
-      detail: rawDetail || 'navigator.gpu is unavailable in this browser context.',
-    };
-  }
-
-  return {
-    code: explicitCode || 'INIT_FAILED',
-    title: 'WebGPU Initialization Failed',
-    summary:
-      'WebGPU failed while creating the GPU device or compiling WGSL ray-tracing shaders.',
-    hints: [
-      'Reload the page or verify your GPU drivers are up to date.',
-      'On Linux laptops, launch via ./launch.sh to ensure proper NVIDIA/Vulkan driver flags.',
-      'You can also run the Native Rust Desktop app (./launch.sh --desktop) with identical WGSL shaders.',
-    ],
-    detail: rawDetail || 'Unknown WebGPU initialization error.',
-  };
-}
-
-export function renderWebGPUErrorOverlay(errorNoticeEl, err) {
-  if (!errorNoticeEl) return;
-  if (!err) {
-    errorNoticeEl.hidden = true;
-    errorNoticeEl.removeAttribute('data-error-code');
-    return;
-  }
-
-  const diag =
-    typeof err === 'object' && err !== null && 'title' in err && 'summary' in err
-      ? err
-      : {
-          code: 'INIT_FAILED',
-          title: 'WebGPU Unavailable',
-          summary: String(err),
-          hints: [],
-          detail: '',
-        };
-
-  errorNoticeEl.setAttribute('data-error-code', String(diag.code || 'INIT_FAILED'));
-
-  const titleEl = errorNoticeEl.querySelector('#webgpu-error-title, .error-title');
-  const msgEl = errorNoticeEl.querySelector('#webgpu-error-message, .error-body');
-  const hintsEl = errorNoticeEl.querySelector('#webgpu-error-hints');
-  const detailsWrap = errorNoticeEl.querySelector('#webgpu-error-details');
-  const detailText = errorNoticeEl.querySelector('#webgpu-error-detail-text');
-  const retryBtn = errorNoticeEl.querySelector('#webgpu-error-retry');
-
-  if (titleEl) titleEl.textContent = diag.title || 'WebGPU Required';
-  if (msgEl) msgEl.textContent = diag.summary || '';
-
-  if (hintsEl) {
-    hintsEl.textContent = '';
-    const hints = Array.isArray(diag.hints) ? diag.hints : [];
-    if (hints.length > 0) {
-      for (const h of hints) {
-        const li = document.createElement('li');
-        li.textContent = h;
-        hintsEl.appendChild(li);
-      }
-      hintsEl.hidden = false;
-    } else {
-      hintsEl.hidden = true;
-    }
-  }
-
-  if (detailsWrap && detailText) {
-    if (diag.detail) {
-      detailText.textContent = diag.detail;
-      detailsWrap.hidden = false;
-    } else {
-      detailText.textContent = '';
-      detailsWrap.hidden = true;
-    }
-  }
-
-  if (retryBtn && !retryBtn.dataset.boundReload) {
-    retryBtn.dataset.boundReload = '1';
-    retryBtn.addEventListener('click', () => window.location.reload());
-  }
-
-  errorNoticeEl.hidden = false;
-}
-
-export function isEditableTarget(target) {
-  if (!target) return false;
-  const tag = target.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable === true
-  );
-}
 
 export function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -333,33 +200,13 @@ export async function createSimApp(config) {
   let resizeObserver = null;
 
   let simTime = 0;
-  let fpsSmoothed = 0;
-  let fpsInitialized = false;
-  const fpsRing = new Float64Array(FPS_RING_SIZE);
-  let fpsHead = 0;
-  let fpsCount = 0;
+  const fpsTracker = createFpsTracker(FPS_RING_SIZE);
   let lastFrameTime = performance.now();
-  let lastSubmitTime = 0;
   let lastTelemetryPush = 0;
   let skyLoadPromise = Promise.resolve(null);
   let contextLost = false;
   let rendererGeneration = 0;
-  let dprCap = clampDprCap(graphicsPrefs.dprCap, 1.5);
-  let interactiveDragScale = Boolean(graphicsPrefs.interactiveDragScale);
-  let reducedGlass = Boolean(graphicsPrefs.reducedGlass);
-  let qualityProfile =
-    graphicsPrefs.profileId ||
-    inferQualityProfile({
-      quality: state.quality ?? 1,
-      resolutionScale: state.resolutionScale ?? 1.0,
-      dprCap,
-    });
-  let isPointerDragging = false;
-  let perfDragCheckbox = null;
-  let perfGlassCheckbox = null;
   let syncAutoExposureUi = null;
-  let profileControlBinding = null;
-  let dprControlBinding = null;
   let tourBtn = null;
   let drawerTourBtn = null;
   let recBtn = null;
@@ -370,28 +217,10 @@ export async function createSimApp(config) {
   let audioBtn = null;
   let drawerAudioBtn = null;
   let audioStatusEl = null;
-  let cinemaBtn = null;
-  let drawerCinemaBtn = null;
-  let cinemaPillEl = null;
-  let cinemaPillTextEl = null;
   let toastEl = null;
   let toastTimer = null;
-  const cinemaCapture = {
-    active: false,
-    finalizing: false,
-    targetSamples: MAX_PROGRESSIVE_SAMPLES,
-    collectedSamples: 0,
-    download: true,
-    prevPaused: false,
-    prevAutoOrbit: false,
-    resolve: null,
-  };
   const frameRenderOpts = { dt: 0, effectiveResolutionScale: 1.0 };
   const runtimeErrors = [];
-
-  if (typeof document !== 'undefined') {
-    document.body?.classList.toggle('reduced-glass', reducedGlass);
-  }
 
   function showToast(msg, durationMs = 2800) {
     if (typeof document === 'undefined') return;
@@ -412,118 +241,14 @@ export async function createSimApp(config) {
     }, durationMs);
   }
 
-  function persistGraphics({ profileOverride = null } = {}) {
-    qualityProfile =
-      profileOverride ||
-      inferQualityProfile({
-        quality: state.quality ?? 1,
-        resolutionScale: state.resolutionScale ?? 1.0,
-        dprCap,
-      });
-    saveGraphicsPrefs({
-      profileId: qualityProfile,
-      quality: typeof state.quality === 'number' ? state.quality : null,
-      resolutionScale: typeof state.resolutionScale === 'number' ? state.resolutionScale : null,
-      dprCap,
-      interactiveDragScale,
-      reducedGlass,
-    });
-    profileControlBinding?.set(qualityProfile);
-    dprControlBinding?.set(dprCap);
-  }
-
-  function setInteractiveDragScale(enabled, { persist = true, syncUi = true } = {}) {
-    interactiveDragScale = Boolean(enabled);
-    if (persist) persistGraphics();
-    if (syncUi && perfDragCheckbox) perfDragCheckbox.checked = interactiveDragScale;
-    if (!interactiveDragScale && renderer) {
-      renderer.resize(state.resolutionScale, dprCap);
-    }
-    return interactiveDragScale;
-  }
-
-  function setReducedGlass(enabled, { persist = true, syncUi = true } = {}) {
-    reducedGlass = Boolean(enabled);
-    if (typeof document !== 'undefined') {
-      document.body?.classList.toggle('reduced-glass', reducedGlass);
-    }
-    if (persist) persistGraphics();
-    if (syncUi && perfGlassCheckbox) perfGlassCheckbox.checked = reducedGlass;
-    return reducedGlass;
-  }
-
-  function setDprCap(nextCap, { persist = true } = {}) {
-    dprCap = clampDprCap(nextCap, 1.5);
-    if (renderer) {
-      renderer.resize(state.resolutionScale, dprCap);
-      if (state.paused && camera) {
-        ctx.renderImmediate({ dt: 0, isMotion: false });
-      }
-      ctx.pushTelemetry();
-    }
-    if (persist) persistGraphics();
-    else dprControlBinding?.set(dprCap);
-    return dprCap;
-  }
-
-  function setQualityProfile(profileId, { persist = true } = {}) {
-    const profile = GRAPHICS_PROFILES[String(profileId || '').toLowerCase()];
-    if (!profile) return null;
-    dprCap = profile.dprCap;
-    setInteractiveDragScale(profile.interactiveDragScale, { persist: false, syncUi: true });
-    setReducedGlass(profile.reducedGlass, { persist: false, syncUi: true });
-    if ('quality' in state) {
-      state.quality = profile.quality;
-      hud?.syncState({ quality: state.quality });
-    }
-    if ('resolutionScale' in state) {
-      state.resolutionScale = profile.resolutionScale;
-      hud?.syncState({ resolutionScale: state.resolutionScale });
-    }
-    if (renderer) {
-      renderer.resize(state.resolutionScale, dprCap);
-      resetRendererAccumulationCompat(renderer, true);
-      if (state.paused && camera) {
-        ctx.renderImmediate({ dt: 0, isMotion: false });
-      }
-      ctx.pushTelemetry();
-    }
-    if (persist) persistGraphics({ profileOverride: profile.id });
-    else {
-      qualityProfile = profile.id;
-      profileControlBinding?.set(profile.id);
-      dprControlBinding?.set(dprCap);
-    }
-    showToast(`Graphics profile: ${profile.label}`);
-    return profile.id;
-  }
-
   if (typeof window !== 'undefined') {
-    window.addEventListener(
-      'pointerdown',
-      (ev) => {
-        if (ev.target === canvas) {
-          isPointerDragging = true;
-        }
-      },
-      { passive: true }
-    );
-    const endPointerDrag = () => {
-      if (isPointerDragging) {
-        isPointerDragging = false;
-      }
-    };
-    window.addEventListener('pointerup', endPointerDrag, { passive: true });
-    window.addEventListener('pointercancel', endPointerDrag, { passive: true });
-    window.addEventListener('blur', endPointerDrag, { passive: true });
+    window.addEventListener('error', (ev) => {
+      runtimeErrors.push(String(ev?.message || ev?.error || 'Window error'));
+    });
+    window.addEventListener('unhandledrejection', (ev) => {
+      runtimeErrors.push(String(ev?.reason?.message || ev?.reason || 'Unhandled rejection'));
+    });
   }
-
-  window.addEventListener('error', (ev) => {
-    runtimeErrors.push(String(ev?.message || ev?.error || 'Window error'));
-  });
-  window.addEventListener('unhandledrejection', (ev) => {
-    runtimeErrors.push(String(ev?.reason?.message || ev?.reason || 'Unhandled rejection'));
-  });
 
   const ctx = {
     get state() { return state; },
@@ -533,11 +258,11 @@ export async function createSimApp(config) {
     get canvas() { return canvas; },
     get simTime() { return simTime; },
     set simTime(v) { simTime = v; },
-    get fpsSmoothed() { return fpsSmoothed; },
+    get fpsSmoothed() { return fpsTracker.getFps(); },
     get rendererGeneration() { return rendererGeneration; },
     get runtimeErrors() { return runtimeErrors; },
     buildTelemetry: () =>
-      buildTelemetry({ state, camera, renderer, fpsSmoothed, simTime }),
+      buildTelemetry({ state, camera, renderer, fpsSmoothed: fpsTracker.getFps(), simTime }),
     pushTelemetry: () => {
       hud?.updateTelemetry(ctx.buildTelemetry(), state);
     },
@@ -556,12 +281,20 @@ export async function createSimApp(config) {
     handleAction: (actionName, payload) => handleAction(actionName, payload),
   };
 
+  const graphicsCtrl = createGraphicsPrefsController({
+    canvas,
+    state,
+    graphicsPrefs,
+    getRenderer: () => renderer,
+    getCamera: () => camera,
+    getHud: () => hud,
+    ctx,
+    showToast,
+    resetRendererAccumulationCompat,
+  });
+
   function resetFpsTracker() {
-    fpsHead = 0;
-    fpsCount = 0;
-    fpsSmoothed = 0;
-    fpsInitialized = false;
-    lastSubmitTime = 0;
+    fpsTracker.reset();
   }
 
   function defaultAttachSky(targetRenderer, generation) {
@@ -638,7 +371,7 @@ export async function createSimApp(config) {
         setCameraCanvasCompat(camera, canvas);
       }
 
-      renderer.resize(state.resolutionScale, dprCap);
+      renderer.resize(state.resolutionScale, graphicsCtrl.getDprCap());
       renderer.setProfilerEnabled?.(profilerOpen);
       const hasProbe = typeof renderer.setCursorProbeEnabled === 'function';
       if (perfProbeRow) perfProbeRow.hidden = !hasProbe;
@@ -671,19 +404,19 @@ export async function createSimApp(config) {
 
   function applyParamChange(key, value, { syncUi = false } = {}) {
     if (key === 'interactiveDragScale') {
-      setInteractiveDragScale(value, { persist: true, syncUi });
+      graphicsCtrl.setInteractiveDragScale(value, { persist: true, syncUi });
       return;
     }
     if (key === 'reducedGlass') {
-      setReducedGlass(value, { persist: true, syncUi });
+      graphicsCtrl.setReducedGlass(value, { persist: true, syncUi });
       return;
     }
     if (key === 'dprCap') {
-      setDprCap(value, { persist: true });
+      graphicsCtrl.setDprCap(value, { persist: true });
       return;
     }
     if (key === 'qualityProfile') {
-      setQualityProfile(value, { persist: true });
+      graphicsCtrl.setQualityProfile(value, { persist: true });
       return;
     }
 
@@ -691,10 +424,10 @@ export async function createSimApp(config) {
       const handled = onParamChange(key, value, { syncUi }, ctx);
       if (handled === true) {
         if (key === 'resolutionScale') {
-          renderer?.resize(state.resolutionScale, dprCap);
-          persistGraphics();
+          renderer?.resize(state.resolutionScale, graphicsCtrl.getDprCap());
+          graphicsCtrl.persistGraphics();
         } else if (key === 'quality') {
-          persistGraphics();
+          graphicsCtrl.persistGraphics();
         }
         return;
       }
@@ -721,18 +454,22 @@ export async function createSimApp(config) {
 
     if (renderer) {
       if (key === 'resolutionScale') {
-        if (cinemaCapture.active) cancelCinemaCapture('Cinema Capture cancelled (resolution changed)');
-        renderer.resize(state.resolutionScale, dprCap);
+        if (cinemaCtrl.isActive()) {
+          cinemaCtrl.cancelCinemaCapture('Cinema Capture cancelled (resolution changed)');
+        }
+        renderer.resize(state.resolutionScale, graphicsCtrl.getDprCap());
       } else if (effectivePostOnlyKeys.has(key)) {
         renderer.markPostDirty?.();
       } else if (key !== 'paused' && key !== 'autoOrbit') {
-        if (cinemaCapture.active) cancelCinemaCapture('Cinema Capture cancelled (parameter changed)');
+        if (cinemaCtrl.isActive()) {
+          cinemaCtrl.cancelCinemaCapture('Cinema Capture cancelled (parameter changed)');
+        }
         resetRendererAccumulationCompat(renderer, true);
       }
     }
 
     if (key === 'resolutionScale' || key === 'quality') {
-      persistGraphics();
+      graphicsCtrl.persistGraphics();
     }
 
     if (syncUi && hud) {
@@ -743,12 +480,14 @@ export async function createSimApp(config) {
     }
   }
 
-  function selectPreset(presetId, { instant = false, preserveDisplayPrefs = false } = {}) {
+  function selectPreset(presetId, rawOptions = {}) {
+    const opts = typeof rawOptions === 'boolean' ? { instant: rawOptions } : (rawOptions || {});
+    const { instant = false, preserveDisplayPrefs = false } = opts;
     const preset = getPresetById(presetId);
     if (!preset) return false;
 
-    if (cinemaCapture.active) {
-      cancelCinemaCapture(null);
+    if (cinemaCtrl.isActive()) {
+      cinemaCtrl.cancelCinemaCapture(null);
     }
 
     const prevQuality = state.quality;
@@ -781,7 +520,7 @@ export async function createSimApp(config) {
       applyCameraPoseCompat(camera, preset.camera, instant ? 0 : presetFlightSec);
     }
 
-    renderer?.resize(state.resolutionScale, dprCap);
+    renderer?.resize(state.resolutionScale, graphicsCtrl.getDprCap());
     resetRendererAccumulationCompat(renderer, true);
     physicsTour.setPreset(preset.id);
     helpMenu?.syncPreset(preset.id);
@@ -798,149 +537,6 @@ export async function createSimApp(config) {
     }
 
     return true;
-  }
-
-  async function handleScreenshot() {
-    if (!renderer || !camera) return;
-    try {
-      const blob = await renderer.capturePNG(state, getCameraMatricesCompat(camera), simTime);
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      downloadBlob(blob, `${screenshotPrefix}-${state.presetId}-${stamp}.png`);
-    } catch (err) {
-      console.error(`${logPrefix} Screenshot failed:`, err);
-      runtimeErrors.push(String(err?.message || err));
-    }
-  }
-
-  function syncCinemaCaptureUi() {
-    const active = cinemaCapture.active;
-    const count = cinemaCapture.collectedSamples;
-    const target = cinemaCapture.targetSamples;
-    if (cinemaBtn) {
-      cinemaBtn.classList.toggle('is-capturing', active);
-      cinemaBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
-    }
-    if (drawerCinemaBtn) {
-      drawerCinemaBtn.classList.toggle('is-active', active);
-      drawerCinemaBtn.textContent = active
-        ? cinemaCapture.finalizing
-          ? `Encoding PNG (${target}/${target})…`
-          : `Cancel Cinema Capture (${count}/${target})`
-        : `Cinema Capture ${MAX_PROGRESSIVE_SAMPLES}× PNG (Shift+P)`;
-    }
-    if (cinemaPillEl && cinemaPillTextEl) {
-      cinemaPillEl.hidden = !active;
-      if (active) {
-        cinemaPillTextEl.textContent = cinemaCapture.finalizing
-          ? `CINEMA ${target}/${target} · Encoding PNG…`
-          : `CINEMA ${count}/${target} · rgba32float`;
-      }
-    }
-  }
-
-  function cancelCinemaCapture(reason = 'Cinema Capture cancelled') {
-    if (!cinemaCapture.active) return false;
-    const resolve = cinemaCapture.resolve;
-    const prevPaused = cinemaCapture.prevPaused;
-    const prevAutoOrbit = cinemaCapture.prevAutoOrbit;
-    cinemaCapture.active = false;
-    cinemaCapture.finalizing = false;
-    cinemaCapture.collectedSamples = 0;
-    cinemaCapture.resolve = null;
-
-    state.paused = prevPaused;
-    state.autoOrbit = prevAutoOrbit;
-    hud?.syncState({ paused: state.paused, autoOrbit: state.autoOrbit });
-    if (!state.paused) {
-      renderer?.post?.releaseCinemaAccum?.();
-    }
-    syncCinemaCaptureUi();
-    if (reason) showToast(reason);
-    resolve?.(null);
-    return true;
-  }
-
-  async function finalizeCinemaCapture() {
-    if (!cinemaCapture.active) return;
-    const resolve = cinemaCapture.resolve;
-    const prevPaused = cinemaCapture.prevPaused;
-    const prevAutoOrbit = cinemaCapture.prevAutoOrbit;
-    const targetSamples = cinemaCapture.targetSamples;
-    const shouldDownload = cinemaCapture.download;
-    const losslessF32 = Boolean(renderer?.post?.cinemaAccumActive);
-
-    let result = null;
-    try {
-      const blob = await renderer.capturePNG(state, getCameraMatricesCompat(camera), simTime);
-      if (shouldDownload && blob) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        downloadBlob(blob, `${screenshotPrefix}-${state.presetId}-cinema-${targetSamples}spp-${stamp}.png`);
-      }
-      result = {
-        blob,
-        samples: targetSamples,
-        width: renderer?.width || 0,
-        height: renderer?.height || 0,
-        losslessF32,
-      };
-      showToast(
-        `Cinema Capture saved (${targetSamples}× ${losslessF32 ? 'rgba32float' : 'TAA'} PNG)`
-      );
-    } catch (err) {
-      console.error(`${logPrefix} Cinema Capture failed:`, err);
-      runtimeErrors.push(String(err?.message || err));
-      showToast(`Cinema Capture failed: ${err?.message || err}`);
-    } finally {
-      cinemaCapture.active = false;
-      cinemaCapture.finalizing = false;
-      cinemaCapture.collectedSamples = 0;
-      cinemaCapture.resolve = null;
-      state.paused = prevPaused;
-      state.autoOrbit = prevAutoOrbit;
-      hud?.syncState({ paused: state.paused, autoOrbit: state.autoOrbit });
-      if (!state.paused) {
-        renderer?.post?.releaseCinemaAccum?.();
-      }
-      syncCinemaCaptureUi();
-      resolve?.(result);
-    }
-  }
-
-  function startCinemaCapture({ samples = MAX_PROGRESSIVE_SAMPLES, download = true } = {}) {
-    if (cinemaRecorder.isRecording()) {
-      showToast('Stop Cinema Recorder before Cinema Capture');
-      return Promise.resolve(null);
-    }
-    if (!renderer || !camera || contextLost) {
-      return Promise.resolve(null);
-    }
-    if (cinemaCapture.active) {
-      if (!cinemaCapture.finalizing) {
-        cancelCinemaCapture('Cinema Capture cancelled');
-      }
-      return Promise.resolve(null);
-    }
-
-    const parsedSamples = Math.round(Number(samples) || MAX_PROGRESSIVE_SAMPLES);
-    const targetSamples = Math.max(1, Math.min(MAX_PROGRESSIVE_SAMPLES, parsedSamples));
-    cinemaCapture.active = true;
-    cinemaCapture.finalizing = false;
-    cinemaCapture.targetSamples = targetSamples;
-    cinemaCapture.collectedSamples = 0;
-    cinemaCapture.download = Boolean(download);
-    cinemaCapture.prevPaused = Boolean(state.paused);
-    cinemaCapture.prevAutoOrbit = Boolean(state.autoOrbit);
-
-    state.paused = true;
-    state.autoOrbit = false;
-    hud?.syncState({ paused: true, autoOrbit: false });
-    resetRendererAccumulationCompat(renderer, true);
-    renderer.post?.releaseCinemaAccum?.();
-    syncCinemaCaptureUi();
-
-    return new Promise((resolve) => {
-      cinemaCapture.resolve = resolve;
-    });
   }
 
   let physicsTour = null;
@@ -1110,6 +706,23 @@ export async function createSimApp(config) {
     onToast: (msg) => showToast(msg),
   });
 
+  const cinemaCtrl = createCinemaCaptureController({
+    state,
+    screenshotPrefix,
+    logPrefix,
+    getRenderer: () => renderer,
+    getCamera: () => camera,
+    getHud: () => hud,
+    getSimTime: () => simTime,
+    getContextLost: () => contextLost,
+    cinemaRecorder,
+    runtimeErrors,
+    showToast,
+    downloadBlob,
+    getCameraMatricesCompat,
+    resetRendererAccumulationCompat,
+  });
+
   function handleAction(actionName, payload) {
     if (typeof onExtraAction === 'function') {
       const handled = onExtraAction(actionName, payload, ctx);
@@ -1128,18 +741,18 @@ export async function createSimApp(config) {
         break;
 
       case 'resetCamera': {
-        if (cinemaCapture.active) cancelCinemaCapture(null);
+        if (cinemaCtrl.isActive()) cinemaCtrl.cancelCinemaCapture(null);
         const active = getPresetById(state.presetId) || presets[0];
         applyCameraPoseCompat(camera, active.camera, 1.0);
         break;
       }
 
       case 'screenshot':
-        handleScreenshot();
+        void cinemaCtrl.handleScreenshot();
         break;
 
       case 'cinemaCapture':
-        void startCinemaCapture(payload && typeof payload === 'object' ? payload : {});
+        void cinemaCtrl.startCinemaCapture(payload && typeof payload === 'object' ? payload : {});
         break;
 
       case 'toggleHud': {
@@ -1289,53 +902,6 @@ export async function createSimApp(config) {
   }
 
   if (typeof document !== 'undefined') {
-    const makeDrawerSegmented = (parent, id, labelText, options, initialVal, onSelect) => {
-      const row = document.createElement('div');
-      row.className = 'control-row';
-      const labelId = `${id}-label`;
-      const lbl = document.createElement('span');
-      lbl.id = labelId;
-      lbl.className = 'control-label';
-      lbl.textContent = labelText;
-      const group = document.createElement('div');
-      group.id = id;
-      group.className = 'segmented-group';
-      group.style.setProperty('--seg-cols', String(options.length));
-      group.setAttribute('role', 'radiogroup');
-      group.setAttribute('aria-labelledby', labelId);
-
-      const buttons = [];
-      const matches = (a, b) =>
-        typeof a === 'number' ? Math.abs(a - Number(b)) < 1e-4 : String(a) === String(b);
-
-      const syncVal = (val) => {
-        for (const entry of buttons) {
-          entry.btn.setAttribute('aria-checked', matches(entry.value, val) ? 'true' : 'false');
-        }
-      };
-
-      for (const opt of options) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.id = `${id}-${opt.value}`;
-        btn.className = 'segmented-btn';
-        btn.setAttribute('role', 'radio');
-        btn.setAttribute('aria-checked', 'false');
-        btn.textContent = opt.label;
-        btn.addEventListener('click', () => {
-          syncVal(opt.value);
-          onSelect(opt.value);
-        });
-        buttons.push({ btn, value: opt.value });
-        group.appendChild(btn);
-      }
-
-      syncVal(initialVal);
-      row.append(lbl, group);
-      parent.appendChild(row);
-      return { set: syncVal };
-    };
-
     const hudChromeEl = document.getElementById('hud-chrome');
     if (hudChromeEl && !document.getElementById('rec-indicator')) {
       recPillEl = document.createElement('div');
@@ -1357,25 +923,7 @@ export async function createSimApp(config) {
       hudChromeEl.appendChild(recPillEl);
     }
 
-    if (hudChromeEl && !document.getElementById('cinema-capture-indicator')) {
-      cinemaPillEl = document.createElement('div');
-      cinemaPillEl.id = 'cinema-capture-indicator';
-      cinemaPillEl.className = 'cinema-capture-indicator glass-surface';
-      cinemaPillEl.hidden = true;
-      const dot = document.createElement('span');
-      dot.className = 'cinema-capture-dot';
-      dot.setAttribute('aria-hidden', 'true');
-      cinemaPillTextEl = document.createElement('span');
-      cinemaPillTextEl.className = 'tabular';
-      cinemaPillTextEl.textContent = `CINEMA 0/${MAX_PROGRESSIVE_SAMPLES} · rgba32float`;
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'cinema-capture-cancel-btn';
-      cancelBtn.textContent = 'Cancel';
-      cancelBtn.addEventListener('click', () => cancelCinemaCapture('Cinema Capture cancelled'));
-      cinemaPillEl.append(dot, cinemaPillTextEl, cancelBtn);
-      hudChromeEl.appendChild(cinemaPillEl);
-    }
+    cinemaCtrl.mountIndicator(hudChromeEl);
 
     const transportStrip = document.querySelector('.transport-strip');
     const screenshotBtn = document.getElementById('btn-screenshot');
@@ -1424,7 +972,7 @@ export async function createSimApp(config) {
         '<rect x="2.8" y="4.2" width="14.4" height="11.6" rx="2" /><circle cx="10" cy="10" r="2.7" /><path d="M5.4 6.6h.8M13.8 6.6h.8" stroke-linecap="round" />',
         'cinemaCapture'
       );
-      cinemaBtn = cinemaDock.btn;
+      cinemaCtrl.setDockButton(cinemaDock.btn);
 
       const shareDock = makeDockIconBtn(
         'btn-share-link',
@@ -1536,104 +1084,17 @@ export async function createSimApp(config) {
     }
 
     const sectionsEl = document.getElementById('controls-sections');
-    if (sectionsEl && !document.getElementById('section-performance')) {
-      const details = document.createElement('details');
-      details.className = 'control-section';
-      details.id = 'section-performance';
-      const summary = document.createElement('summary');
-      summary.textContent = 'Display & Performance';
-      const body = document.createElement('div');
-      body.className = 'section-body';
-
-      profileControlBinding = makeDrawerSegmented(
-        body,
-        'ctrl-quality-profile',
-        'Quality Profile',
-        Object.values(GRAPHICS_PROFILES).map((p) => ({ value: p.id, label: p.label })),
-        qualityProfile,
-        (v) => setQualityProfile(v, { persist: true })
-      );
-
-      dprControlBinding = makeDrawerSegmented(
-        body,
-        'ctrl-dpr-cap',
-        'DPR Cap',
-        DPR_CAP_OPTIONS.map((v) => ({ value: v, label: `${v.toFixed(1)}×` })),
-        dprCap,
-        (v) => setDprCap(v, { persist: true })
-      );
-
-      const makeToggleRow = (id, labelText, initialChecked, onChange) => {
-        const row = document.createElement('label');
-        row.className = 'control-label-row';
-        row.style.cursor = 'pointer';
-        row.htmlFor = id;
-        const span = document.createElement('span');
-        span.className = 'control-label';
-        span.textContent = labelText;
-        const input = document.createElement('input');
-        input.type = 'checkbox';
-        input.id = id;
-        input.checked = initialChecked;
-        input.style.accentColor = 'var(--accent)';
-        input.style.cursor = 'pointer';
-        input.addEventListener('change', () => onChange(input.checked));
-        row.appendChild(span);
-        row.appendChild(input);
-        body.appendChild(row);
-        return input;
-      };
-
-      perfDragCheckbox = makeToggleRow(
-        'ctrl-drag-scale',
-        '0.75× Scale While Dragging',
-        interactiveDragScale,
-        (v) => setInteractiveDragScale(v, { persist: true, syncUi: false })
-      );
-      perfGlassCheckbox = makeToggleRow(
-        'ctrl-reduced-glass',
-        'Reduced Glass (No Blur)',
-        reducedGlass,
-        (v) => setReducedGlass(v, { persist: true, syncUi: false })
-      );
-      perfProfilerCheckbox = makeToggleRow(
-        'ctrl-gpu-profiler',
-        'GPU Pass Profiler (G)',
-        profilerOpen,
-        (v) => toggleProfiler(v)
-      );
-      perfProbeCheckbox = makeToggleRow(
-        'ctrl-cursor-probe',
-        'Cursor Probe (X)',
-        cursorProbeOpen,
-        (v) => toggleCursorProbe(v)
-      );
-      perfProbeRow = perfProbeCheckbox.closest('.control-label-row');
-      if (perfProbeRow) perfProbeRow.hidden = true;
-
-      const actionRow = document.createElement('div');
-      actionRow.className = 'drawer-action-row';
-      const shareBtn = document.createElement('button');
-      shareBtn.type = 'button';
-      shareBtn.id = 'btn-drawer-share';
-      shareBtn.className = 'drawer-action-btn';
-      shareBtn.textContent = 'Copy URL (L)';
-      shareBtn.addEventListener('click', () => handleAction('copyShareUrl'));
-
-      drawerTourBtn = document.createElement('button');
-      drawerTourBtn.type = 'button';
-      drawerTourBtn.id = 'btn-drawer-tour';
-      drawerTourBtn.className = 'drawer-action-btn';
-      drawerTourBtn.textContent = 'Physics Tour (I)';
-      drawerTourBtn.addEventListener('click', () => handleAction('togglePhysicsTour'));
-
-      actionRow.append(shareBtn, drawerTourBtn);
-      body.appendChild(actionRow);
-
-      details.appendChild(summary);
-      details.appendChild(body);
-      sectionsEl.appendChild(details);
-    }
+    const perfRefs = graphicsCtrl.mountPerformanceSection(sectionsEl, {
+      profilerOpen,
+      cursorProbeOpen,
+      onToggleProfiler: toggleProfiler,
+      onToggleCursorProbe: toggleCursorProbe,
+      handleAction,
+    });
+    if (perfRefs.perfProfilerCheckbox) perfProfilerCheckbox = perfRefs.perfProfilerCheckbox;
+    if (perfRefs.perfProbeCheckbox) perfProbeCheckbox = perfRefs.perfProbeCheckbox;
+    if (perfRefs.perfProbeRow) perfProbeRow = perfRefs.perfProbeRow;
+    if (perfRefs.drawerTourBtn) drawerTourBtn = perfRefs.drawerTourBtn;
 
     if (sectionsEl && !document.getElementById('section-cinema-recorder')) {
       const recDetails = document.createElement('details');
@@ -1645,7 +1106,7 @@ export async function createSimApp(config) {
       recBody.className = 'section-body';
 
       const initialRec = cinemaRecorder.getState();
-      makeDrawerSegmented(
+      createDrawerSegmented(
         recBody,
         'ctrl-rec-mode',
         'Shot Mode',
@@ -1653,7 +1114,7 @@ export async function createSimApp(config) {
         initialRec.mode,
         (v) => cinemaRecorder.configure({ mode: v })
       );
-      makeDrawerSegmented(
+      createDrawerSegmented(
         recBody,
         'ctrl-rec-format',
         'Export Format',
@@ -1661,7 +1122,7 @@ export async function createSimApp(config) {
         initialRec.format,
         (v) => cinemaRecorder.configure({ format: v })
       );
-      makeDrawerSegmented(
+      createDrawerSegmented(
         recBody,
         'ctrl-rec-duration',
         'Duration',
@@ -1669,7 +1130,7 @@ export async function createSimApp(config) {
         initialRec.durationSec,
         (v) => cinemaRecorder.configure({ durationSec: v })
       );
-      makeDrawerSegmented(
+      createDrawerSegmented(
         recBody,
         'ctrl-rec-fps',
         'Frame Rate',
@@ -1680,12 +1141,13 @@ export async function createSimApp(config) {
 
       const recActRow = document.createElement('div');
       recActRow.className = 'drawer-action-row';
-      drawerCinemaBtn = document.createElement('button');
+      const drawerCinemaBtn = document.createElement('button');
       drawerCinemaBtn.type = 'button';
       drawerCinemaBtn.id = 'btn-drawer-cinema-capture';
       drawerCinemaBtn.className = 'drawer-action-btn is-full';
       drawerCinemaBtn.textContent = `Cinema Capture ${MAX_PROGRESSIVE_SAMPLES}× PNG (Shift+P)`;
       drawerCinemaBtn.addEventListener('click', () => handleAction('cinemaCapture'));
+      cinemaCtrl.setDrawerButton(drawerCinemaBtn);
       drawerRecBtn = document.createElement('button');
       drawerRecBtn.type = 'button';
       drawerRecBtn.id = 'btn-drawer-record';
@@ -1776,7 +1238,7 @@ export async function createSimApp(config) {
   hud.setSkyStatus('Procedural Sky');
 
   const onResize = () => {
-    renderer?.resize(state.resolutionScale, dprCap);
+    renderer?.resize(state.resolutionScale, graphicsCtrl.getDprCap());
   };
   window.addEventListener('resize', onResize);
   if (typeof ResizeObserver === 'function') {
@@ -1789,139 +1251,21 @@ export async function createSimApp(config) {
     return null;
   }
 
-  if (typeof canvas.addEventListener === 'function') {
-    canvas.addEventListener(
-      'pointermove',
-      (ev) => {
-        if (!cursorProbeOpen || !renderer || contextLost) return;
-        const rect = canvas.getBoundingClientRect();
-        if (!rect || rect.width <= 0 || rect.height <= 0) return;
-        const nx = (ev.clientX - rect.left) / rect.width;
-        const ny = (ev.clientY - rect.top) / rect.height;
-        renderer.setCursorProbeTarget?.(nx, ny, true);
-        cursorProbeOverlay.setReticle(ev.clientX, ev.clientY, true);
-      },
-      { passive: true }
-    );
-    canvas.addEventListener(
-      'pointerleave',
-      () => {
-        if (!cursorProbeOpen || !renderer) return;
-        renderer.setCursorProbeTarget?.(0.5, 0.5, false);
-        cursorProbeOverlay.setReticle(0, 0, false);
-      },
-      { passive: true }
-    );
-  }
-
-  window.addEventListener('keydown', (e) => {
-    if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(e.target)) return;
-
-    if (e.key === '?' || e.code === 'F1') {
-      e.preventDefault();
-      handleAction('toggleHelp');
-      return;
-    }
-
-    if (e.key === 'Escape' && cinemaCapture.active && !cinemaCapture.finalizing) {
-      e.preventDefault();
-      e.stopPropagation();
-      cancelCinemaCapture('Cinema Capture cancelled');
-      return;
-    }
-
-    if (e.key === 'Escape' && helpMenu?.isOpen()) {
-      e.preventDefault();
-      e.stopPropagation();
-      helpMenu.close({ returnFocus: true });
-      return;
-    }
-
-    if (e.key >= '1' && e.key <= '6') {
-      const idx = Number(e.key) - 1;
-      if (presets[idx]) {
-        e.preventDefault();
-        selectPreset(presets[idx].id, { instant: false });
-      }
-      return;
-    }
-
-    if (typeof onKeyDown === 'function' && onKeyDown(e, ctx, handleAction) === true) {
-      return;
-    }
-
-    switch (e.code) {
-      case 'KeyC':
-        e.preventDefault();
-        handleAction('toggleControls');
-        break;
-      case 'Space':
-        e.preventDefault();
-        handleAction('togglePause');
-        break;
-      case 'KeyH':
-        e.preventDefault();
-        handleAction('toggleHud');
-        break;
-      case 'KeyO':
-        e.preventDefault();
-        handleAction('toggleAutoOrbit');
-        break;
-      case 'KeyP':
-        e.preventDefault();
-        if (e.shiftKey) {
-          handleAction('cinemaCapture');
-        } else {
-          handleAction('screenshot');
-        }
-        break;
-      case 'KeyR':
-        e.preventDefault();
-        handleAction('resetCamera');
-        break;
-      case 'KeyI':
-        e.preventDefault();
-        handleAction('togglePhysicsTour');
-        break;
-      case 'KeyV':
-        e.preventDefault();
-        handleAction('toggleRecording');
-        break;
-      case 'KeyL':
-        e.preventDefault();
-        handleAction('copyShareUrl');
-        break;
-      case 'KeyM':
-        if (audioEngine) {
-          e.preventDefault();
-          handleAction('toggleAudio');
-        }
-        break;
-      case 'KeyG':
-        e.preventDefault();
-        handleAction('toggleProfiler');
-        break;
-      case 'KeyX':
-        if (typeof renderer?.setCursorProbeEnabled === 'function') {
-          e.preventDefault();
-          handleAction('toggleCursorProbe');
-        }
-        break;
-      case 'BracketLeft':
-        if (physicsTour?.isOpen()) {
-          e.preventDefault();
-          handleAction('stepPhysicsTour', -1);
-        }
-        break;
-      case 'BracketRight':
-        if (physicsTour?.isOpen()) {
-          e.preventDefault();
-          handleAction('stepPhysicsTour', 1);
-        }
-        break;
-      default:
-        break;
-    }
+  bindShellInputHandlers({
+    canvas,
+    getRenderer: () => renderer,
+    getContextLost: () => contextLost,
+    isCursorProbeOpen: () => cursorProbeOpen,
+    cursorProbeOverlay,
+    getCinemaCapture: () => cinemaCtrl,
+    getHelpMenu: () => helpMenu,
+    getPhysicsTour: () => physicsTour,
+    getAudioEngine: () => audioEngine,
+    presets,
+    selectPreset,
+    onKeyDown,
+    ctx,
+    handleAction,
   });
 
   const api = {
@@ -1930,10 +1274,10 @@ export async function createSimApp(config) {
     getState() {
       const out = {
         ...state,
-        dprCap,
-        qualityProfile,
-        interactiveDragScale,
-        reducedGlass,
+        dprCap: graphicsCtrl.getDprCap(),
+        qualityProfile: graphicsCtrl.getQualityProfile(),
+        interactiveDragScale: graphicsCtrl.getInteractiveDragScale(),
+        reducedGlass: graphicsCtrl.getReducedGlass(),
         physicsTourOpen: Boolean(physicsTour?.isOpen()),
         helpOpen: Boolean(helpMenu?.isOpen()),
         cursorProbeOpen,
@@ -1950,30 +1294,23 @@ export async function createSimApp(config) {
     },
 
     setInteractiveDragScale(enabled) {
-      return setInteractiveDragScale(enabled, { persist: true, syncUi: true });
+      return graphicsCtrl.setInteractiveDragScale(enabled, { persist: true, syncUi: true });
     },
 
     setReducedGlass(enabled) {
-      return setReducedGlass(enabled, { persist: true, syncUi: true });
+      return graphicsCtrl.setReducedGlass(enabled, { persist: true, syncUi: true });
     },
 
     getGraphicsPrefs() {
-      return {
-        profileId: qualityProfile,
-        quality: state.quality ?? null,
-        resolutionScale: state.resolutionScale ?? null,
-        dprCap,
-        interactiveDragScale,
-        reducedGlass,
-      };
+      return graphicsCtrl.getPrefs();
     },
 
     setQualityProfile(profileId) {
-      return setQualityProfile(profileId, { persist: true });
+      return graphicsCtrl.setQualityProfile(profileId, { persist: true });
     },
 
     setDprCap(nextCap) {
-      return setDprCap(nextCap, { persist: true });
+      return graphicsCtrl.setDprCap(nextCap, { persist: true });
     },
 
     getShareUrl(opts) {
@@ -2135,21 +1472,15 @@ export async function createSimApp(config) {
     },
 
     captureCinemaPNG(opts = {}) {
-      return startCinemaCapture(opts);
+      return cinemaCtrl.startCinemaCapture(opts);
     },
 
     cancelCinemaCapture() {
-      return cancelCinemaCapture('Cinema Capture cancelled');
+      return cinemaCtrl.cancelCinemaCapture('Cinema Capture cancelled');
     },
 
     getCinemaCaptureState() {
-      return {
-        active: cinemaCapture.active,
-        finalizing: cinemaCapture.finalizing,
-        collectedSamples: cinemaCapture.collectedSamples,
-        targetSamples: cinemaCapture.targetSamples,
-        losslessF32: Boolean(renderer?.post?.cinemaAccumActive),
-      };
+      return cinemaCtrl.getState();
     },
 
     waitForSky() {
@@ -2161,48 +1492,25 @@ export async function createSimApp(config) {
     },
 
     getDiagnostics() {
-      const base = {
-        webgpuSupported: typeof navigator !== 'undefined' && Boolean(navigator.gpu),
-        shaderStatus: renderer ? { ...renderer.shaderStatus } : {},
-        allShadersCompiled: renderer ? renderer.getAllShadersCompiled() : false,
-        gpuRenderer: renderer ? renderer.rendererName : 'Unavailable',
-        adapterInfo: renderer?.adapterInfo ? { ...renderer.adapterInfo } : null,
-        canvasFormat: renderer?.canvasFormat || 'default',
-        hdrFormat: renderer ? renderer.hdrFormat : 'Unavailable',
-        shaderF16: Boolean(renderer?.post?.shaderF16),
-        shaderF16Supported: Boolean(
-          renderer?.adapter?.features?.has?.('shader-f16') ?? renderer?.post?.shaderF16
-        ),
-        volumeBaked: renderer ? Boolean(renderer.volumeBaked) : false,
-        skyMapLoaded: renderer ? Boolean(renderer.skyMapLoaded) : false,
-        skyDimensions: renderer?.skyDimensions ? [...renderer.skyDimensions] : [0, 0],
-        resolution: renderer ? [renderer.width, renderer.height] : [0, 0],
-        dpr: renderer ? renderer.dpr : 1,
-        dprCap,
-        qualityProfile,
-        fps: Math.round(fpsSmoothed * 10) / 10,
-        samples: renderer ? renderer.sampleCount : 0,
-        paused: state.paused,
-        activePreset: state.presetId,
-        interactiveDragScale,
-        reducedGlass,
-        physicsTourOpen: Boolean(physicsTour?.isOpen()),
-        helpOpen: Boolean(helpMenu?.isOpen()),
-        recording: cinemaRecorder.isRecording(),
-        cinemaCapture: api.getCinemaCaptureState(),
+      return buildShellDiagnostics({
+        renderer,
+        state,
+        ctx,
+        dprCap: graphicsCtrl.getDprCap(),
+        qualityProfile: graphicsCtrl.getQualityProfile(),
+        fpsSmoothed: fpsTracker.getFps(),
+        interactiveDragScale: graphicsCtrl.getInteractiveDragScale(),
+        reducedGlass: graphicsCtrl.getReducedGlass(),
+        physicsTour,
+        helpMenu,
+        cinemaRecorder,
+        cinemaCaptureState: api.getCinemaCaptureState(),
         cursorProbeOpen,
-        profiler: renderer?.getProfilerMetrics ? renderer.getProfilerMetrics() : { enabled: profilerOpen },
-        ...(audioEngine ? { audio: audioEngine.getState() } : {}),
-        runtimeErrors: [...runtimeErrors],
-        errors: [...runtimeErrors, ...(renderer?.errors || [])],
-        ...(typeof renderer?.getDiagnostics === 'function' && renderer.getDiagnostics() && typeof renderer.getDiagnostics() === 'object'
-          ? { rendererDiag: renderer.getDiagnostics() }
-          : {}),
-      };
-      if (typeof getDiagnosticsExtra === 'function') {
-        Object.assign(base, getDiagnosticsExtra(ctx));
-      }
-      return base;
+        profilerOpen,
+        audioEngine,
+        runtimeErrors,
+        getDiagnosticsExtra,
+      });
     },
   };
 
@@ -2240,7 +1548,7 @@ export async function createSimApp(config) {
       return;
     }
 
-    const capturingCinema = cinemaCapture.active;
+    const capturingCinema = cinemaCtrl.isActive();
     const dt = capturingCinema ? 0 : Math.min(Math.max(rawDt, 0), 0.05);
     let tickMeta = null;
     if (!capturingCinema) {
@@ -2262,14 +1570,14 @@ export async function createSimApp(config) {
     const camData = getCameraMatricesCompat(camera);
     renderer.post?.setCameraFrame?.(camData);
     const isDraggingCanvas =
-      isPointerDragging ||
+      graphicsCtrl.isPointerDragging() ||
       Boolean(camera && ((camera._pointers && camera._pointers.size > 0) || camera._dragMode));
     if (
       capturingCinema &&
-      !cinemaCapture.finalizing &&
+      !cinemaCtrl.isFinalizing() &&
       (camData?.moved || isDraggingCanvas || Boolean(camera?._keys && camera._keys.size > 0))
     ) {
-      cancelCinemaCapture('Cinema Capture cancelled (camera moved)');
+      cinemaCtrl.cancelCinemaCapture('Cinema Capture cancelled (camera moved)');
     }
     if (audioEngine) {
       const audioPayload = sonification?.getFramePayload?.(ctx, camData) || { state, camData };
@@ -2280,10 +1588,10 @@ export async function createSimApp(config) {
     }
     const baseScale = Number(state.resolutionScale) || 1.0;
     const effectiveResolutionScale =
-      interactiveDragScale &&
+      graphicsCtrl.getInteractiveDragScale() &&
       isDraggingCanvas &&
       !cinemaRecorder.isRecording() &&
-      !cinemaCapture.active
+      !cinemaCtrl.isActive()
         ? Math.max(0.25, baseScale * 0.75)
         : baseScale;
 
@@ -2302,52 +1610,8 @@ export async function createSimApp(config) {
         : renderer.render(state, camData, simTime, renderOpts)
     );
 
-    if (cinemaCapture.active && !cinemaCapture.finalizing) {
-      cinemaCapture.collectedSamples = Math.min(
-        cinemaCapture.targetSamples,
-        Number(renderer.sampleCount) || 0
-      );
-      syncCinemaCaptureUi();
-      if (cinemaCapture.collectedSamples >= cinemaCapture.targetSamples) {
-        cinemaCapture.finalizing = true;
-        syncCinemaCaptureUi();
-        void finalizeCinemaCapture();
-      }
-    }
-
-    if (submitted) {
-      lastSubmitTime = now;
-      if (fpsCount === FPS_RING_SIZE) {
-        fpsHead = (fpsHead + 1) % FPS_RING_SIZE;
-        fpsCount--;
-      }
-      fpsRing[(fpsHead + fpsCount) % FPS_RING_SIZE] = now;
-      fpsCount++;
-      const cutoff = now - 750;
-      while (fpsCount > 2 && fpsRing[fpsHead] < cutoff) {
-        fpsHead = (fpsHead + 1) % FPS_RING_SIZE;
-        fpsCount--;
-      }
-      if (fpsCount >= 2) {
-        const spanSec = (now - fpsRing[fpsHead]) / 1000;
-        if (spanSec >= 0.15) {
-          const measuredFps = (fpsCount - 1) / spanSec;
-          fpsSmoothed = fpsInitialized ? fpsSmoothed * 0.7 + measuredFps * 0.3 : measuredFps;
-          fpsInitialized = true;
-        }
-      }
-    } else if (lastSubmitTime > 0 && now - lastSubmitTime > 1000) {
-      if (state.paused && renderer.sampleCount >= 128) {
-        fpsSmoothed = 0;
-        fpsInitialized = false;
-        fpsHead = 0;
-        fpsCount = 0;
-      } else if (fpsCount >= 1) {
-        const spanSec = Math.max((now - fpsRing[fpsHead]) / 1000, 1.0);
-        const liveRate = fpsCount / spanSec;
-        fpsSmoothed = fpsSmoothed * 0.7 + liveRate * 0.3;
-      }
-    }
+    cinemaCtrl.onFrameStep(renderer);
+    fpsTracker.recordFrame(now, submitted, state.paused, renderer.sampleCount);
 
     if (now - lastTelemetryPush >= TELEMETRY_INTERVAL_MS) {
       lastTelemetryPush = now;

@@ -659,7 +659,7 @@ fn traceWormholeGeodesic(
     psiFinal += atan2(b / max(rEnd, 1e-5), abs(pl));
   }
   let nPsi = cos(psiFinal) * n0 + sin(psiFinal) * tHat;
-  let dSkyRaw = select(nPsi - 2.0 * dot(nPsi, n0) * n0, nPsi, onSideA);
+  let dSkyRaw = select(-nPsi, nPsi, onSideA);
   let dSky = normalize(dSkyRaw);
 
   var trigA = u.skyTrigA;
@@ -775,9 +775,7 @@ fn shadeWormholeSky(
   var skyColor = vec3f(0.0);
 
   if (tr.onSideA) {
-    let texA     = textureSampleGrad(uSkyMapA, sSky, sampleUvA, dUVdxA, dUVdyA).rgb;
-    let procTexA = textureSampleGrad(uProcSkyMapA, sSky, sampleUvA, dUVdxA, dUVdyA).rgb;
-    let srgbA = mix(texA, procTexA, 0.015);
+    let srgbA = textureSampleGrad(uSkyMapA, sSky, sampleUvA, dUVdxA, dUVdyA).rgb;
     var skyLinA = pow(max(srgbA, vec3f(0.0)), vec3f(2.2));
     let coresA = max(skyLinA - vec3f(0.32), vec3f(0.0));
     skyLinA += coresA * coresA * 2.4;

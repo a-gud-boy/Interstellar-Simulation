@@ -76,6 +76,22 @@ struct WormholePreset {
     auto_orbit: bool,
 }
 
+pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
+    PRESETS
+        .iter()
+        .enumerate()
+        .map(|(index, p)| super::PresetOracleRow {
+            sim: "wormhole",
+            index,
+            id: p.meta.id,
+            exposure: p.exposure as f64,
+            fov_deg: p.fov_deg as f64,
+            key_name: "throatRadius",
+            key_value: p.throat_radius as f64,
+        })
+        .collect()
+}
+
 const PRESETS: [WormholePreset; 6] = [
     WormholePreset {
         meta: PresetMeta {
@@ -839,12 +855,12 @@ pub struct WormholeSim {
     adaptive_tiles: AdaptiveTilePass,
     ubo: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    cached_output_bg: Option<(wgpu::TextureView, u32, wgpu::BindGroup)>,
 }
 
 impl WormholeSim {
     pub fn new(assets: &mut SharedGpuAssets) -> Self {
         let p = &PRESETS[0];
-        assets.ensure_procedural_sky_a();
         let pipelines = assets.get_or_create_wormhole_compute_pipelines();
         let adaptive_tiles = AdaptiveTilePass::new(&assets.device, &assets.queue);
         let ubo = assets.device.create_buffer(&wgpu::BufferDescriptor {
@@ -882,6 +898,7 @@ impl WormholeSim {
             adaptive_tiles,
             ubo,
             bind_group,
+            cached_output_bg: None,
         }
     }
 
@@ -909,23 +926,32 @@ impl WormholeSim {
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
 
-        let output_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wormhole-out-bg"),
-            layout: &self.pipelines.output_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self
-                        .adaptive_tiles
-                        .tile_worklist_buffer()
-                        .as_entire_binding(),
-                },
-            ],
-        });
+        let worklist_buf = self.adaptive_tiles.tile_worklist_buffer();
+        let worklist_cap = worklist_buf.size() as u32;
+        let needs_out_rebuild = match &self.cached_output_bg {
+            Some((cached_view, cached_cap, _)) => {
+                *cached_view != *scene_view || *cached_cap != worklist_cap
+            }
+            None => true,
+        };
+        if needs_out_rebuild {
+            let output_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wormhole-out-bg"),
+                layout: &self.pipelines.output_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(scene_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: worklist_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_output_bg = Some((scene_view.clone(), worklist_cap, output_bg));
+        }
+        let output_bg = &self.cached_output_bg.as_ref().unwrap().2;
 
         let wg_x = render_width.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
         let wg_y = render_height.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
@@ -940,7 +966,7 @@ impl WormholeSim {
             });
             pass.set_pipeline(&self.pipelines.primary);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, &output_bg, &[]);
+            pass.set_bind_group(1, output_bg, &[]);
             pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
@@ -960,7 +986,7 @@ impl WormholeSim {
             });
             pass.set_pipeline(&self.pipelines.refine);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, &output_bg, &[]);
+            pass.set_bind_group(1, output_bg, &[]);
             pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
             pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
         }
@@ -1427,7 +1453,7 @@ impl Simulation for WormholeSim {
             secondary_badge_warm: false,
             drawer_title: "PHYSICS & OPTICS",
             drawer_subtitle: format!(
-                "ρ {:.2} M · θportal {:.1}°",
+                "ρ {:.2} M · θ_portal {:.1}°",
                 tel.throat_radius, tel.apparent_throat_deg
             ),
             hint_text: "Drag to orbit · Scroll / W,S to move l · Shift-drag to look · T traverses throat · H hides HUD",
@@ -1454,7 +1480,7 @@ impl Simulation for WormholeSim {
                 },
                 TelemetryCell {
                     label: "PORTAL ANGLE",
-                    unit: "θportal",
+                    unit: "θ_portal",
                     value: format!("{:.1}°", tel.apparent_throat_deg),
                 },
                 TelemetryCell {

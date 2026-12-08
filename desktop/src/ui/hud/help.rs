@@ -10,7 +10,7 @@ use crate::renderer::SharedGpuAssets;
 use crate::sims::registry::registry_entry;
 use crate::sims::{SimId, SimTheme, Simulation};
 use crate::ui::theme::{
-    INST_BG_ELEVATED, apply_dark_widget_visuals, display_family, draw_close_icon,
+    INST_BG_ELEVATED, apply_dark_widget_visuals, display_family, draw_close_icon, math_layout_job,
     paint_glass_panel, paint_top_accent_rule, semibold_family, tracked_job,
 };
 use crate::ui::{HudAction, HudState};
@@ -36,7 +36,7 @@ fn sim_signature_title(id: SimId) -> &'static str {
         SimId::Blackhole => "Kerr Horizon & Cinema Still",
         SimId::Wormhole => "Dual-Universe Throat Traversal",
         SimId::BinaryBh => "2.5PN Inspiral & Double Lensing",
-        SimId::WarpDrive => "External Chase <-> Inside Bridge",
+        SimId::WarpDrive => "External Chase ↔ Inside Bridge",
         SimId::Supernova => "Core-Collapse Detonation Sweep",
         SimId::Pulsar => "Kerr-Schild Neutron Star & Dipole",
         SimId::Starflight => "Relativistic Viewport & Aberration",
@@ -52,13 +52,13 @@ fn sim_camera_bindings(id: SimId) -> &'static [(&'static str, &'static str)] {
             ("Scroll / W S", "Step proper coordinate l"),
             ("Shift-Drag", "Look locally"),
             ("Right-Drag / Q E", "Camera roll"),
-            ("T", "Traverse throat (Univ A <-> B)"),
+            ("T", "Traverse throat (Univ A ↔ B)"),
             ("Double-Click / R", "Reset camera"),
         ],
         SimId::WarpDrive => &[
             ("Drag", "Orbit bubble / Look from Bridge"),
             ("Scroll / W S", "Zoom / Bridge FOV"),
-            ("T", "Toggle Chase <-> Inside Bridge"),
+            ("T", "Toggle Chase ↔ Inside Bridge"),
             ("Right-Drag / Q E", "Camera roll"),
             ("Shift-Drag", "Local look"),
             ("Double-Click / R", "Reset camera"),
@@ -74,7 +74,7 @@ fn sim_camera_bindings(id: SimId) -> &'static [(&'static str, &'static str)] {
         SimId::Starflight => &[
             ("Drag", "Look around relativistic sky"),
             ("Scroll / W S", "Optical FOV zoom"),
-            ("T", "Flip Forward <-> Aft viewport"),
+            ("T", "Flip Forward ↔ Aft viewport"),
             ("Right-Drag / Q E", "Camera roll"),
             ("A / D / Arrows", "Smooth pan"),
             ("Double-Click / R", "Reset camera"),
@@ -82,7 +82,7 @@ fn sim_camera_bindings(id: SimId) -> &'static [(&'static str, &'static str)] {
         SimId::LensCluster => &[
             ("Drag", "Orbit view (or drag source)"),
             ("Shift-Drag", "Drag background galaxy directly"),
-            ("T", "Toggle Drag Source <-> Orbit View"),
+            ("T", "Toggle Drag Source ↔ Orbit View"),
             ("Scroll / W S", "Optical zoom"),
             ("Right-Drag / Q E", "Roll camera"),
             ("Double-Click / R", "Reset camera"),
@@ -100,12 +100,12 @@ fn sim_camera_bindings(id: SimId) -> &'static [(&'static str, &'static str)] {
 
 const UNIVERSAL_SHORTCUTS: &[(&str, &str)] = &[
     ("1 - 6", "Load physics preset"),
-    ("Space", "Pause & 128x Cinema Still"),
+    ("Space", "Pause & 128× Cinema Still"),
     ("O", "Toggle auto-orbit / cruise"),
     ("C", "Open / close Controls drawer"),
     ("I", "Interactive Physics Tour ([ / ])"),
     ("V", "Cinema PNG Sequence Recorder"),
-    ("Shift+P", "Cinema Capture (128x rgba32float PNG)"),
+    ("Shift+P", "Cinema Capture (128× rgba32float PNG)"),
     ("G", "Live GPU Pass Profiler overlay"),
     ("P", "Save PNG screenshot"),
     ("R", "Reset camera to preset"),
@@ -115,16 +115,16 @@ const UNIVERSAL_SHORTCUTS: &[(&str, &str)] = &[
 
 const OBSERVATORY_TIPS: &[(&str, &str)] = &[
     (
-        "128x Cinema Still & PNG Capture",
+        "128× Cinema Still & PNG Capture",
         "Press Space to freeze simulation motion and accumulate up to 128 jittered samples in lossless rgba32float precision, or press Shift+P for one-click Cinema Capture PNG export (P saves an instant PNG).",
     ),
     (
         "Quality Profiles & Performance",
-        "Open Controls (C) -> Display & Performance for Eco / Balanced / Ultra profiles, DPR Cap (1.0x-2.0x), 0.75x drag scaling, or press G for the live GPU Pass Profiler.",
+        "Open Controls (C) → Display & Performance for Eco / Balanced / Ultra profiles, DPR Cap (1.0×–2.0×), 0.75× drag scaling, or press G for the live GPU Pass Profiler.",
     ),
     (
         "Cinema PNG Sequence Recorder",
-        "Press V (or open Controls -> Cinema Recorder) to capture deterministic 24/30/60 fps turntable or evolution PNG sequences.",
+        "Press V (or open Controls → Cinema Recorder) to capture deterministic 24/30/60 fps turntable or evolution PNG sequences.",
     ),
     (
         "Navigation & Cross-Sim Switcher",
@@ -287,12 +287,12 @@ pub(crate) fn draw_help_modal(
                                             theme.text_muted,
                                             0.1,
                                         ));
-                                        ui.label(
-                                            egui::RichText::new(entry.equation)
-                                                .size(11.2)
-                                                .monospace()
-                                                .color(theme.accent_bright),
-                                        );
+                                        ui.label(math_layout_job(
+                                            entry.equation,
+                                            FontId::monospace(11.2),
+                                            theme.accent_bright,
+                                            0.0,
+                                        ));
                                     });
                                 });
                         });
@@ -495,12 +495,13 @@ pub(crate) fn draw_help_modal(
                                                         theme.text_muted,
                                                         0.1,
                                                     ));
-                                                    let vg = ui.painter().layout_job(tracked_job(
-                                                        val,
-                                                        FontId::new(11.8, semibold_family()),
-                                                        theme.text_primary,
-                                                        0.05,
-                                                    ));
+                                                    let vg =
+                                                        ui.painter().layout_job(math_layout_job(
+                                                            val,
+                                                            FontId::new(11.8, semibold_family()),
+                                                            theme.text_primary,
+                                                            0.05,
+                                                        ));
                                                     ui.painter().galley(
                                                         Pos2::new(
                                                             s_rect.left() + 10.0,

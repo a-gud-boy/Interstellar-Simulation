@@ -50,7 +50,9 @@ jobs:
         run: node scripts/sync-wgsl.mjs --check
 
       - name: Verify desktop packaging manifests
-        run: node scripts/render-packaging.mjs --check
+        run: |
+          node scripts/render-packaging.mjs --check
+          node scripts/generate-flatpak-cargo-sources.mjs --check
 
       - name: Check Service Worker syntax
         run: node --check sw.js
@@ -84,5 +86,10 @@ jobs:
       - name: Run Clippy lints
         run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
 
-      - name: Run desktop physics parity & WGSL shader validation
-        run: cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation -- --test-threads=1
+      - name: Run desktop lib, physics parity & WGSL shader validation
+        run: cargo test --manifest-path desktop/Cargo.toml --lib --test physics_parity --test shader_validation -- --test-threads=1
+
+      - name: Run headless GPU render & responsive HUD dock check (Lavapipe)
+        env:
+          WGPU_BACKEND: vulkan
+        run: cargo test --manifest-path desktop/Cargo.toml --test headless_render -- --test-threads=1

@@ -141,7 +141,7 @@ fn evalGeodesicRHS(pos: vec3f, p: vec3f, pt: f32, a: f32, a2: f32, lensing: f32)
   let f = evalKSFields(pos, a, a2, lensing);
   res.f = f;
 
-  let L = -pt + dot(f.l, p);
+  let L = pt + dot(f.l, p);
   let twoHL = 2.0 * f.H * L;
   res.dpos = p - twoHL * f.l;
 
@@ -201,7 +201,7 @@ fn computeFrequencyShift(
   let ut = inverseSqrt(denom);
   let kDotU = pt + dot(rayP, vel3);
   let kDotUObs = ut * kDotU;
-  return clamp(-1.0 / min(kDotUObs, -0.05), 0.14, 3.2);
+  return clamp(1.0 / max(kDotUObs, 0.05), 0.14, 3.2);
 }
 
 // Evaluates precessing elliptical fallback stream, unbound escaping tail,
@@ -299,7 +299,7 @@ fn evalTidalDebris(
       let voxVel = textureSampleLevel(uDebrisVel, sDebrisClamp, uvwDebris, 0.0);
       let sTime = t * 0.55;
       let phi = atan2(q.z, q.x);
-      let fUv = vec3f(phi * 0.55 - sTime * 0.45, log2(max(rHoriz, 0.8)) * 0.42, q.y * 0.55);
+      let fUv = vec3f(phi * 0.55 + sTime * 0.45, log2(max(rHoriz, 0.8)) * 0.42, q.y * 0.55);
       let n0 = textureSampleLevel(uVolumeNoise, sVolume, fUv, 0.0);
       var filament = mix(0.62, 1.48, n0.g * 0.65 + n0.r * 0.35);
       if (!lowDetail) {
@@ -314,7 +314,7 @@ fn evalTidalDebris(
         velWorld *= sqrt(0.52 / v2);
       } else if (v2 < 1e-5) {
         let speedFallback = clamp(inverseSqrt(max(rKerr, 1.35)), 0.05, 0.62);
-        velWorld = rotateTiltX(normalize(vec3f(-q.z, 0.0, q.x)), tilt) * speedFallback;
+        velWorld = rotateTiltX(normalize(vec3f(q.z, 0.0, -q.x)), tilt) * speedFallback;
       }
 
       let g = computeFrequencyShift(pos, velWorld, rayP, pt, a, a2, lensing);
@@ -390,7 +390,7 @@ fn evalCircularDisk(
   let t = u.resolution_time_frame.z * max(u.visualParams.x, 0.05);
   let omega = inverseSqrt(max(rKerr * rKerr * rKerr, 0.8)) * 0.85;
   let phi = atan2(pos.z, pos.x);
-  let advPhase = phi - omega * t * 3.8;
+  let advPhase = phi + omega * t * 3.8;
   let uvN = vec3f(cos(advPhase) * 0.32 + rKerr * 0.11, pos.y * 0.55, sin(advPhase) * 0.32 - t * 0.14);
   let nMain = textureSampleLevel(uVolumeNoise, sVolume, uvN, 0.0);
   var structFac = mix(0.45, 1.45, nMain.g * 0.6 + nMain.r * 0.4);
@@ -401,7 +401,7 @@ fn evalCircularDisk(
 
   let rho = max(sqrt(pos.x * pos.x + pos.z * pos.z), 0.1);
   let kepSpeed = clamp(inverseSqrt(max(rKerr - 0.65 * a, 1.15)), 0.06, 0.72);
-  let velWorld = vec3f(-pos.z / rho, 0.0, pos.x / rho) * kepSpeed;
+  let velWorld = vec3f(pos.z / rho, 0.0, -pos.x / rho) * kepSpeed;
   let g = computeFrequencyShift(pos, velWorld, rayP, pt, a, a2, lensing);
   let rel = clamp(u.camPos_relMode.w, 0.0, 1.0);
   let gEff = mix(mix(1.0, g, 0.28), g, rel);
@@ -546,6 +546,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let aspect = res.x / res.y;
   let tanHalfFov = u.kerrConsts.w;
   let localRay = normalize(vec3f(ndc.x * aspect * tanHalfFov, ndc.y * tanHalfFov, 1.0));
+  let initWorldDir = normalize(
+    localRay.x * u.camRight_lensing.xyz +
+    localRay.y * u.camUp_tdePhase.xyz +
+    localRay.z * u.camFwd_beta.xyz
+  );
 
   let a = clamp(u.jitter_fov_spin.w, 0.0, 0.998);
   let a2 = a * a;
@@ -589,7 +594,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var rayDist : f32 = 0.0;
   var captured = false;
   var escaped = false;
-  var finalVel = localRay;
+  var finalVel = initWorldDir;
   var probeMinR : f32 = 1e6;
   var probeBestPos : vec3f = pos;
   var probeBestTau : f32 = 0.0;
@@ -716,7 +721,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   let escFlag = select(0.0, 1.0, escaped && !captured && transmittance > 0.008);
   let edgeMask = fwidth(escFlag);
-  let safeSkyDir = select(localRay, normalize(finalVel), dot(finalVel, finalVel) > 1e-10);
+  let safeSkyDir = select(initWorldDir, normalize(finalVel), dot(finalVel, finalVel) > 1e-10);
   let skyColor = sampleSkyBackground(safeSkyDir, escFlag > 0.5, edgeMask);
 
   if (escFlag > 0.5) {
@@ -736,7 +741,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     );
     let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
     let localTemp = clamp(u.skyParams.w * pow(max(probePeakExt, 0.05), 0.25), 1200.0, 45000.0);
-    let deflDeg = degrees(acos(clamp(dot(normalize(localRay), safeSkyDir), -1.0, 1.0)));
+    let deflDeg = degrees(acos(clamp(dot(initWorldDir, safeSkyDir), -1.0, 1.0)));
     uProbeOut.metrics0 = vec4f(gApprox, select(0.0, localTemp, probeBestTau > 0.015), probePeakExt, probeBestTau);
     uProbeOut.metrics1 = vec4f(rSafeMin, deflDeg, rPlus, flux);
     uProbeOut.world_hit = vec4f(probeBestPos, hitCode);

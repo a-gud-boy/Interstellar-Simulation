@@ -106,13 +106,13 @@ console.log('=== 1. Stellar Mass-Radius, Kerr Radii & Tidal Disruption Telemetry
 console.log('\n=== 2. Hills Mass Limit & Horizon Capture Transition ===');
 {
   const disrupted = computeTdeTelemetry({ bhMassM6: 1.8, starMassSolar: 1.0, beta: 1.5, spin: 0.0 });
-  const hillsSchw = computeTdeTelemetry({ bhMassM6: 135.0, starMassSolar: 1.0, beta: 1.0, spin: 0.0 });
+  const hillsEdge = computeTdeTelemetry({ bhMassM6: 45.0, starMassSolar: 1.0, beta: 1.0, spin: 0.0 });
   assert(
     approx(disrupted.hillsMassM6, TDE_CONSTANTS.HILLS_COEFF_M6, 1e-3) &&
       disrupted.swallowedDirect === false &&
-      hillsSchw.swallowedDirect === true,
-    'Hills direct-capture criterion toggles cleanly across M_Hills ≈ 1.1e8 M_sun for solar star',
-    `disrupted(1.8e6) swallowed=${disrupted.swallowedDirect}, schw(135e6) swallowed=${hillsSchw.swallowedDirect}`
+      hillsEdge.swallowedDirect === true,
+    'Hills direct-capture criterion toggles cleanly across M_Hills ≈ 4.04e7 M_sun (IBCO) for solar star',
+    `disrupted(1.8e6) swallowed=${disrupted.swallowedDirect}, edge(45e6) swallowed=${hillsEdge.swallowedDirect}, hills=${disrupted.hillsMassM6.toFixed(2)}`
   );
 }
 

@@ -265,6 +265,73 @@ export function evalMetric(pos, state = {}, frameBlend = 0.0) {
     };
   }
 
+  if (metricType === 3) {
+    // Twin Asymmetric Multi-Bubble (central FD matching warp_metric_bake.wgsl)
+    const TWIN_FAR = 0.62 + 0.56 - 0.18 * 0.62 * 0.56;
+    const evalTwinBeta = (px, py, pz) => {
+      const dBow = Math.hypot((px - 0.18 * R) * 1.15, (py - 0.05 * R) * 1.15, (pz - 0.56 * R) * 0.92);
+      const dStern = Math.hypot((px + 0.14 * R) * 0.92, (py + 0.04 * R) * 0.92, (pz + 0.66 * R) * 1.08);
+      const shBow = evalShape(dBow, 0.68 * R, sigma * 1.15);
+      const shStern = evalShape(dStern, 0.78 * R, sigma * 0.95);
+      const wBow = 0.62 * (1.0 - shBow.f);
+      const wStern = 0.56 * (1.0 - shStern.f);
+      const combined = clamp(wBow + wStern - 0.18 * wBow * wStern, 0.0, 1.15);
+      const invDB = 1.0 / Math.max(dBow, 0.12 * R);
+      const invDS = 1.0 / Math.max(dStern, 0.12 * R);
+      const divBow = -0.24 * vs * shBow.df * invDB;
+      const divStern = 0.18 * vs * shStern.df * invDS;
+      const azMix = 0.06 * vs * (shBow.df - shStern.df);
+      return [
+        (divBow + divStern) * px - azMix * py,
+        (divBow + divStern) * py + azMix * px,
+        vs * (combined / TWIN_FAR - 1.0) + blend * vs,
+        combined,
+      ];
+    };
+    const [bx, by, bz] = evalTwinBeta(x, y, z);
+    const h = Math.max(0.015 * R, 0.012);
+    const inv2h = 0.5 / h;
+    const xp = evalTwinBeta(x + h, y, z);
+    const xm = evalTwinBeta(x - h, y, z);
+    const yp = evalTwinBeta(x, y + h, z);
+    const ym = evalTwinBeta(x, y - h, z);
+    const zp = evalTwinBeta(x, y, z + h);
+    const zm = evalTwinBeta(x, y, z - h);
+
+    const J00 = (xp[0] - xm[0]) * inv2h;
+    const J10 = (xp[1] - xm[1]) * inv2h;
+    const J20 = (xp[2] - xm[2]) * inv2h;
+    const J01 = (yp[0] - ym[0]) * inv2h;
+    const J11 = (yp[1] - ym[1]) * inv2h;
+    const J21 = (yp[2] - ym[2]) * inv2h;
+    const J02 = (zp[0] - zm[0]) * inv2h;
+    const J12 = (zp[1] - zm[1]) * inv2h;
+    const J22 = (zp[2] - zm[2]) * inv2h;
+
+    const K = J00 + J11 + J22;
+    const theta = -K;
+    const K01 = 0.5 * (J01 + J10);
+    const K02 = 0.5 * (J02 + J20);
+    const K12 = 0.5 * (J12 + J21);
+    const kSqSum =
+      J00 * J00 + J11 * J11 + J22 * J22 + 2.0 * (K01 * K01 + K02 * K02 + K12 * K12);
+    const t00 = (K * K - kSqSum) * INV_16_PI;
+    const r = Math.hypot(x, y, z);
+    const shApprox = evalShape(r, R, sigma);
+    return {
+      beta: [bx, by, bz],
+      J: [
+        [J00, J01, J02],
+        [J10, J11, J12],
+        [J20, J21, J22],
+      ],
+      theta,
+      t00,
+      f: shApprox.f,
+      df: shApprox.df,
+    };
+  }
+
   // metricType === 0: Alcubierre Warp Drive Metric
   const r = Math.hypot(x, y, z);
   const shape = evalShape(r, R, sigma);

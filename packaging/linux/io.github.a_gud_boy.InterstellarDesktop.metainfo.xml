@@ -24,9 +24,9 @@
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="0.1.5-beta.2" date="2026-12-07">
+    <release version="0.1.5-beta.3" date="2026-12-08">
       <description>
-        <p>Live WebGPU visual, performance, and HUD polish release across web and native Rust desktop: rebalanced TDE Self-Intersection exposure &amp; bloom, deepened Liquid Glass dock readability, responsive Controls/Tour mutual exclusion, 2.5x–3x faster Gargantua Black Hole real-time rendering via silhouette-focused adaptive photon-ring supersampling, jittered Alcubierre 2.5c warp volume raymarching, fixed Binary Black Hole orbital v/c telemetry, clean math typography, and serialized Windows/Vulkan headless GPU validation.</p>
+        <p>Full WebGPU and Native Rust desktop parity, verification, and modular architecture release: cross-engine physics and visual parity fixes across all nine relativistic simulators (44.7–50.8 dB PSNR / 0.988–0.998 SSIM), live 59-metric and 54-preset JS-to-Rust physics oracle, Linux AppImage/Flatpak sandbox icon guards and offline Flatpak cargo sources (354 crates), Windows DXC bundling, shared BaseWebGPURenderer and modularized CSS/SimAppShell/Rust subsystems.</p>
       </description>
     </release>
   </releases>

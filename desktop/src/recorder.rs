@@ -152,7 +152,16 @@ impl CinemaRecorder {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        (self.output_dir, self.frame_index)
+        (self.output_dir.clone(), self.frame_index)
+    }
+}
+
+impl Drop for CinemaRecorder {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 

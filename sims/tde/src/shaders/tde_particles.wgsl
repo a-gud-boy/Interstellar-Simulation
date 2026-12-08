@@ -78,11 +78,11 @@ fn seedParticle(idx: u32, seedJitter: f32) -> TdeParticle {
   let precessApprox = clamp(0.32 + 0.0115 * clamp((180.0 / PI) * ((6.0 * PI) / rPeriEff) * (1.0 - (4.0 * spin) / (3.0 * sqrt(rPeriEff))), 8.0, 170.0), 0.35, 2.25);
 
   if (u0 < 0.62) {
-    // 62% Bound returning elliptical debris stream wrapping past pericenter and self-intersecting
+    // 62% Bound returning elliptical debris stream wrapping past pericenter and self-intersecting (prograde around +Y)
     flavor = 0.0;
     let isSecondWrap = (u0 > 0.32) && (phase > 0.16);
-    let phi = mix(-2.65, 2.85, u1) + select(0.0, precessApprox, isSecondWrap);
-    let phiOrb = phi - select(0.0, precessApprox, isSecondWrap);
+    let phiOrb = mix(2.65, -2.85, u1);
+    let phi = phiOrb - select(0.0, precessApprox, isSecondWrap);
     let denom = max(1.0 + ecc * cos(phiOrb), 0.18);
     let rOrb = clamp(semiL / denom, rPlus * 1.18, 32.0);
 
@@ -91,11 +91,12 @@ fn seedParticle(idx: u32, seedJitter: f32) -> TdeParticle {
     let cPhi = cos(phi);
     let sPhi = sin(phi);
     let radialDir = vec3f(cPhi, 0.0, sPhi);
-    let tangDir = vec3f(-sPhi, 0.0, cPhi);
+    let tangDir = vec3f(sPhi, 0.0, -cPhi);
 
-    // Vis-viva Kerr orbital velocity along precessing ellipse: e_r * (e sin f) + e_phi * (1 + e cos f)
+    // Vis-viva Kerr orbital velocity along precessing prograde ellipse (decreasing phiOrb):
+    // v_r = -v_phi * e sin(phiOrb) / (1 + e cos(phiOrb))
     let vUnit = sqrt(1.0 / max(semiL * 0.85, 0.6));
-    let vOrbRaw = vUnit * (ecc * sin(phiOrb) * radialDir + (1.0 + ecc * cos(phiOrb)) * tangDir);
+    let vOrbRaw = vUnit * (-ecc * sin(phiOrb) * radialDir + (1.0 + ecc * cos(phiOrb)) * tangDir);
     let speed = clamp(length(vOrbRaw), 0.04, 0.66);
     velLocal = (vOrbRaw / max(length(vOrbRaw), 1e-5)) * speed;
 
@@ -103,25 +104,25 @@ fn seedParticle(idx: u32, seedJitter: f32) -> TdeParticle {
 
     // Phase growth mask so early TDE fills incoming core->pericenter first, later TDE completes loop
     let arcGrowth = select(
-      smoothstep(-0.35, 0.45, phi + 2.8),
+      smoothstep(-0.35, 0.45, 2.8 - phi),
       smoothstep(0.16, 0.42, phase),
       isSecondWrap
     );
     mass = mix(0.65, 1.35, u4) * arcGrowth;
     let prox = clamp(rpVis / max(rOrb, rpVis * 0.7), 0.25, 1.85);
     tempK = u.shock_pos_temp.w * (0.68 + 0.56 * prox);
-    shockHeat = select(0.0, 0.22 * smoothstep(0.25, 0.70, phase), isSecondWrap && abs(phiOrb - 2.2) < 0.75);
+    shockHeat = select(0.0, 0.22 * smoothstep(0.25, 0.70, phase), isSecondWrap && abs(phiOrb + 2.2) < 0.75);
   } else if (u0 < 0.88) {
-    // 26% Unbound hyperbolic escaping tail ejected outward after pericenter passage
+    // 26% Unbound hyperbolic escaping tail ejected outward after pericenter passage (prograde)
     flavor = 1.0;
     let phiTail = mix(-0.18, 2.15, pow(u1, 0.82));
     let denomT = max(1.0 + 1.18 * ecc * cos(phiTail * 0.68), 0.14);
     let rOrb = clamp((rpVis * 1.12 * (1.0 + ecc)) / denomT, rpVis * 0.98, 33.0);
-    let phiWorld = phiTail - 1.92;
+    let phiWorld = 1.92 - phiTail;
     let cPhi = cos(phiWorld);
     let sPhi = sin(phiWorld);
     let radialDir = vec3f(cPhi, 0.0, sPhi);
-    let tangDir = vec3f(-sPhi, 0.0, cPhi);
+    let tangDir = vec3f(sPhi, 0.0, -cPhi);
 
     let vMag = clamp(sqrt(1.65 / max(rOrb, 1.5)), 0.05, 0.62);
     velLocal = normalize(tangDir * 0.78 + radialDir * 0.62) * vMag;
@@ -150,7 +151,7 @@ fn seedParticle(idx: u32, seedJitter: f32) -> TdeParticle {
 
     let rCore = max(length(coreLocal), rPlus * 1.4);
     let vCore = clamp(sqrt(1.0 / rCore), 0.05, 0.60);
-    let tanCore = normalize(vec3f(-coreLocal.z, 0.0, coreLocal.x) + dirBh * 0.35);
+    let tanCore = normalize(vec3f(coreLocal.z, 0.0, -coreLocal.x) + dirBh * 0.35);
     velLocal = tanCore * vCore;
 
     let coreFade = 1.0 - smoothstep(0.45, 0.92, phase);
@@ -172,7 +173,7 @@ fn evalKerrParticleAccel(pos: vec3f, vel: vec3f, spin: f32, rPlus: f32) -> vec3f
   let r = sqrt(max(r2, 1e-6));
   let rEff = max(r - 0.72 * rPlus, 0.45);
   let invR = 1.0 / r;
-  let invR2 = 1.0 / max(r * rEff * rEff, 0.20);
+  let invR2 = 1.0 / max(rEff * rEff, 0.20);
 
   // Radial effective Kerr-PW attraction (drives strong relativistic apsidal precession!)
   var acc = -(pos * invR) * invR2;

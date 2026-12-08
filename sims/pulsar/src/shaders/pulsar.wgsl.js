@@ -807,8 +807,12 @@ fn evalPulsarVolume(
   }
 
   // 4C. Chandra/Hubble-Faithful PWN Equatorial Termination Shock Ring & Outward Synchrotron Wisps
-  if (segNeedsPwn && r > 2.55 && r < 8.8 && abs(pos.y) < 1.32) {
-    let hRing = 0.12 + 0.03 * r;
+  let rTs = max(vc.rLightCylVis, 3.0) * 1.18;
+  let pwnHalfXZ = max(uMagMeta.y, max(9.5, rTs * 2.08));
+  let pwnOuter = pwnHalfXZ * 0.94;
+  let rPwnIn = rTs * 0.78;
+  if (segNeedsPwn && r > rPwnIn && r < pwnOuter && abs(pos.y) < 1.32) {
+    let hRing = 0.12 + 0.022 * r;
     let absY = abs(pos.y);
     if (absY < hRing * 3.4) {
       let yT = absY / max(hRing, 1e-4);
@@ -816,10 +820,11 @@ fn evalPulsarVolume(
       let dr = (yT - 0.62) / 0.30;
       let doubleRing = 0.62 + 0.58 * exp(-min(dr * dr, 40.0));
 
-      let radEnv = smoothstep(2.55, 3.15, r)
-                 * (1.0 - smoothstep(6.0, 8.8, r))
-                 / (1.0 + 0.055 * r * r);
-      let tsDist = (r - 3.25) / 0.20;
+      let rNormTs = r * (3.25 / rTs);
+      let radEnv = smoothstep(rPwnIn, rTs * 0.97, r)
+                 * (1.0 - smoothstep(pwnOuter * 0.68, pwnOuter, r))
+                 / (1.0 + 0.055 * rNormTs * rNormTs);
+      let tsDist = (r - rTs) / max(0.06 * rTs, 0.20);
       let termShock = exp(-min(tsDist * tsDist, 40.0)) * 2.4;
 
       let rhoXZ2 = pos.x * pos.x + pos.z * pos.z;
@@ -1049,8 +1054,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let hasJet  = (jetAmp > 0.001);
 
   var volBoundR : f32 = 1.01;
+  let pwnOuterBound = max(uMagMeta.y, max(9.5, rLightCylVis * 2.45)) * 0.94;
   if (hasMag)  { volBoundR = max(volBoundR, rMagOuter); }
-  if (hasPwn)  { volBoundR = max(volBoundR, 8.8); }
+  if (hasPwn)  { volBoundR = max(volBoundR, pwnOuterBound); }
   if (hasBeam) { volBoundR = max(volBoundR, 18.0); }
   if (hasJet)  { volBoundR = max(volBoundR, 18.1); }
 
@@ -1420,16 +1426,23 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       hitCode = 1.0;
       pOutPos = hitPos;
       outRHit = length(hitPos);
-      let gSurf = sqrt(max(1.0 - 2.0 * M / max(outRHit, 0.5), 0.1));
-      outMetric0 = gSurf;
+      let fHit = evalKSFields(hitPos, M, a, a2, lensing);
+      outMetric0 = computeCrustFrequencyShift(hitPos, fHit, hitP, pt, a, a2, betaEq);
       outTempK = crustTempK;
     } else if (probeMagWeight >= probeBeamPwnWeight && probeMagWeight > 0.01) {
       hitCode = 2.0;
       pOutPos = probeVolPos / max(probeMagWeight + probeBeamPwnWeight, 1e-5);
       let rAvg = length(pOutPos);
       outRHit = rAvg;
-      let sin2T = max((pOutPos.x * pOutPos.x + pOutPos.z * pOutPos.z) / max(rAvg * rAvg, 1e-4), 1e-3);
-      outMetric1 = rAvg / sin2T; // Dipole L shell
+      let deltaPhiP = -max(rAvg - 1.0, 0.0) * vc.retardFactor;
+      let phaseRetP = vc.spinPhase + deltaPhiP;
+      let cRetP = cos(phaseRetP);
+      let sRetP = sin(phaseRetP);
+      let pRotP = vec3f(cRetP * pOutPos.x - sRetP * pOutPos.z, pOutPos.y, sRetP * pOutPos.x + cRetP * pOutPos.z);
+      let xMP = pRotP.x * vc.cosObl - pRotP.y * vc.sinObl;
+      let yMP = -pRotP.z;
+      let sin2T = max((xMP * xMP + yMP * yMP) / max(rAvg * rAvg, 1e-4), 1e-3);
+      outMetric1 = rAvg / sin2T; // Retarded oblique dipole L shell
       outTempK = polarCapTempK * 0.22;
     } else if (probeBeamPwnWeight > 0.01) {
       hitCode = 3.0;

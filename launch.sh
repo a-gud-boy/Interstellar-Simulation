@@ -245,7 +245,26 @@ else
 fi
 
 echo "Serving ${SCRIPT_DIR} (${SIM_LABEL} · WebGPU) at ${URL} (PID ${SERVER_PID})"
-echo "Launching ${BROWSER} on NVIDIA GPU (press Ctrl-C or close the browser window to stop)..."
+
+GPU_ENV=()
+GPU_DESC="default system GPU"
+if [[ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]] && command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+  GPU_DESC="NVIDIA GPU (PRIME/Vulkan offload)"
+  GPU_ENV+=(
+    "__NV_PRIME_RENDER_OFFLOAD=${__NV_PRIME_RENDER_OFFLOAD:-1}"
+    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER=${__NV_PRIME_RENDER_OFFLOAD_PROVIDER:-NVIDIA-G0}"
+    "__GLX_VENDOR_LIBRARY_NAME=${__GLX_VENDOR_LIBRARY_NAME:-nvidia}"
+    "__VK_LAYER_NV_optimus=${__VK_LAYER_NV_optimus:-NVIDIA_only}"
+    "VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/nvidia_icd.json}"
+  )
+  if [[ "${MODE}" == "firefox" ]] && [[ -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]]; then
+    GPU_ENV+=("__EGL_VENDOR_LIBRARY_FILENAMES=${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}")
+  fi
+elif [[ -n "${VK_ICD_FILENAMES:-}" ]]; then
+  GPU_ENV+=("VK_ICD_FILENAMES=${VK_ICD_FILENAMES}")
+fi
+
+echo "Launching ${BROWSER} on ${GPU_DESC} (press Ctrl-C or close the browser window to stop)..."
 
 if [[ "${MODE}" == "firefox" ]]; then
   # Enable WebGPU + readback workaround on NVIDIA Wayland (Mozilla Bug 1927839)
@@ -255,13 +274,7 @@ user_pref("gfx.webgpu.ignore-blocklist", true);
 // Avoid Wayland DMABUF zero-copy swapchain hangs on Linux NVIDIA (Mozilla Bug 1927839)
 user_pref("dom.webgpu.allow-present-without-readback", false);
 EOF
-  __NV_PRIME_RENDER_OFFLOAD=1 \
-  __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 \
-  __GLX_VENDOR_LIBRARY_NAME=nvidia \
-  __VK_LAYER_NV_optimus=NVIDIA_only \
-  __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
-  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-  "${BROWSER}" \
+  env "${GPU_ENV[@]}" "${BROWSER}" \
     --no-remote \
     --profile "${PROFILE_DIR}" \
     "${URL}" "${EXTRA_ARGS[@]}"
@@ -272,14 +285,8 @@ else
 {"browser":{"theme":{"color_scheme":2,"color_scheme2":2}},"extensions":{"theme":{"id":"","system_theme":0}}}
 EOF
 
-  # Enable hardware WebGPU (Vulkan) on NVIDIA GPU
-  GTK_THEME=Adwaita:dark \
-  __NV_PRIME_RENDER_OFFLOAD=1 \
-  __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 \
-  __GLX_VENDOR_LIBRARY_NAME=nvidia \
-  __VK_LAYER_NV_optimus=NVIDIA_only \
-  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-  "${BROWSER}" \
+  # Enable hardware WebGPU (Vulkan) on detected GPU (or system default Mesa Vulkan)
+  env "GTK_THEME=${GTK_THEME:-Adwaita:dark}" "${GPU_ENV[@]}" "${BROWSER}" \
     --ozone-platform=x11 \
     --enable-unsafe-webgpu \
     --enable-features=Vulkan,WebUIDarkMode \

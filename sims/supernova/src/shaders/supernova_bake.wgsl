@@ -68,10 +68,18 @@ fn evalBakeExtinctionAndTemp(
   if (dustAgeScale > 1e-5 && dustSurvive > 1e-4) {
     let dustBand = smoothstep(0.74, 0.96, uWarp) * (1.0 - smoothstep(1.16, 1.38, uWarp));
     if (dustBand > 1e-4) {
-      let n2 = textureSampleLevel(uVolumeNoise, sVolume, pTap * 0.54 - rHat * (adv * 0.75), 0.0);
-      let pillar = smoothstep(0.50, 0.84, (1.0 - n2.b) * 0.56 + n1.r * 0.44);
-      let bokKnot = smoothstep(0.58, 0.90, (1.0 - n2.b) * 0.66 + (1.0 - n1.b) * 0.34) * bokDensity;
-      dustExt = (0.90 * pillar + 2.85 * bokKnot) * dustBand * dustAgeScale * dustSurvive;
+      let qRadial = rHat * (1.75 + 0.90 * log(1.0 + 2.4 * u) - adv * 0.95)
+                  + (n1.rgb - vec3f(0.5)) * (0.42 * rtTurb);
+      let qWeb = pTap * 0.54 + (n1.rgb - vec3f(0.5)) * (0.32 * rtTurb) - rHat * (adv * 0.75);
+      let qRT = mix(qWeb, qRadial * 0.58, 0.35 * smoothstep(0.08, 0.38, u));
+      let n2 = textureSampleLevel(uVolumeNoise, sVolume, qRT, 0.0);
+      let qMicro = pTap * 1.28 - rHat * (adv * 1.15) + (n2.rgb - vec3f(0.5)) * 0.28;
+      let n3 = textureSampleLevel(uVolumeNoise, sVolume, qMicro, 0.0);
+
+      let pillar = smoothstep(0.50, 0.82, (1.0 - n2.b) * 0.56 + n1.r * 0.44)
+                 * smoothstep(0.32, 0.80, 1.0 - n3.b);
+      let bokKnot = smoothstep(0.56, 0.87, (1.0 - n2.b) * 0.66 + (1.0 - n1.b) * 0.34) * bokDensity;
+      dustExt = (1.02 * pillar + 3.25 * bokKnot) * dustBand * dustAgeScale * dustSurvive;
     }
   }
 

@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startStaticServer } from '../shared/testing/staticServer.mjs';
 import { sleep, launchChromeCDP } from '../shared/testing/chromeCdp.mjs';
 import { SIMULATORS, resolveSimByAlias } from '../shared/simRegistry.js';
+import { resolveFreshDesktopBinary } from './capture-previews.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -278,12 +279,12 @@ export function computeParityMetrics(rgbaA, rgbaB, width, height) {
 
 function parseCliArgs(argv) {
   const out = {
-    sims: ['blackhole', 'lens-cluster', 'tde'],
+    sims: SIMULATORS.map((s) => s.id),
     width: 960,
     height: 540,
     outDir: null,
-    psnrMin: 22.0,
-    ssimMin: 0.85,
+    psnrMin: 30.0,
+    ssimMin: 0.96,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -294,8 +295,8 @@ function parseCliArgs(argv) {
     } else if (a === '--width' && argv[i + 1]) out.width = Number(argv[++i]) || 960;
     else if (a === '--height' && argv[i + 1]) out.height = Number(argv[++i]) || 540;
     else if (a === '--out' && argv[i + 1]) out.outDir = path.resolve(argv[++i]);
-    else if (a === '--psnr-min' && argv[i + 1]) out.psnrMin = Number(argv[++i]) || 22.0;
-    else if (a === '--ssim-min' && argv[i + 1]) out.ssimMin = Number(argv[++i]) || 0.85;
+    else if (a === '--psnr-min' && argv[i + 1]) out.psnrMin = Number(argv[++i]) || 30.0;
+    else if (a === '--ssim-min' && argv[i + 1]) out.ssimMin = Number(argv[++i]) || 0.96;
   }
   return out;
 }
@@ -316,6 +317,7 @@ async function captureWebGPUPng(cdp, port, simMeta, outPath) {
       d.allShadersCompiled === true &&
       d.skyMapLoaded === true &&
       d.volumeBaked === true &&
+      (d.catalogLoaded ?? true) === true &&
       (d.samples || 0) >= 1
     ) {
       break;
@@ -327,8 +329,13 @@ async function captureWebGPUPng(cdp, port, simMeta, outPath) {
     expression: `(async () => {
       const api = window.${simMeta.debugHandle};
       const firstId = api.presets?.[0]?.id;
-      if (firstId) api.selectPreset(firstId, true);
       api.setState({ paused: true, autoOrbit: false });
+      if (firstId) api.selectPreset(firstId, { instant: true });
+      const patch = { paused: true, autoOrbit: false };
+      const cur = api.getState?.() || {};
+      if (typeof cur.spinPhase === 'number') patch.spinPhase = 0;
+      if (typeof cur.flightPosZ === 'number') patch.flightPosZ = 0;
+      api.setState(patch);
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       return await api.captureRawPngDataUrl(0);
     })()`,
@@ -359,20 +366,18 @@ async function main() {
 
   const deskDir = path.join(outDir, 'desktop');
   const simList = simMetas.map((s) => s.id).join(',');
-  const binRelease = path.join(REPO_ROOT, 'desktop/target/release/interstellar-desktop');
-  const binDebug = path.join(REPO_ROOT, 'desktop/target/debug/interstellar-desktop');
-  const args = ['--export-parity', deskDir, '--sim', simList, '--width', String(opts.width), '--height', String(opts.height)];
-  if (fs.existsSync(binRelease)) {
-    execFileSync(binRelease, args, { stdio: 'inherit' });
-  } else if (fs.existsSync(binDebug)) {
-    execFileSync(binDebug, args, { stdio: 'inherit' });
-  } else {
-    execFileSync(
-      'cargo',
-      ['run', '--manifest-path', 'desktop/Cargo.toml', '--', ...args],
-      { cwd: REPO_ROOT, stdio: 'inherit' }
-    );
-  }
+  const desktopBin = resolveFreshDesktopBinary({ buildIfStale: true });
+  const args = [
+    '--export-parity',
+    deskDir,
+    '--sim',
+    simList,
+    '--width',
+    String(opts.width),
+    '--height',
+    String(opts.height),
+  ];
+  execFileSync(desktopBin, args, { cwd: REPO_ROOT, stdio: 'inherit' });
 
   const { server, port } = await startStaticServer({ preferredPort: 8796 });
   const cdp = await launchChromeCDP({

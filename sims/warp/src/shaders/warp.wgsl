@@ -86,8 +86,9 @@ struct WarpConsts {
   sigma       : f32,
   sigma2      : f32,
   v_s         : f32,
-  frameBlend  : f32,
-  extShiftZ   : f32,
+  frameBlend     : f32,
+  extShiftZ      : f32,
+  comovingShiftZ : f32,
   invDenom2   : f32,
   sigmaInvD2  : f32,
   sigma2InvD1 : f32,
@@ -160,7 +161,7 @@ fn evalMetric(pos: vec3f, wc: WarpConsts) -> MetricSample {
   let maxC = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
 
   if (maxC >= ext * 0.96) {
-    m.beta = vec3f(0.0, 0.0, -wc.extShiftZ);
+    m.beta = vec3f(0.0, 0.0, wc.comovingShiftZ);
     m.dBdx = vec3f(0.0);
     m.dBdy = vec3f(0.0);
     m.dBdz = vec3f(0.0);
@@ -186,7 +187,7 @@ fn evalMetric(pos: vec3f, wc: WarpConsts) -> MetricSample {
   let szP = textureSampleLevel(uShiftVol, sWarpVol, uvw + vec3f(0.0, 0.0, duv), 0.0).xyz;
   let szM = textureSampleLevel(uShiftVol, sWarpVol, uvw - vec3f(0.0, 0.0, duv), 0.0).xyz;
 
-  m.beta = sv.xyz - vec3f(0.0, 0.0, wc.extShiftZ);
+  m.beta = sv.xyz + vec3f(0.0, 0.0, wc.comovingShiftZ);
   m.dBdx = (sxP - sxM) * inv2h;
   m.dBdy = (syP - syM) * inv2h;
   m.dBdz = (szP - szM) * inv2h;
@@ -592,6 +593,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   wc.v_s = v_s;
   wc.frameBlend = frameBlend;
   wc.extShiftZ = (1.0 - frameBlend) * v_s;
+  wc.comovingShiftZ = frameBlend * v_s;
   wc.invDenom2 = invDenom2;
   wc.sigmaInvD2 = sigma * invDenom2;
   wc.sigma2InvD1 = sigma2 / max(tanhSR, 1e-5);
@@ -647,6 +649,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var probeBestBeta = vec3f(0.0);
   var probeBestREff : f32 = length(pos);
   var probeHitMask : u32 = 0u;
+  let isProbePixel = (uProbeReq.z > 0.5) &&
+                     abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
+                     abs(floor(in.pos.y) - uProbeReq.y) < 0.5;
 
   if (frameBlend < 0.01 && length(pos) > escapeR) {
     let tClose = -dot(pos, rayDir);
@@ -661,13 +666,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
           if (sl.a > 1e-4) {
             radiance += transmittance * sl.rgb;
             transmittance *= (1.0 - sl.a);
-            let evPl = evalMetric(pPlane, wc);
-            probeBestPos = pPlane;
-            probeBestT00 = evPl.t00;
-            probeBestTheta = evPl.theta;
-            probeBestBeta = evPl.beta;
-            probeBestREff = evPl.rEff;
-            probeHitMask |= 8u;
+            if (isProbePixel) {
+              let evPl = evalMetric(pPlane, wc);
+              probeBestPos = pPlane;
+              probeBestT00 = evPl.t00;
+              probeBestTheta = evPl.theta;
+              probeBestBeta = evPl.beta;
+              probeBestREff = evPl.rEff;
+              probeHitMask |= 8u;
+            }
           }
         }
       }
@@ -684,13 +691,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
             if (sl.a > 1e-4) {
               radiance += transmittance * sl.rgb;
               transmittance *= (1.0 - sl.a);
-              let evPl = evalMetric(pPlane, wc);
-              probeBestPos = pPlane;
-              probeBestT00 = evPl.t00;
-              probeBestTheta = evPl.theta;
-              probeBestBeta = evPl.beta;
-              probeBestREff = evPl.rEff;
-              probeHitMask |= 8u;
+              if (isProbePixel) {
+                let evPl = evalMetric(pPlane, wc);
+                probeBestPos = pPlane;
+                probeBestT00 = evPl.t00;
+                probeBestTheta = evPl.theta;
+                probeBestBeta = evPl.beta;
+                probeBestREff = evPl.rEff;
+                probeHitMask |= 8u;
+              }
             }
           }
         }
@@ -715,13 +724,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
             if (sl.a > 1e-4) {
               radiance += transmittance * sl.rgb;
               transmittance *= (1.0 - sl.a);
-              let evPl = evalMetric(pPlane, wc);
-              probeBestPos = pPlane;
-              probeBestT00 = evPl.t00;
-              probeBestTheta = evPl.theta;
-              probeBestBeta = evPl.beta;
-              probeBestREff = evPl.rEff;
-              probeHitMask |= 8u;
+              if (isProbePixel) {
+                let evPl = evalMetric(pPlane, wc);
+                probeBestPos = pPlane;
+                probeBestT00 = evPl.t00;
+                probeBestTheta = evPl.theta;
+                probeBestBeta = evPl.beta;
+                probeBestREff = evPl.rEff;
+                probeHitMask |= 8u;
+              }
             }
           }
         }
@@ -812,7 +823,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let bnStep = fract(bn.y + f32(step) * 0.61803399);
     let kNextLen = length(kNext);
 
-    if (abs(k1.t00) > abs(probeBestT00)) {
+    if (isProbePixel && abs(k1.t00) > abs(probeBestT00)) {
       let pm = evalMetric(pos, wc);
       probeBestPos = pos;
       probeBestT00 = pm.t00;
@@ -829,13 +840,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       if (sl.a > 1e-4) {
         radiance += transmittance * sl.rgb;
         transmittance *= (1.0 - sl.a);
-        probeBestPos = pCross;
-        let sm = evalMetric(pCross, wc);
-        probeBestT00 = sm.t00;
-        probeBestTheta = sm.theta;
-        probeBestBeta = sm.beta;
-        probeBestREff = sm.rEff;
-        probeHitMask |= 8u;
+        if (isProbePixel) {
+          probeBestPos = pCross;
+          let sm = evalMetric(pCross, wc);
+          probeBestT00 = sm.t00;
+          probeBestTheta = sm.theta;
+          probeBestBeta = sm.beta;
+          probeBestREff = sm.rEff;
+          probeHitMask |= 8u;
+        }
       }
     }
 

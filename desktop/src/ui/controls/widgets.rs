@@ -2,7 +2,7 @@ use egui::epaint::{CornerRadius, StrokeKind};
 use egui::{Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::sims::{SimTheme, Simulation};
-use crate::ui::theme::{apply_dark_widget_visuals, semibold_family, tracked_job};
+use crate::ui::theme::{apply_dark_widget_visuals, math_layout_job, semibold_family, tracked_job};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_custom_slider(
@@ -20,7 +20,7 @@ pub(super) fn draw_custom_slider(
     let formatted = sim.format_value(key);
 
     ui.horizontal(|ui| {
-        let lbl_galley = ui.painter().layout_job(tracked_job(
+        let lbl_galley = ui.painter().layout_job(math_layout_job(
             label,
             FontId::proportional(12.0),
             theme.text_primary,
@@ -157,7 +157,7 @@ pub(super) fn draw_segmented_control(
     current_val: i32,
     theme: &SimTheme,
 ) -> Option<i32> {
-    let lbl = ui.painter().layout_job(tracked_job(
+    let lbl = ui.painter().layout_job(math_layout_job(
         label,
         FontId::proportional(12.0),
         theme.text_primary,
@@ -257,7 +257,7 @@ pub(super) fn draw_action_button(
     let row_h = 30.0;
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
 
-    let lbl = ui.painter().layout_job(tracked_job(
+    let lbl = ui.painter().layout_job(math_layout_job(
         label,
         FontId::proportional(12.0),
         theme.text_primary,
@@ -330,7 +330,7 @@ pub(super) fn draw_select_control(
     width: f32,
     theme: &SimTheme,
 ) -> Option<bool> {
-    let lbl = ui.painter().layout_job(tracked_job(
+    let lbl = ui.painter().layout_job(math_layout_job(
         label,
         FontId::proportional(12.0),
         theme.text_primary,
@@ -373,7 +373,7 @@ pub(super) fn draw_value_slider(
     let val = value.clamp(min, max);
 
     ui.horizontal(|ui| {
-        let lbl_galley = ui.painter().layout_job(tracked_job(
+        let lbl_galley = ui.painter().layout_job(math_layout_job(
             label,
             FontId::proportional(12.0),
             theme.text_primary,

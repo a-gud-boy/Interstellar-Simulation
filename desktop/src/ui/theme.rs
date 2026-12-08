@@ -674,6 +674,137 @@ pub(crate) fn draw_home_icon(painter: &Painter, center: Pos2, color: Color32) {
     );
 }
 
+pub(crate) fn append_math_runs(
+    job: &mut LayoutJob,
+    text: &str,
+    font_id: &FontId,
+    color: Color32,
+    extra_letter_spacing: f32,
+) {
+    let mut main_fmt = TextFormat {
+        font_id: font_id.clone(),
+        extra_letter_spacing,
+        color,
+        valign: egui::Align::Center,
+        ..Default::default()
+    };
+    let script_size = (font_id.size * 0.74).max(7.2);
+    let sub_fmt = TextFormat {
+        font_id: FontId::new(script_size, font_id.family.clone()),
+        extra_letter_spacing: extra_letter_spacing * 0.6,
+        color,
+        valign: egui::Align::BOTTOM,
+        ..Default::default()
+    };
+    let sup_fmt = TextFormat {
+        font_id: FontId::new(script_size, font_id.family.clone()),
+        extra_letter_spacing: extra_letter_spacing * 0.6,
+        color,
+        valign: egui::Align::TOP,
+        ..Default::default()
+    };
+
+    let is_script_char = |ch: char| {
+        ch.is_alphanumeric()
+            || matches!(
+                ch,
+                '*' | '☉'
+                    | '+'
+                    | '−'
+                    | '-'
+                    | 'μ'
+                    | 'ν'
+                    | 'θ'
+                    | 'φ'
+                    | 'α'
+                    | 'β'
+                    | 'γ'
+                    | 'κ'
+                    | 'ρ'
+                    | 'σ'
+                    | 'τ'
+                    | 'ω'
+            )
+    };
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < text.len() {
+        if bytes[i] == b'_' && i + 1 < text.len() {
+            let sub_start = i + 1;
+            let first = text[sub_start..].chars().next().unwrap();
+            if is_script_char(first) {
+                let mut sub_end = sub_start + first.len_utf8();
+                while sub_end < text.len() {
+                    let ch = text[sub_end..].chars().next().unwrap();
+                    if ch.is_alphanumeric() || matches!(ch, '*' | '☉' | 'μ' | 'ν') {
+                        sub_end += ch.len_utf8();
+                    } else if ch == ','
+                        && text[sub_end + 1..]
+                            .chars()
+                            .next()
+                            .is_some_and(|n| n.is_alphanumeric())
+                    {
+                        sub_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                job.append(&text[sub_start..sub_end], 0.0, sub_fmt.clone());
+                i = sub_end;
+                continue;
+            }
+        } else if bytes[i] == b'^' && i + 1 < text.len() {
+            let sup_start = i + 1;
+            if bytes[sup_start] == b'(' {
+                if let Some(rel_close) = text[sup_start + 1..].find(')') {
+                    let inner_start = sup_start + 1;
+                    let inner_end = inner_start + rel_close;
+                    if inner_end > inner_start {
+                        job.append(&text[inner_start..inner_end], 0.0, sup_fmt.clone());
+                        i = inner_end + 1;
+                        continue;
+                    }
+                }
+            } else {
+                let first = text[sup_start..].chars().next().unwrap();
+                if first.is_alphanumeric() || matches!(first, '+' | '-' | '−') {
+                    let mut sup_end = sup_start + first.len_utf8();
+                    while sup_end < text.len() {
+                        let ch = text[sup_end..].chars().next().unwrap();
+                        if ch.is_alphanumeric() || matches!(ch, '/' | '-' | '−' | '+') {
+                            sup_end += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    job.append(&text[sup_start..sup_end], 0.0, sup_fmt.clone());
+                    i = sup_end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        main_fmt.valign = egui::Align::Center;
+        job.append(&text[i..next], 0.0, main_fmt.clone());
+        i = next;
+    }
+}
+
+pub(crate) fn math_layout_job(
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    extra_letter_spacing: f32,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    append_math_runs(&mut job, text, &font_id, color, extra_letter_spacing);
+    job
+}
+
 pub(crate) fn tracked_job(
     text: &str,
     font_id: FontId,
@@ -710,6 +841,26 @@ pub(crate) fn draw_badge(ui: &mut Ui, text: &str, bg: Color32, border: Color32, 
     );
     let text_pos = Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5);
     ui.painter().galley(text_pos, galley, fg);
+}
+
+pub(crate) fn measure_pill_button_width(
+    ui: &Ui,
+    label: &str,
+    warm_dot: bool,
+    pad_x: f32,
+    has_icon: bool,
+    keycap: Option<&str>,
+) -> f32 {
+    let font = FontId::new(11.5, semibold_family());
+    let galley = ui
+        .painter()
+        .layout_job(tracked_job(label, font, Color32::PLACEHOLDER, 0.15));
+    let dot_w = if warm_dot { 11.0 } else { 0.0 };
+    let icon_w = if has_icon { 18.0 } else { 0.0 };
+    let keycap_w = keycap
+        .map(|k| (k.len() as f32 * 6.5 + 8.0).max(16.0) + 5.0)
+        .unwrap_or(0.0);
+    pad_x * 2.0 + dot_w + icon_w + galley.size().x + keycap_w
 }
 
 #[allow(clippy::too_many_arguments)]

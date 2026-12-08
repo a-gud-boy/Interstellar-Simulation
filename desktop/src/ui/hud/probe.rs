@@ -254,6 +254,16 @@ pub(crate) fn draw_cursor_probe_pill(
                         } else {
                             "0.000".into()
                         };
+                        let age_yr = m1[2];
+                        let age_str = if age_yr < 0.01 {
+                            format!("{:.1} hr", age_yr * 8765.81)
+                        } else if age_yr < 1.0 {
+                            format!("{:.1} d", age_yr * 365.25)
+                        } else if age_yr >= 1000.0 {
+                            format!("{:.2} kyr", age_yr / 1000.0)
+                        } else {
+                            format!("{} yr", age_yr.round() as i64)
+                        };
                         (
                             reg,
                             [
@@ -262,7 +272,7 @@ pub(crate) fn draw_cursor_probe_pill(
                                 ("Shock v", format!("{} km/s", m0[2].round() as i64)),
                                 ("Density σ", format!("{:.3}", m0[3])),
                             ],
-                            format!("r {:.2} · Age {} yr", m1[0], m1[2].round() as i64),
+                            format!("r {:.2} · Age {}", m1[0], age_str),
                         )
                     }
                     SimId::Pulsar => {

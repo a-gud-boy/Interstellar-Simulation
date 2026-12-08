@@ -1,6 +1,6 @@
 use winit::window::Icon;
 
-pub const LINUX_APP_ID: &str = "io.github.agudboy.interstellar-desktop";
+pub const LINUX_APP_ID: &str = "io.github.a_gud_boy.InterstellarDesktop";
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../shared/assets/app-icon-256.png");
 #[cfg(target_os = "linux")]
 pub const APP_ICON_SVG: &[u8] = include_bytes!("../../../shared/assets/app-icon.svg");
@@ -94,10 +94,44 @@ fn build_desktop_entry(exec_path: &str) -> String {
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_packaged_linux_sandbox(
+    exe_str: &str,
+    flatpak_info_exists: bool,
+    has_appimage: bool,
+    has_appdir: bool,
+    has_flatpak_id: bool,
+) -> bool {
+    has_appimage
+        || has_appdir
+        || has_flatpak_id
+        || flatpak_info_exists
+        || exe_str.starts_with("/tmp/.mount_")
+        || exe_str.contains(".AppDir/")
+}
+
 /// Ensures the user's XDG `hicolor` icon theme and `.desktop` entry exist so Wayland
 /// compositors (GNOME Shell, KDE Plasma, etc.) display the default app icon via `app_id`.
 #[cfg(target_os = "linux")]
 pub fn ensure_linux_desktop_integration() {
+    let exe_str = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| "interstellar-desktop".to_string());
+    let has_appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
+    let has_appdir = std::env::var_os("APPDIR").is_some_and(|v| !v.is_empty());
+    let has_flatpak_id = std::env::var_os("FLATPAK_ID").is_some_and(|v| !v.is_empty());
+    let flatpak_info_exists = std::path::Path::new("/.flatpak-info").exists();
+    if is_packaged_linux_sandbox(
+        &exe_str,
+        flatpak_info_exists,
+        has_appimage,
+        has_appdir,
+        has_flatpak_id,
+    ) {
+        return;
+    }
+
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
@@ -116,10 +150,6 @@ pub fn ensure_linux_desktop_integration() {
     let apps_dir = data_home.join("applications");
     let desktop_path = apps_dir.join(format!("{LINUX_APP_ID}.desktop"));
 
-    let exe_str = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok())
-        .unwrap_or_else(|| "interstellar-desktop".to_string());
     let desktop_contents = build_desktop_entry(&exe_str);
 
     let mut icons_updated = false;
@@ -181,5 +211,51 @@ mod tests {
                 .lines()
                 .all(|line| !line.starts_with(' ') && line != "\\")
         );
+    }
+
+    #[test]
+    fn linux_sandbox_detection_guards_appimage_and_flatpak() {
+        assert!(!is_packaged_linux_sandbox(
+            "/usr/local/bin/interstellar-desktop",
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(is_packaged_linux_sandbox(
+            "/tmp/.mount_Inter123/usr/bin/interstellar-desktop",
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(is_packaged_linux_sandbox(
+            "/app/bin/interstellar-desktop",
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(is_packaged_linux_sandbox(
+            "/usr/bin/interstellar-desktop",
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(is_packaged_linux_sandbox(
+            "/usr/bin/interstellar-desktop",
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(is_packaged_linux_sandbox(
+            "/usr/bin/interstellar-desktop",
+            false,
+            false,
+            false,
+            true
+        ));
     }
 }

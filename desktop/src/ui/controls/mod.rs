@@ -12,8 +12,8 @@ use crate::settings::QualityProfile;
 use crate::sims::{ControlKind, HudMetadata, SimTheme, Simulation};
 use crate::ui::theme::{
     DRAWER_WIDTH, HUD_PAD, INST_BG_HOVER, apply_dark_widget_visuals, display_family,
-    draw_chevron_icon, draw_close_icon, paint_glass_panel, paint_top_accent_rule, semibold_family,
-    tracked_job, with_alpha,
+    draw_chevron_icon, draw_close_icon, math_layout_job, paint_glass_panel, paint_top_accent_rule,
+    semibold_family, tracked_job, with_alpha,
 };
 use crate::ui::{HudAction, HudState};
 use widgets::{draw_custom_slider, draw_segmented_control, draw_select_control, draw_value_slider};
@@ -75,7 +75,7 @@ pub(crate) fn draw_controls_drawer(
                 } else {
                     theme.text_secondary
                 };
-                let sub_galley = ui.painter().layout_job(tracked_job(
+                let sub_galley = ui.painter().layout_job(math_layout_job(
                     &meta.drawer_subtitle,
                     FontId::proportional(11.0),
                     sub_color,

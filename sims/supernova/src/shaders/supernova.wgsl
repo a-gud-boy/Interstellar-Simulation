@@ -735,12 +735,17 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       let marchSpan = tFar - tNear;
       let ds = marchSpan / f32(nSteps);
       var starTransmittance : f32 = 1.0;
+      var tCur : f32 = tNear;
 
-      for (var step: i32 = 0; step < 176; step++) {
-        if (step >= nSteps) { break; }
+      for (var step: i32 = 0; step < 220; step++) {
+        if (tCur >= tFar - 1e-5) { break; }
 
-        let tPrev = tNear + f32(step) * ds;
-        let t = tPrev + bn.x * ds;
+        let rCur = length(camPos + rayDir * tCur);
+        let uCur = rCur * sc.invRShock;
+        let inShellBand = (uCur >= 0.65 && uCur <= 1.38);
+        let dsStep = min(ds * select(1.45, 0.52, inShellBand), tFar - tCur);
+
+        let t = tCur + bn.x * dsStep;
         let p = camPos + rayDir * t;
 
         let r2 = dot(p, p);
@@ -765,8 +770,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
               let pLut = select(pNorm, pNorm * (1.48 / max(u, 1e-5)), u > 1.48);
               let lutUvw = clamp(pLut * (0.5 / 1.50) + vec3f(0.5), vec3f(0.005), vec3f(0.995));
               let lutSample = textureSampleLevel(uRemnantLut, sRemnantClamp, lutUvw, 0.0);
-              let tauShadow = select(0.0, max(lutSample.b, 0.0), r > 0.08 && u >= 0.32);
-              let shadowTrans = select(1.0, clamp(lutSample.a, 0.0, 1.0), r > 0.08 && u >= 0.32);
+              let shadowGate = smoothstep(0.08, 0.20, r) * smoothstep(0.24, 0.38, u);
+              let tauShadow = max(lutSample.b, 0.0) * shadowGate;
+              let shadowTrans = mix(1.0, clamp(lutSample.a, 0.0, 1.0), shadowGate);
 
               let cosTheta = dot(rHat, -rayDir);
               let wrenninge = evalWrenningeMultiScatter(tauShadow, cosTheta, hgAnisotropy);
@@ -790,13 +796,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
           let sigmaT = max(vs.sigmaExt, 0.0);
           if (sigmaT > 1e-4 || dot(stepSource, stepSource) > 1e-10) {
-            let tau = min(sigmaT * ds, 40.0);
+            let tau = min(sigmaT * dsStep, 40.0);
             let stepT = exp(-tau);
             var stepRad : vec3f;
             if (sigmaT > 1e-4) {
               stepRad = stepSource * ((1.0 - stepT) / max(sigmaT, 1e-5));
             } else {
-              stepRad = stepSource * ds;
+              stepRad = stepSource * dsStep;
             }
             radiance += transmittance * stepRad;
             transmittance *= stepT;
@@ -809,15 +815,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
           }
         }
 
+        let tNext = tCur + dsStep;
         if (tStar > tNear) {
-          let tNext = tPrev + ds;
           if (tNext <= tStar) {
             starTransmittance = transmittance;
-          } else if (tPrev < tStar) {
-            let frac = clamp((tStar - tPrev) / max(ds, 1e-5), 0.0, 1.0);
+          } else if (tCur < tStar) {
+            let frac = clamp((tStar - tCur) / max(dsStep, 1e-5), 0.0, 1.0);
             starTransmittance = mix(prevTrans, transmittance, frac);
           }
         }
+        tCur = tNext;
 
         if (transmittance < 0.005) {
           break;
@@ -850,8 +857,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let rMin = select(length(cross(camPos, rayDir)), length(avgPos), probeWeight > 1e-4);
     let avgTemp = select(select(0.0, probeTempSum / max(probeWeight, 1e-5), probeWeight > 1e-4), centralTempK, coreHit);
     let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
-    let shockKmS = 4200.0 * expansionSpeed / max(0.35 + shockAgeNorm, 0.35);
-    let ageYr = 12.0 + shockAgeNorm * 950.0;
+    let shockKmS = select(4200.0 * expansionSpeed / max(0.35 + shockAgeNorm, 0.35), u.zoneParams.w, u.zoneParams.w > 0.5);
+    let ageYr = 0.0005 * exp(clamp(shockAgeNorm, 0.0, 1.0) * 17.399029);
     uProbeOut.metrics0 = vec4f(probeTau, avgTemp, shockKmS, probePeakDens);
     uProbeOut.metrics1 = vec4f(rMin, flux, ageYr, rShock);
     uProbeOut.world_hit = vec4f(avgPos, hitCode);

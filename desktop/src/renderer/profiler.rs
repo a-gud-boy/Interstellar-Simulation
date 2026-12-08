@@ -1,7 +1,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
+
+const MAP_IDLE: u8 = 0;
+const MAP_PENDING: u8 = 1;
+const MAP_READY: u8 = 2;
+const MAP_FAILED: u8 = 3;
 
 const MAX_QUERY_SLOTS: u32 = 64;
 const RING_LEN: usize = 3;
@@ -36,7 +41,7 @@ struct RecordedPass {
 
 struct StagingSlot {
     buffer: Arc<wgpu::Buffer>,
-    mapped_ready: Arc<AtomicBool>,
+    map_state: Arc<AtomicU8>,
     in_flight: bool,
     passes: Vec<RecordedPass>,
     cpu_ms: f32,
@@ -96,7 +101,7 @@ impl GpuPassProfiler {
                 }));
                 ring_slots.push(StagingSlot {
                     buffer: buf,
-                    mapped_ready: Arc::new(AtomicBool::new(false)),
+                    map_state: Arc::new(AtomicU8::new(MAP_IDLE)),
                     in_flight: false,
                     passes: Vec::new(),
                     cpu_ms: 0.0,
@@ -225,7 +230,7 @@ impl GpuPassProfiler {
         slot.passes.extend_from_slice(&self.frame_passes);
         slot.cpu_ms = cpu_ms;
         slot.in_flight = true;
-        slot.mapped_ready.store(false, Ordering::Release);
+        slot.map_state.store(MAP_PENDING, Ordering::Release);
         self.pending_slot_idx = Some(slot_idx);
     }
 
@@ -234,13 +239,12 @@ impl GpuPassProfiler {
             return;
         };
         let slot = &self.ring[slot_idx];
-        let ready_flag = slot.mapped_ready.clone();
+        let map_state = slot.map_state.clone();
         slot.buffer
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| {
-                if res.is_ok() {
-                    ready_flag.store(true, Ordering::Release);
-                }
+                let next = if res.is_ok() { MAP_READY } else { MAP_FAILED };
+                map_state.store(next, Ordering::Release);
             });
     }
 
@@ -252,7 +256,16 @@ impl GpuPassProfiler {
         let mut completed: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
 
         for slot in &mut self.ring {
-            if !slot.in_flight || !slot.mapped_ready.load(Ordering::Acquire) {
+            if !slot.in_flight {
+                continue;
+            }
+            let state = slot.map_state.load(Ordering::Acquire);
+            if state != MAP_READY && state != MAP_FAILED {
+                continue;
+            }
+            if state == MAP_FAILED {
+                slot.map_state.store(MAP_IDLE, Ordering::Release);
+                slot.in_flight = false;
                 continue;
             }
             let mut rm = 0.0_f64;
@@ -278,7 +291,7 @@ impl GpuPassProfiler {
                 }
             }
             slot.buffer.unmap();
-            slot.mapped_ready.store(false, Ordering::Release);
+            slot.map_state.store(MAP_IDLE, Ordering::Release);
             slot.in_flight = false;
             completed.push((rm as f32, taa as f32, bl as f32, comp as f32, slot.cpu_ms));
         }

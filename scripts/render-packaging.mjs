@@ -63,7 +63,7 @@ Terminal=false
 Categories=Science;Astronomy;Physics;Education;
 Keywords=relativity;black-hole;astrophysics;wgpu;raytracing;simulation;
 StartupNotify=true
-StartupWMClass=interstellar-desktop
+StartupWMClass=${APP_ID}
 X-AppImage-Version=${version}
 `;
 }
@@ -95,9 +95,9 @@ function renderMetainfoXml(version) {
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="${version}" date="2026-12-07">
+    <release version="${version}" date="2026-12-08">
       <description>
-        <p>Live WebGPU visual, performance, and HUD polish release across web and native Rust desktop: rebalanced TDE Self-Intersection exposure &amp; bloom, deepened Liquid Glass dock readability, responsive Controls/Tour mutual exclusion, 2.5x–3x faster Gargantua Black Hole real-time rendering via silhouette-focused adaptive photon-ring supersampling, jittered Alcubierre 2.5c warp volume raymarching, fixed Binary Black Hole orbital v/c telemetry, clean math typography, and serialized Windows/Vulkan headless GPU validation.</p>
+        <p>Full WebGPU and Native Rust desktop parity, verification, and modular architecture release: cross-engine physics and visual parity fixes across all nine relativistic simulators (44.7–50.8 dB PSNR / 0.988–0.998 SSIM), live 59-metric and 54-preset JS-to-Rust physics oracle, Linux AppImage/Flatpak sandbox icon guards and offline Flatpak cargo sources (354 crates), Windows DXC bundling, shared BaseWebGPURenderer and modularized CSS/SimAppShell/Rust subsystems.</p>
       </description>
     </release>
   </releases>
@@ -138,13 +138,17 @@ modules:
       - type: git
         url: ${REPO_URL}.git
         tag: ${releaseTag}
+      - cargo-sources.json
 `;
 }
 
-function renderHomebrewCask(version, releaseTag) {
+function renderHomebrewCask(version, releaseTag, dmgSha256 = null) {
+  const shaLine = dmgSha256
+    ? `sha256 "${dmgSha256}"`
+    : 'sha256 :no_check # Update to release DMG sha256 on tagged publication';
   return `cask "interstellar-desktop" do
   version "${version}"
-  sha256 :no_check # Update to release DMG sha256 on tagged publication
+  ${shaLine}
 
   url "${REPO_URL}/releases/download/${releaseTag}/Interstellar-macos-universal.dmg"
   name "Interstellar Observatory"
@@ -161,8 +165,7 @@ function renderHomebrewCask(version, releaseTag) {
 
   zap trash: [
     "~/Library/Application Support/interstellar-desktop",
-    "~/Library/Preferences/io.github.a-gud-boy.Interstellar.plist",
-    "~/Pictures/Interstellar",
+    "~/Library/Preferences/io.github.agudboy.interstellar-desktop.plist",
   ]
 end
 `;
@@ -178,7 +181,10 @@ ManifestVersion: 1.6.0
 `;
 }
 
-function renderWingetInstallerManifest(version, releaseTag) {
+function renderWingetInstallerManifest(version, releaseTag, winSha256 = null) {
+  const shaLine = winSha256
+    ? `InstallerSha256: ${winSha256.toUpperCase()}`
+    : 'InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # Update to release ZIP sha256 on tagged publication';
   return `# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: ${WINGET_ID}
 PackageVersion: ${version}
@@ -190,7 +196,7 @@ NestedInstallerFiles:
 Installers:
   - Architecture: x64
     InstallerUrl: ${REPO_URL}/releases/download/${releaseTag}/Interstellar-windows-x86_64.zip
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # Update to release ZIP sha256 on tagged publication
+    ${shaLine}
 ManifestType: installer
 ManifestVersion: 1.6.0
 `;
@@ -220,28 +226,41 @@ ManifestVersion: 1.6.0
 `;
 }
 
-function buildFileMap(version, releaseTag) {
+function buildFileMap(version, releaseTag, opts = {}) {
   return new Map([
     [`packaging/linux/${APP_ID}.desktop`, renderDesktopEntry(version)],
     [`packaging/linux/${APP_ID}.metainfo.xml`, renderMetainfoXml(version)],
     [`packaging/flatpak/${APP_ID}.yml`, renderFlatpakManifest(version, releaseTag)],
-    [`packaging/homebrew/interstellar-desktop.rb`, renderHomebrewCask(version, releaseTag)],
+    [`packaging/homebrew/interstellar-desktop.rb`, renderHomebrewCask(version, releaseTag, opts.dmgSha256)],
     [`packaging/winget/${WINGET_ID}.yaml`, renderWingetVersionManifest(version)],
-    [`packaging/winget/${WINGET_ID}.installer.yaml`, renderWingetInstallerManifest(version, releaseTag)],
+    [`packaging/winget/${WINGET_ID}.installer.yaml`, renderWingetInstallerManifest(version, releaseTag, opts.winSha256)],
     [`packaging/winget/${WINGET_ID}.locale.en-US.yaml`, renderWingetLocaleManifest(version)],
   ]);
 }
 
+function parseCliArgs(argv) {
+  let writeMode = false;
+  let checkMode = false;
+  let dmgSha256 = null;
+  let winSha256 = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--write') writeMode = true;
+    else if (a === '--check') checkMode = true;
+    else if (a === '--dmg-sha256' && argv[i + 1]) dmgSha256 = argv[++i].trim().toLowerCase();
+    else if (a === '--win-sha256' && argv[i + 1]) winSha256 = argv[++i].trim().toLowerCase();
+  }
+  return { writeMode, checkMode: checkMode || !writeMode, dmgSha256, winSha256 };
+}
+
 function main() {
-  const args = new Set(process.argv.slice(2));
-  const writeMode = args.has('--write');
-  const checkMode = args.has('--check') || !writeMode;
+  const opts = parseCliArgs(process.argv.slice(2));
 
   const version = readCargoVersion();
   const releaseTag = readReleaseTag(version);
-  const expectedFiles = buildFileMap(version, releaseTag);
+  const expectedFiles = buildFileMap(version, releaseTag, opts);
 
-  if (writeMode) {
+  if (opts.writeMode) {
     for (const [relPath, content] of expectedFiles) {
       const absPath = path.join(REPO_ROOT, relPath);
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
@@ -251,7 +270,7 @@ function main() {
     return;
   }
 
-  if (checkMode) {
+  if (opts.checkMode) {
     let mismatches = 0;
     for (const [relPath, expected] of expectedFiles) {
       const absPath = path.join(REPO_ROOT, relPath);

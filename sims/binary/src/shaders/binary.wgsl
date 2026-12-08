@@ -186,8 +186,8 @@ fn evalGwKick(pos: vec3f, dir: vec3f, gwc: GwConsts) -> vec4f {
 
   let C1 = qv + 0.5 * vp2 * qn;
   let C2 = uv + 0.5 * vp2 * un;
-  let S = c * C1 + s * C2;
-  let dSdPhi = s * C1 - c * C2;
+  let S = c * C1 - s * C2;
+  let dSdPhi = s * C1 + c * C2;
 
   let radialCoeff = 0.5 * (gwc.twoGwOmega * A * dSdPhi + dAdR * S);
   let aGw = radialCoeff * (nHat - dot(nHat, dir) * dir);
@@ -614,6 +614,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var hasPrevSig = false;
   var prevSig : f32 = 0.0;
   var probeMinR : f32 = 1e6;
+  var probeMaxPhi : f32 = 0.0;
+  var probeMaxTidalK : f32 = 0.0;
   var probeBestTau : f32 = 0.0;
   var probeBestPos : vec3f = pos;
   var probeHitDisk = false;
@@ -646,6 +648,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let minClear = min(clear1, clear2);
     let minMassR = min(select(1e6, k1.r1, m1 > 0.0), select(1e6, k1.r2, m2 > 0.0));
     probeMinR = min(probeMinR, minMassR);
+    probeMaxPhi = max(probeMaxPhi, k1.phi);
+    let stepTidalK = select(0.0, m1 / pow(max(k1.r1, 0.35), 3.0), m1 > 0.0)
+                   + select(0.0, m2 / pow(max(k1.r2, 0.35), 3.0), m2 > 0.0);
+    probeMaxTidalK = max(probeMaxTidalK, stepTidalK);
     let minH = max(0.0012, 0.055 * minMassR) * qualScale;
     let farOut = outbound && rCom > max(rOuter * 1.15, d * 2.5) && k1.phi < 0.02;
     var h = clamp(select(0.15, 0.36, farOut) * max(minClear, 0.005) * qualScale, minH, select(5.2, 13.0, farOut));
@@ -906,9 +912,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
       abs(floor(in.pos.y) - uProbeReq.y) < 0.5) {
     let rSafeMin = select(rOuter, probeMinR, probeMinR < 1e5);
-    let phiMin = 0.5 * (m1 + m2) / max(rSafeMin, 0.25);
-    let gApprox = sqrt(max(1.0 - min(phiMin * 0.85, 0.96), 0.02));
-    let tidalK = (m1 + m2) / pow(max(rSafeMin, 0.35), 3.0);
+    let phiPeak = max(probeMaxPhi, 0.5 * (m1 + m2) / max(rOuter, 1.0));
+    let gApprox = sqrt(max((1.0 - min(phiPeak * 0.85, 0.96)) / (1.0 + min(phiPeak * 0.85, 0.96)), 0.02));
+    let tidalK = max(probeMaxTidalK, (m1 + m2) / pow(max(rOuter, 1.0), 3.0));
     let deflDeg = degrees(acos(clamp(dot(normalize(camBasis * localRay), safeSkyDir), -1.0, 1.0)));
     let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
     let hitCode = select(select(0.0, 1.0, probeHitDisk), 2.0, captured);

@@ -10,8 +10,10 @@ pub struct RgbaImageData {
     pub pixels: Vec<u8>,
 }
 
+#[allow(dead_code)]
 const SRGB_LUT_SIZE: usize = 4096;
 
+#[allow(dead_code)]
 fn srgb_lut() -> &'static [u8] {
     static LUT: OnceLock<Vec<u8>> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -29,6 +31,7 @@ fn srgb_lut() -> &'static [u8] {
     })
 }
 
+#[allow(dead_code)]
 #[inline]
 fn linear_to_srgb_byte(c: f64, lut: &[u8]) -> u8 {
     if c <= 0.0 {
@@ -41,6 +44,7 @@ fn linear_to_srgb_byte(c: f64, lut: &[u8]) -> u8 {
     lut[idx]
 }
 
+#[allow(dead_code)]
 struct Mulberry32(u32);
 
 impl Mulberry32 {
@@ -53,6 +57,7 @@ impl Mulberry32 {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn hash3(ix: i32, iy: i32, iz: i32) -> f64 {
     let mut h = ix
@@ -279,6 +284,7 @@ pub fn decode_real_milkyway_4k() -> RgbaImageData {
     }
 }
 
+#[allow(dead_code)]
 pub fn synthesize_procedural_sky_a(width: usize, height: usize) -> RgbaImageData {
     let total_pixels = width * height;
     let mut accum = vec![0.0_f32; total_pixels * 3];
@@ -406,6 +412,7 @@ pub fn synthesize_procedural_sky_a(width: usize, height: usize) -> RgbaImageData
     }
 }
 
+#[allow(dead_code)]
 pub fn synthesize_exotic_nebula_b(width: usize, height: usize) -> RgbaImageData {
     let total_pixels = width * height;
     let mut accum = vec![0.0_f32; total_pixels * 3];

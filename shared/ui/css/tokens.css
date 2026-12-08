@@ -1,0 +1,233 @@
+/**
+ * Shared Liquid Glass HUD design system for all 9 Interstellar Spacetime Simulators.
+ * Optical smoked-obsidian glass with concentric geometry, Fresnel specular rims,
+ * Snell's Law SVG refraction (Chromium), and graceful frosted/solid fallbacks.
+ * Per-simulator `styles.css` files override `:root` accent/layout tokens after this file.
+ */
+
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+}
+
+:root {
+  color-scheme: dark;
+  --bg-void: #000000;
+
+  /* Smoked Obsidian Liquid Glass Tokens (immune to legacy per-sim --glass-* overrides) */
+  --lg-bg: linear-gradient(
+    162deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(13, 18, 29, 0.68) 38%,
+    rgba(6, 9, 17, 0.82) 100%
+  );
+  --lg-bg-elevated: linear-gradient(
+    162deg,
+    rgba(255, 255, 255, 0.1) 0%,
+    rgba(12, 17, 28, 0.8) 38%,
+    rgba(5, 8, 15, 0.91) 100%
+  );
+  --lg-bg-pill: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.1) 0%,
+    rgba(12, 17, 28, 0.74) 48%,
+    rgba(6, 9, 17, 0.86) 100%
+  );
+  --lg-bg-subtle: rgba(255, 255, 255, 0.055);
+  --lg-hover-bg: rgba(255, 255, 255, 0.11);
+  --lg-border: rgba(255, 255, 255, 0.17);
+  --lg-border-strong: rgba(255, 255, 255, 0.3);
+  --lg-shadow:
+    0 14px 38px rgba(0, 0, 0, 0.46),
+    0 3px 10px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.38),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.09);
+  --lg-shadow-elevated:
+    0 24px 64px rgba(0, 0, 0, 0.64),
+    0 4px 16px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.4),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.1);
+  --lg-rim-gradient: linear-gradient(
+    138deg,
+    rgba(255, 255, 255, 0.54) 0%,
+    rgba(255, 255, 255, 0.15) 28%,
+    rgba(255, 255, 255, 0.04) 56%,
+    rgba(255, 255, 255, 0.28) 100%
+  );
+  --lg-backdrop-pill: blur(22px) saturate(180%) brightness(0.88);
+  --lg-backdrop-sheet: blur(26px) saturate(175%) brightness(0.9);
+
+  /* Legacy aliases preserved for per-sim compatibility */
+  --inst-bg: var(--lg-bg);
+  --inst-bg-elevated: var(--lg-bg-elevated);
+  --inst-bg-subtle: var(--lg-bg-subtle);
+  --inst-border: var(--lg-border);
+  --inst-border-strong: var(--lg-border-strong);
+  --inst-hover-bg: var(--lg-hover-bg);
+  --inst-shadow: var(--lg-shadow);
+
+  --glass-bg: var(--lg-bg);
+  --glass-bg-elevated: var(--lg-bg-elevated);
+  --glass-border: var(--lg-border);
+  --glass-border-strong: var(--lg-border-strong);
+  --glass-saturate: 190%;
+  --glass-shadow: var(--lg-shadow);
+
+  --text-primary: #f5f7fc;
+  --text-secondary: #bcc6d6;
+  --text-muted: #909db2;
+
+  --accent: #f0b35a;
+  --accent-bright: #f7ca82;
+  --accent-soft: rgba(240, 179, 90, 0.2);
+  --accent-border: rgba(240, 179, 90, 0.55);
+
+  --accent-warm: #fbbf24;
+  --accent-warm-soft: rgba(251, 191, 36, 0.18);
+  --accent-warm-border: rgba(251, 191, 36, 0.52);
+
+  --status-dot-bg: var(--accent-bright);
+  --status-dot-shadow: 0 0 10px var(--accent);
+  --badge-muted-bg: rgba(255, 255, 255, 0.07);
+  --badge-muted-border: rgba(255, 255, 255, 0.16);
+  --badge-muted-color: var(--text-secondary);
+
+  --sim-switch-hover-bg: var(--lg-hover-bg);
+  --pill-hover-bg: rgba(255, 255, 255, 0.14);
+  --pill-open-bg: var(--accent-soft);
+  --slider-thumb-glow: 0 0 10px var(--accent-border);
+  --keycap-active-border: var(--accent-border);
+  --keycap-active-color: var(--accent-bright);
+
+  --slider-track-color: rgba(255, 255, 255, 0.18);
+  --scrollbar-track: rgba(255, 255, 255, 0.04);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.24);
+  --section-divider: rgba(255, 255, 255, 0.1);
+  --telemetry-divider: rgba(255, 255, 255, 0.1);
+
+  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: var(--font-sans);
+
+  /* Concentric Liquid Glass Radii */
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 22px;
+  --radius-lg: 26px;
+  --radius-pill: 999px;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --hud-pad: clamp(12px, 1.4dvw, 20px);
+  --hud-top-left-max-w: min(680px, calc(100dvw - 500px));
+  --hud-top-left-max-w-1520: min(640px, calc(100dvw - 500px));
+  --hud-top-left-max-w-1380: min(520px, calc(100dvw - 500px));
+  --hud-hint-bottom: calc(var(--hud-pad) + 58px);
+  --drawer-width: min(356px, calc(100dvw - 24px));
+
+  accent-color: var(--accent);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  inline-size: 100dvw;
+  block-size: 100dvh;
+  overflow: hidden;
+  background-color: var(--bg-void);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.viewport {
+  position: relative;
+  inline-size: 100dvw;
+  block-size: 100dvh;
+  overflow: hidden;
+  background: var(--bg-void);
+}
+
+.sim-canvas,
+canvas[id$="-canvas"] {
+  position: fixed;
+  inset: 0;
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  background: var(--bg-void);
+  touch-action: none;
+}
+
+.tabular {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Core Liquid Glass Surface Material ─────────────────────────────────── */
+.glass-surface {
+  background: var(--lg-bg);
+  border: 1px solid var(--lg-border);
+  backdrop-filter: var(--lg-backdrop-pill);
+  -webkit-backdrop-filter: var(--lg-backdrop-pill);
+  box-shadow: var(--lg-shadow);
+}
+
+html[data-lg-refract="svg"] .hud-bottom-dock.glass-surface,
+html[data-lg-refract="svg"] .pill-button.glass-surface,
+html[data-lg-refract="svg"] .sim-switcher.glass-surface,
+html[data-lg-refract="svg"] .sim-switch-home.glass-surface,
+html[data-lg-refract="svg"] .loading-pill.glass-surface,
+html[data-lg-refract="svg"] .obs-toast.glass-surface {
+  backdrop-filter: blur(18px) saturate(180%) brightness(0.88) url(#lg-refract-pill);
+  -webkit-backdrop-filter: blur(18px) saturate(180%) brightness(0.88) url(#lg-refract-pill);
+}
+
+html[data-lg-refract="svg"] .hud-top-left.glass-surface,
+html[data-lg-refract="svg"] .controls-drawer.glass-surface,
+html[data-lg-refract="svg"] .sim-switch-popover.glass-surface,
+html[data-lg-refract="svg"] .tour-card.glass-surface,
+html[data-lg-refract="svg"] .gpu-profiler-overlay,
+html[data-lg-refract="svg"] .cursor-probe-overlay,
+html[data-lg-refract="svg"] .help-modal {
+  backdrop-filter: blur(22px) saturate(175%) brightness(0.9) url(#lg-refract-sheet);
+  -webkit-backdrop-filter: blur(22px) saturate(175%) brightness(0.9) url(#lg-refract-sheet);
+}
+
+:where(button, input, select, summary, a):focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 2px;
+}
+
+.hud-chrome {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10;
+  transition: opacity 200ms var(--ease-out), visibility 200ms var(--ease-out);
+}
+
+.hud-chrome.is-hud-hidden {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.hud-chrome > * {
+  pointer-events: auto;
+}
+
+.hud-chrome.is-hud-hidden > * {
+  pointer-events: none;
+}
+

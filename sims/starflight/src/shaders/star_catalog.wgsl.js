@@ -67,7 +67,8 @@ fn evalPlanckBeam(tBase: f32, dBeam: f32, beamingGain: f32) -> f32 {
   let d = max(dBeam, 1e-4);
   let t1 = max(t0 * d, 40.0);
 
-  let logR = logExpm1(PLANCK_VIS_K / t0) - logExpm1(PLANCK_VIS_K / t1);
+  // Unresolved point-source flux scales as [B_nu(D*T)/B_nu(T)] * D^(-2) (solid-angle aberration)
+  let logR = logExpm1(PLANCK_VIS_K / t0) - logExpm1(PLANCK_VIS_K / t1) - 2.0 * log(d);
   var baseRatio : f32;
   if (logR >= 0.0) {
     let rawGain = exp(min(logR * 0.572, 12.0));
@@ -200,33 +201,49 @@ fn cs_transform_cull(@builtin(global_invocation_id) id: vec3u) {
   var bandpassGain : f32 = 1.0;
   var beamFactor : f32 = 1.0;
   var wienCut : f32 = smoothstep(240.0, 760.0, tObs);
+  var effRelMag : f32 = relMag;
 
   if (teff < 2100.0) {
-    // Cool L/T Brown Dwarfs: ignite inside the forward headlight cone (D > 1.3)
+    // Cool L/T Brown Dwarfs: bolometric IR->visible correction ignites inside forward headlight cone (D > 1.3)
     bandpassGain = smoothstep(1.25, 2.35, doppler) * uvIrGain * 3.8;
-    let irBeam = evalPlanckBeam(2600.0, max(doppler * 0.55, 1.0), beamingGain);
+    let irBeam = evalPlanckBeam(max(teff, 600.0), max(doppler * 0.55, 1.0), beamingGain);
     beamFactor = mix(1.0, irBeam, 0.70);
     wienCut = smoothstep(480.0, 920.0, tObs);
+    effRelMag = mix(relMag, clamp(appMagV - 14.5, 2.5, 7.5), smoothstep(1.25, 2.1, doppler));
+  } else if (teff < 3400.0 && absMagV > 12.0) {
+    // Nearby faint M dwarfs: IR bolometric boost when blueshifted into optical bandpass
+    let fwdBoost = smoothstep(1.15, 2.20, doppler);
+    bandpassGain = mix(1.0, 1.0 + 1.8 * uvIrGain, fwdBoost);
+    let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
+    beamFactor = mix(1.0, msBeam, 0.88);
+    effRelMag = mix(relMag, clamp(appMagV - 6.8, 2.5, 7.5), fwdBoost);
   } else if (teff > 14500.0 && absMagV > 3.5) {
-    // Hot UV White Dwarfs: shine brightly as warm/sapphire aft pinpoints when redshifted
+    // Hot UV White Dwarfs: UV->visible bolometric boost when redshifted aft into optical window
     let aftWin = smoothstep(0.018, 0.044, doppler) * (1.0 - smoothstep(0.45, 0.68, doppler));
     let restTrace = 0.08 * smoothstep(0.68, 1.02, doppler) * (1.0 - smoothstep(1.45, 2.8, doppler));
     bandpassGain = restTrace + aftWin * uvIrGain * 4.5;
     let uvBeam = mix(0.85, 1.45, smoothstep(0.025, 0.35, doppler));
     beamFactor = pow(max(uvBeam, 1e-4), clamp(beamingGain, 0.0, 2.0));
+    effRelMag = mix(relMag, clamp(appMagV - 10.5, 2.5, 7.8), smoothstep(0.02, 0.15, aftWin));
+  } else if (absMagV > 11.5 && teff > 7000.0) {
+    // Cool degenerate white dwarf (e.g., Procyon B)
+    let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
+    beamFactor = mix(1.0, msBeam, 0.88);
+    effRelMag = clamp(appMagV - 3.6, 2.5, 7.8);
   } else {
     let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
     beamFactor = mix(1.0, msBeam, 0.88);
   }
 
+  let effFlux = exp(-0.921034 * (effRelMag - 1.5)) * 0.68;
   let skyGain = select(0.95, 1.18, skyMode >= 1) * starDensity * skyIntensity;
-  let totalLum = flux * skyGain * bandpassGain * beamFactor * wienCut;
+  let totalLum = effFlux * skyGain * bandpassGain * beamFactor * wienCut;
   if (totalLum < 0.0025) {
     return;
   }
 
   let rgb = clamp(col * totalLum, vec3f(0.0), vec3f(28.0));
-  let magBright = clamp((5.5 - relMag) / 7.0, 0.0, 1.0);
+  let magBright = clamp((5.5 - effRelMag) / 7.0, 0.0, 1.0);
   let coreSigmaPx = mix(0.54, 1.12, magBright);
   let quadRadiusPx = mix(2.2, 6.2, magBright);
 

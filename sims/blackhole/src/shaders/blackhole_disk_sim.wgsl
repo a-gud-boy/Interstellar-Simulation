@@ -122,20 +122,20 @@ fn cs_step(@builtin(global_invocation_id) id: vec3u) {
   let drDt = -orbitSpeed * (0.045 + 0.42 * plungeFac);
   let duRdR = 1.0 / max(2.0 * max(uvw.x, 0.04) * radialSpan, 0.25);
 
-  let phiU0 = fract(uvw.z - 0.5 * omegaK * INV_TAU * dtSim);
+  let phiU0 = fract(uvw.z + 0.5 * omegaK * INV_TAU * dtSim);
   let uR0 = clamp(uvw.x - 0.5 * drDt * duRdR * dtSim, 0.005, 0.995);
   let uY0 = clamp(uvw.y, 0.01, 0.99);
   let rMid = mix(rPlus * 1.04, rOuter, uR0 * uR0);
   let rmMid = max(rMid, rIsco * 0.85);
   let omegaMid = orbitSpeed * 1.45 / (rmMid * sqrt(rmMid) + 0.55 * a);
 
-  let phiPrev = fract(uvw.z - omegaMid * INV_TAU * dtSim);
+  let phiPrev = fract(uvw.z + omegaMid * INV_TAU * dtSim);
   let uRPrev = clamp(uvw.x - drDt * duRdR * dtSim, 0.005, 0.995);
   let prev = textureSampleLevel(uPrevDisk, sDiskWrap, vec3f(uRPrev, uY0, phiPrev), 0.0);
 
-  // Turbulent MRI dynamo forcing in co-moving spiral frame
+  // Turbulent dynamo forcing in co-moving trailing spiral frame (prograde dphi/dt < 0)
   let logR = log(max(r, 0.8));
-  let drivePhiU = phi * INV_TAU + 1.95 * logR * INV_TAU - omegaK * simTime * 0.18 * INV_TAU;
+  let drivePhiU = phi * INV_TAU - 1.95 * logR * INV_TAU + omegaK * simTime * 0.18 * INV_TAU;
   let driveN = textureSampleLevel(
     uVolumeNoise,
     sNoiseRepeat,

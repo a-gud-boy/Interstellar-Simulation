@@ -8,57 +8,19 @@ use egui::{
 use crate::sims::registry::{SIM_REGISTRY, SimCategory, registry_entry};
 use crate::sims::{HudMetadata, SimId, SimTheme};
 use crate::ui::theme::{
-    HUD_PAD, INST_BG, INST_BG_HOVER, INST_BORDER_STRONG, apply_dark_widget_visuals,
-    build_glass_shapes, display_family, draw_badge, draw_chevron_down_icon, draw_eye_icon,
-    draw_help_icon, draw_home_icon, draw_sliders_icon, draw_standalone_glass_pill,
-    paint_glass_panel, paint_top_accent_rule, semibold_family, tracked_job, with_alpha,
+    HUD_PAD, INST_BG, INST_BG_HOVER, INST_BORDER_STRONG, append_math_runs,
+    apply_dark_widget_visuals, build_glass_shapes, display_family, draw_badge,
+    draw_chevron_down_icon, draw_eye_icon, draw_help_icon, draw_home_icon, draw_sliders_icon,
+    draw_standalone_glass_pill, math_layout_job, paint_glass_panel, paint_top_accent_rule,
+    semibold_family, tracked_job, with_alpha,
 };
 use crate::ui::{HudAction, HudState};
-
-fn append_unit_with_subscripts(
-    job: &mut LayoutJob,
-    unit: &str,
-    main_fmt: &TextFormat,
-    sub_fmt: &TextFormat,
-) {
-    let mut i = 0;
-    let bytes = unit.as_bytes();
-    while i < unit.len() {
-        if bytes[i] == b'_' && i + 1 < unit.len() {
-            let sub_start = i + 1;
-            let mut sub_end = sub_start;
-            while sub_end < unit.len() {
-                let ch = unit[sub_end..].chars().next().unwrap();
-                if ch.is_alphanumeric() {
-                    sub_end += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if sub_end > sub_start {
-                job.append(&unit[sub_start..sub_end], 0.0, sub_fmt.clone());
-                i = sub_end;
-                continue;
-            }
-        }
-        let ch = unit[i..].chars().next().unwrap();
-        let next = i + ch.len_utf8();
-        job.append(&unit[i..next], 0.0, main_fmt.clone());
-        i = next;
-    }
-}
 
 fn telemetry_label_job(label: &str, unit: &str, theme: &SimTheme) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
-    let label_fmt = TextFormat {
-        font_id: FontId::proportional(9.8),
-        extra_letter_spacing: 0.65,
-        color: theme.text_muted,
-        valign: Align::Center,
-        ..Default::default()
-    };
-    job.append(label, 0.0, label_fmt);
+    let label_font = FontId::proportional(9.8);
+    append_math_runs(&mut job, label, &label_font, theme.text_muted, 0.65);
 
     if !unit.is_empty() {
         let unit_color = if let Some((warm, _, _)) = theme.warm {
@@ -66,22 +28,19 @@ fn telemetry_label_job(label: &str, unit: &str, theme: &SimTheme) -> LayoutJob {
         } else {
             with_alpha(theme.text_muted, 215)
         };
-        let main_fmt = TextFormat {
-            font_id: FontId::proportional(9.8),
-            extra_letter_spacing: 0.15,
-            color: unit_color,
-            valign: Align::Center,
-            ..Default::default()
-        };
-        let sub_fmt = TextFormat {
-            font_id: FontId::proportional(7.6),
-            extra_letter_spacing: 0.1,
-            color: unit_color,
-            valign: Align::BOTTOM,
-            ..Default::default()
-        };
-        job.append("  ", 0.0, main_fmt.clone());
-        append_unit_with_subscripts(&mut job, unit, &main_fmt, &sub_fmt);
+        let unit_font = FontId::proportional(9.8);
+        job.append(
+            "  ",
+            0.0,
+            TextFormat {
+                font_id: unit_font.clone(),
+                extra_letter_spacing: 0.15,
+                color: unit_color,
+                valign: Align::Center,
+                ..Default::default()
+            },
+        );
+        append_math_runs(&mut job, unit, &unit_font, unit_color, 0.15);
     }
     job
 }
@@ -178,7 +137,7 @@ pub(crate) fn draw_top_left_card(
                             let lbl_g = ui
                                 .painter()
                                 .layout_job(telemetry_label_job(cell.label, cell.unit, theme));
-                            let val_g = ui.painter().layout_job(tracked_job(
+                            let val_g = ui.painter().layout_job(math_layout_job(
                                 &cell.value,
                                 FontId::monospace(11.4),
                                 theme.text_primary,

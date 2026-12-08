@@ -81,6 +81,22 @@ struct StarflightPreset {
     auto_orbit: bool,
 }
 
+pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
+    PRESETS
+        .iter()
+        .enumerate()
+        .map(|(index, p)| super::PresetOracleRow {
+            sim: "starflight",
+            index,
+            id: p.meta.id,
+            exposure: p.exposure as f64,
+            fov_deg: p.fov_deg as f64,
+            key_name: "rapidity",
+            key_value: p.rapidity as f64,
+        })
+        .collect()
+}
+
 const PRESETS: [StarflightPreset; 6] = [
     StarflightPreset {
         meta: PresetMeta {
