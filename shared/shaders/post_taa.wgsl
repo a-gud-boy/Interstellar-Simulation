@@ -143,15 +143,16 @@ fn sampleHistoryCatmullRomComp(uv: vec2f, texelSize: vec2f) -> vec3f {
 
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4f {
-  let texelSize = u.texel_blend_prog.xy;
   let blendFactor = u.texel_blend_prog.z;
-  let progressive = u.texel_blend_prog.w > 0.5;
-
   let current = sanitizeHdr(textureSampleLevel(uCurrentTex, sLinear, in.uv, 0.0).rgb);
 
+  // Hard reset: bypass full-res history fetch, 3x3 neighborhood, and reprojection cleanly
   if (blendFactor >= 0.999) {
     return vec4f(current, 1.0);
   }
+
+  let texelSize = u.texel_blend_prog.xy;
+  let progressive = u.texel_blend_prog.w > 0.5;
 
   if (progressive) {
     let history = sanitizeHdr(textureSampleLevel(uHistoryTex, sLinear, in.uv, 0.0).rgb);
@@ -223,18 +224,24 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       } else if (!validInf && validFoc) {
         chosenUv = projFocus.xy;
       } else {
-        let hInfComp = sampleHistoryComp(projInf.xy);
-        let hFocComp = sampleHistoryComp(projFocus.xy);
-        let dInf = length(rgbToYCoCg(hInfComp) - curYcc);
-        let dFoc = length(rgbToYCoCg(hFocComp) - curYcc);
-        if (dInf + 0.002 < dFoc) {
-          chosenUv = projInf.xy;
-          quickHist = hInfComp;
-        } else {
+        let invTexel = 1.0 / max(texelSize, vec2f(1e-6));
+        let sepPx = length((projInf.xy - projFocus.xy) * invTexel);
+        if (sepPx < 0.5) {
           chosenUv = projFocus.xy;
-          quickHist = hFocComp;
+        } else {
+          let hInfComp = sampleHistoryComp(projInf.xy);
+          let hFocComp = sampleHistoryComp(projFocus.xy);
+          let dInf = length(rgbToYCoCg(hInfComp) - curYcc);
+          let dFoc = length(rgbToYCoCg(hFocComp) - curYcc);
+          if (dInf + 0.002 < dFoc) {
+            chosenUv = projInf.xy;
+            quickHist = hInfComp;
+          } else {
+            chosenUv = projFocus.xy;
+            quickHist = hFocComp;
+          }
+          reusedBilinear = true;
         }
-        reusedBilinear = true;
       }
     }
 

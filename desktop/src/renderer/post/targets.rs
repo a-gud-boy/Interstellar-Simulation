@@ -149,6 +149,7 @@ fn create_scaled_targets_unsubmitted(
     composite_format: wgpu::TextureFormat,
     render_w: u32,
     render_h: u32,
+    debug_readback: bool,
 ) -> ScaledTargets {
     let effective_scene_fmt = if scene_storage_required {
         wgpu::TextureFormat::Rgba16Float
@@ -206,7 +207,7 @@ fn create_scaled_targets_unsubmitted(
             wgpu::TextureUsages::STORAGE_BINDING,
         ));
         if i < BLOOM_MIP_COUNT - 1 {
-            let up_extra = if i == 0 {
+            let up_extra = if i == 0 && debug_readback {
                 wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC
             } else {
                 wgpu::TextureUsages::STORAGE_BINDING
@@ -234,13 +235,18 @@ fn create_scaled_targets_unsubmitted(
         taa_hdr_format,
         wgpu::TextureUsages::STORAGE_BINDING,
     );
+    let ana_b_extra = if debug_readback {
+        wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC
+    } else {
+        wgpu::TextureUsages::STORAGE_BINDING
+    };
     let ana_rt_b = RenderTarget::new(
         device,
         "ana-rt-b",
         ana_w,
         ana_h,
         taa_hdr_format,
-        wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        ana_b_extra,
     );
 
     let composite_rt = RenderTarget::new(
@@ -273,6 +279,7 @@ pub(super) fn create_scaled_targets(
     composite_format: wgpu::TextureFormat,
     render_w: u32,
     render_h: u32,
+    debug_readback: bool,
 ) -> ScaledTargets {
     let scaled = create_scaled_targets_unsubmitted(
         device,
@@ -282,6 +289,7 @@ pub(super) fn create_scaled_targets(
         composite_format,
         render_w,
         render_h,
+        debug_readback,
     );
     // Clear taa_rts, bloom_up_rts[0], ana_rt_b, composite_rt once on resize
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -313,6 +321,7 @@ pub(super) fn create_targets(
     render_h: u32,
     win_w: u32,
     win_h: u32,
+    debug_readback: bool,
 ) -> Targets {
     let scaled = create_scaled_targets_unsubmitted(
         device,
@@ -322,6 +331,7 @@ pub(super) fn create_targets(
         composite_format,
         render_w,
         render_h,
+        debug_readback,
     );
     let glass_w = (win_w / 4).max(64);
     let glass_h = (win_h / 4).max(64);
@@ -556,6 +566,10 @@ pub(super) fn create_scaled_bind_groups(
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
+                    resource: wgpu::BindingResource::Sampler(s_linear),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
                     resource: wgpu::BindingResource::TextureView(&t.bloom_up_rts[i].view),
                 },
             ],

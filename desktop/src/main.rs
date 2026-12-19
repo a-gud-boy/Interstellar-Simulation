@@ -23,7 +23,7 @@ use interstellar_desktop::renderer::{
     request_device_with_fallback,
 };
 use interstellar_desktop::settings::DesktopSettings;
-use interstellar_desktop::sims::{SimId, Simulation, create_simulation};
+use interstellar_desktop::sims::{SimId, Simulation, control_keys, create_simulation};
 use interstellar_desktop::ui::hud::HelpTab;
 use interstellar_desktop::ui::tour_data::preset_tour;
 use interstellar_desktop::ui::{
@@ -275,6 +275,9 @@ impl RuntimeState {
     fn enter_home(&mut self) {
         self.stop_recording(false);
         self.cancel_cinema_capture(None);
+        if let Some(sr) = &mut self.sim_rt {
+            sr.post.release_drag_cache();
+        }
         self.screen = AppScreen::Home;
         self.input.clear();
         self.hud.hud_hidden = false;
@@ -314,15 +317,19 @@ impl RuntimeState {
                 sim.apply_preset(idx);
             }
             if self.settings.has_saved {
-                sim.set_i32("quality", self.settings.quality_tier);
-                sim.set_i32("resolutionScale", self.settings.resolution_scale);
+                sim.set_i32(control_keys::QUALITY, self.settings.quality_tier);
+                sim.set_i32(
+                    control_keys::RESOLUTION_SCALE,
+                    self.settings.resolution_scale,
+                );
             }
-            if needs_procedural_sky(sim_id, sim.get_i32("skyMode"))
+            if needs_procedural_sky(sim_id, sim.get_i32(control_keys::SKY_MODE))
                 && assets.ensure_procedural_sky_a()
             {
                 sim.rebuild_bind_groups(&mut assets);
             }
-            let res_scale = (sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
+            let res_scale =
+                (sim.get_i32(control_keys::RESOLUTION_SCALE) as f32 / 100.0).clamp(0.5, 1.0);
             let mut post = PostPipeline::new_with_cache(
                 &assets.device,
                 &assets.queue,
@@ -364,16 +371,20 @@ impl RuntimeState {
                 sr.sim.apply_preset(idx);
             }
             if self.settings.has_saved {
-                sr.sim.set_i32("quality", self.settings.quality_tier);
                 sr.sim
-                    .set_i32("resolutionScale", self.settings.resolution_scale);
+                    .set_i32(control_keys::QUALITY, self.settings.quality_tier);
+                sr.sim.set_i32(
+                    control_keys::RESOLUTION_SCALE,
+                    self.settings.resolution_scale,
+                );
             }
-            if needs_procedural_sky(sim_id, sr.sim.get_i32("skyMode"))
+            if needs_procedural_sky(sim_id, sr.sim.get_i32(control_keys::SKY_MODE))
                 && sr.assets.ensure_procedural_sky_a()
             {
                 sr.sim.rebuild_bind_groups(&mut sr.assets);
             }
-            let res_scale = (sr.sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
+            let res_scale =
+                (sr.sim.get_i32(control_keys::RESOLUTION_SCALE) as f32 / 100.0).clamp(0.5, 1.0);
             if sr.post.resize(
                 &sr.assets.device,
                 &sr.assets.queue,
@@ -449,7 +460,8 @@ impl RuntimeState {
         self.surface.configure(&self.device, &self.surface_config);
 
         if let Some(sr) = &self.sim_rt {
-            let base = (sr.sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
+            let base =
+                (sr.sim.get_i32(control_keys::RESOLUTION_SCALE) as f32 / 100.0).clamp(0.5, 1.0);
             let eff = if self.interactive_scale_active {
                 (base * 0.75).max(0.375)
             } else {
@@ -565,7 +577,9 @@ impl RuntimeState {
         if sr.sim.auto_orbit() {
             sr.sim.toggle_auto_orbit();
         }
+        sr.post.release_drag_cache();
         sr.post.release_cinema_accum();
+        sr.post.set_cinema_accum_enabled(true);
         sr.post.reset_accumulation(true);
 
         self.cinema_capture = Some(CinemaCaptureState {
@@ -589,9 +603,7 @@ impl RuntimeState {
             if sr.sim.auto_orbit() != cc.prev_auto_orbit {
                 sr.sim.toggle_auto_orbit();
             }
-            if !cc.prev_paused {
-                sr.post.release_cinema_accum();
-            }
+            sr.post.set_cinema_accum_enabled(false);
         }
         self.hud.cinema_capture_active = false;
         self.hud.cinema_capture_samples = 0;
@@ -663,9 +675,7 @@ impl RuntimeState {
             if sr.sim.auto_orbit() != cc.prev_auto_orbit {
                 sr.sim.toggle_auto_orbit();
             }
-            if !cc.prev_paused {
-                sr.post.release_cinema_accum();
-            }
+            sr.post.set_cinema_accum_enabled(false);
         }
         self.needs_redraw = true;
     }
@@ -835,9 +845,12 @@ impl RuntimeState {
                     self.hud.dpr_cap = self.settings.dpr_cap;
                     self.hud.interactive_drag_scale = self.settings.interactive_drag_scale;
                     if let Some(sr) = &mut self.sim_rt {
-                        sr.sim.set_i32("quality", self.settings.quality_tier);
                         sr.sim
-                            .set_i32("resolutionScale", self.settings.resolution_scale);
+                            .set_i32(control_keys::QUALITY, self.settings.quality_tier);
+                        sr.sim.set_i32(
+                            control_keys::RESOLUTION_SCALE,
+                            self.settings.resolution_scale,
+                        );
                         sr.post.reset_accumulation(true);
                     }
                     let base_scale =
@@ -859,7 +872,8 @@ impl RuntimeState {
                         .sim_rt
                         .as_ref()
                         .map(|sr| {
-                            (sr.sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0)
+                            (sr.sim.get_i32(control_keys::RESOLUTION_SCALE) as f32 / 100.0)
+                                .clamp(0.5, 1.0)
                         })
                         .unwrap_or(1.0);
                     self.sync_post_resize(base_scale);
@@ -875,6 +889,9 @@ impl RuntimeState {
                     if !enabled {
                         self.drag_settle_until = None;
                         self.interactive_scale_active = false;
+                        if let Some(sr) = &mut self.sim_rt {
+                            sr.post.release_drag_cache();
+                        }
                     }
                     self.settings.has_saved = true;
                     self.settings.save();
@@ -960,14 +977,15 @@ impl RuntimeState {
                             .sim_rt
                             .as_ref()
                             .map(|sr| {
-                                (sr.sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0)
+                                (sr.sim.get_i32(control_keys::RESOLUTION_SCALE) as f32 / 100.0)
+                                    .clamp(0.5, 1.0)
                             })
                             .unwrap_or(1.0);
                         self.sync_post_resize(base_scale);
                     }
                     if let Some(sr) = &mut self.sim_rt {
-                        let cur_q = sr.sim.get_i32("quality");
-                        let cur_res = sr.sim.get_i32("resolutionScale");
+                        let cur_q = sr.sim.get_i32(control_keys::QUALITY);
+                        let cur_res = sr.sim.get_i32(control_keys::RESOLUTION_SCALE);
                         if resolution_changed || cur_q != self.settings.quality_tier {
                             self.settings.quality_tier = cur_q.clamp(0, 2);
                             self.settings.resolution_scale = cur_res;
@@ -1345,14 +1363,15 @@ impl RuntimeState {
 
             let sky_loaded_now = sr.assets.poll_background_sky();
             if sky_loaded_now
-                || (needs_procedural_sky(sr.sim.id(), sr.sim.get_i32("skyMode"))
+                || (needs_procedural_sky(sr.sim.id(), sr.sim.get_i32(control_keys::SKY_MODE))
                     && sr.assets.ensure_procedural_sky_a())
             {
                 sr.sim.rebuild_bind_groups(&mut sr.assets);
                 sr.post.reset_accumulation(true);
             }
 
-            let base_scale = (sr.sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
+            let base_scale =
+                (sr.sim.get_i32(control_keys::RESOLUTION_SCALE) as f32 / 100.0).clamp(0.5, 1.0);
             let effective_scale = (base_scale * drag_scale_factor).clamp(0.375, 1.0);
             if sr.post.resize(
                 &sr.assets.device,
@@ -1515,6 +1534,8 @@ impl RuntimeState {
                 probe_ran = true;
             }
 
+            // When paused and converged and only the cursor probe moved, skip both
+            // post-processing and glass blur so only the probe update executes.
             let show_glass = !self.hud.hud_hidden;
             if plan.run_post {
                 sr.post.encode_post_and_composite_timed(
@@ -1528,7 +1549,7 @@ impl RuntimeState {
                         None
                     },
                 );
-            } else if show_glass && sr.post.glass_blur_dirty {
+            } else if !probe_ran && show_glass && sr.post.glass_blur_dirty {
                 sr.post.encode_glass_blur(&mut encoder);
             }
 

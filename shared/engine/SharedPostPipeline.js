@@ -439,8 +439,9 @@ export class SharedPostPipeline {
           { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
           { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
           { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
           {
-            binding: 3,
+            binding: 4,
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
           },
@@ -845,7 +846,8 @@ export class SharedPostPipeline {
           { binding: 0, resource: { buffer: this.bloomUpUniformBufs[i] } },
           { binding: 1, resource: lowSrc.view },
           { binding: 2, resource: highSrc.view },
-          { binding: 3, resource: this.bloomUpRts[i].view },
+          { binding: 3, resource: this.sLinearClamp },
+          { binding: 4, resource: this.bloomUpRts[i].view },
         ],
       });
     }
@@ -1210,7 +1212,7 @@ export class SharedPostPipeline {
 
         pass.setPipeline(this.bloomUpPipeline);
         pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(dst.width / 16), Math.ceil(dst.height / 16), 1);
+        pass.dispatchWorkgroups(Math.ceil(dst.width / 8), Math.ceil(dst.height / 8), 1);
       }
     }
 
@@ -1225,10 +1227,10 @@ export class SharedPostPipeline {
     ) {
       pass.setPipeline(this.anaPipeline);
       pass.setBindGroup(0, this.anaBindGroup0);
-      pass.dispatchWorkgroups(Math.ceil(this.anaRtA.width / 64), this.anaRtA.height, 1);
+      pass.dispatchWorkgroups(Math.ceil(this.anaRtA.width / 256), this.anaRtA.height, 1);
 
       pass.setBindGroup(0, this.anaBindGroup1);
-      pass.dispatchWorkgroups(Math.ceil(this.anaRtB.width / 64), this.anaRtB.height, 1);
+      pass.dispatchWorkgroups(Math.ceil(this.anaRtB.width / 256), this.anaRtB.height, 1);
     }
 
     pass.end();

@@ -26,7 +26,7 @@ struct AnamorphicUniforms {
 @group(0) @binding(1) var uSrcTex: texture_2d<f32>;
 @group(0) @binding(2) var uDstTex: texture_storage_2d<rgba16float, write>;
 
-var<workgroup> sRow: array<Half3, 192>;
+var<workgroup> sRow: array<Half3, 384>;
 
 fn isolateHighlights(cIn: vec3f, threshold: Half) -> Half3 {
   let c = Half3(clamp(sanitizeVec3Zero(cIn), vec3f(0.0), vec3f(12.0)));
@@ -103,7 +103,7 @@ fn pass1SymPair(
   }
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn cs_main(
   @builtin(workgroup_id) wid: vec3u,
   @builtin(local_invocation_id) lid: vec3u,
@@ -122,14 +122,13 @@ fn cs_main(
   let passIdx   = i32(round(u.pass_pad.x));
 
   var baseX : i32 = 0;
-  var maxIdx : i32 = 127;
+  var maxIdx : i32 = 319;
   if (passIdx == 0) {
-    baseX = i32(wid.x * 64u) - 32;
-    maxIdx = 127;
+    baseX = i32(wid.x * 256u) - 32;
+    maxIdx = 319;
     let yUp = max(y - 1, 0);
     let yDn = min(y + 1, srcMaxY);
-    for (var k = 0u; k < 2u; k++) {
-      let idx = lid.x + k * 64u;
+    for (var idx = lid.x; idx < 320u; idx += 256u) {
       let sx = clamp(baseX + i32(idx), 0, srcMaxX);
       let s0 = textureLoad(uSrcTex, vec2i(sx, y), 0).rgb;
       let s1 = textureLoad(uSrcTex, vec2i(sx, yUp), 0).rgb;
@@ -139,10 +138,9 @@ fn cs_main(
                 + Half(0.25) * isolateHighlights(s2, threshold);
     }
   } else {
-    baseX = i32(wid.x * 64u) - 64;
-    maxIdx = 191;
-    for (var k = 0u; k < 3u; k++) {
-      let idx = lid.x + k * 64u;
+    baseX = i32(wid.x * 256u) - 64;
+    maxIdx = 383;
+    for (var idx = lid.x; idx < 384u; idx += 256u) {
       let sx = clamp(baseX + i32(idx), 0, srcMaxX);
       sRow[idx] = max(Half3(textureLoad(uSrcTex, vec2i(sx, y), 0).rgb), Half3(0.0));
     }

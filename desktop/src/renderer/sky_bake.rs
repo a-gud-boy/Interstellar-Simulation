@@ -240,8 +240,11 @@ pub(super) fn bake_volume_noise(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        let wg = VOLUME_SIZE.div_ceil(4);
-        pass.dispatch_workgroups(wg, wg, wg);
+        pass.dispatch_workgroups(
+            VOLUME_SIZE.div_ceil(8),
+            VOLUME_SIZE.div_ceil(8),
+            VOLUME_SIZE.div_ceil(4),
+        );
     }
     queue.submit([encoder.finish()]);
     (tex, view)

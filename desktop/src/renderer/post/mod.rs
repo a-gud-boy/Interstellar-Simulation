@@ -1,7 +1,7 @@
 pub mod passes;
 pub mod targets;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::shaders;
@@ -178,7 +178,10 @@ pub struct PostPipeline {
     was_progressive: bool,
     last_tuning: Option<PostTuning>,
     pub glass_blur_dirty: bool,
+    debug_readback: bool,
     drag_cache: Option<ScaledTargetBank>,
+    drag_cache_last_used: Option<Instant>,
+    drag_cache_idle_frames: u32,
     pub auto_exposure: bool,
     pub exposure_ev_bias: f32,
     auto_exposure_snap: bool,
@@ -225,6 +228,7 @@ pub struct PostPipeline {
     cinema_accum_bgs: Option<[[wgpu::BindGroup; 2]; 2]>,
     cinema_accum_dims: (u32, u32),
     cinema_accum_samples: u32,
+    cinema_accum_requested: bool,
     cinema_idle_frames: u32,
     cur_taa_cam: Option<TaaCameraFrame>,
     prev_taa_cam: Option<TaaCameraFrame>,
@@ -416,9 +420,10 @@ impl PostPipeline {
                 label: Some("bloom-up-compute-bgl"),
                 entries: &[
                     ubo_stage_entry(0, wgpu::ShaderStages::COMPUTE),
-                    tex2d_compute_entry(1),
+                    tex2d_compute_filterable_entry(1),
                     tex2d_compute_entry(2),
-                    storage_tex_write_entry(3, hdr_format),
+                    sampler_compute_entry(3),
+                    storage_tex_write_entry(4, hdr_format),
                 ],
             });
 
@@ -701,6 +706,7 @@ impl PostPipeline {
             render_height,
             window_width,
             window_height,
+            false,
         );
         let bgs = create_bind_groups(
             device,
@@ -751,7 +757,10 @@ impl PostPipeline {
             was_progressive: false,
             last_tuning: None,
             glass_blur_dirty: true,
+            debug_readback: false,
             drag_cache: None,
+            drag_cache_last_used: None,
+            drag_cache_idle_frames: 0,
             auto_exposure: false,
             exposure_ev_bias: 0.0,
             auto_exposure_snap: true,
@@ -795,6 +804,7 @@ impl PostPipeline {
             cinema_accum_bgs: None,
             cinema_accum_dims: (0, 0),
             cinema_accum_samples: 0,
+            cinema_accum_requested: false,
             cinema_idle_frames: 0,
             cur_taa_cam: None,
             prev_taa_cam: None,
@@ -885,6 +895,95 @@ impl PostPipeline {
         self.cinema_accum_dims = (0, 0);
         self.cinema_accum_samples = 0;
         self.cinema_idle_frames = 0;
+    }
+
+    pub fn set_cinema_accum_enabled(&mut self, enabled: bool) {
+        self.cinema_accum_requested = enabled;
+        if !enabled {
+            self.release_cinema_accum();
+        }
+    }
+
+    pub fn cinema_accum_enabled(&self) -> bool {
+        self.cinema_accum_requested
+    }
+
+    pub fn release_drag_cache(&mut self) {
+        self.drag_cache = None;
+        self.drag_cache_last_used = None;
+        self.drag_cache_idle_frames = 0;
+    }
+
+    pub fn has_drag_cache(&self) -> bool {
+        self.drag_cache.is_some()
+    }
+
+    /// Enables or disables `COPY_SRC` on intermediate HDR bloom/anamorphic targets
+    /// (disabled by default in production to save memory bandwidth & compression metadata;
+    /// enabled explicitly by GPU validation tests that read back intermediate HDR passes).
+    pub fn set_debug_readback(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enabled: bool) {
+        if self.debug_readback == enabled {
+            return;
+        }
+        self.debug_readback = enabled;
+        self.release_drag_cache();
+        let scaled_targets = create_scaled_targets(
+            device,
+            queue,
+            self.scene_hdr_format,
+            self.scene_storage_required,
+            self.hdr_format,
+            self.composite_format,
+            self.render_width,
+            self.render_height,
+            self.debug_readback,
+        );
+        let scaled_bgs = create_scaled_bind_groups(
+            device,
+            &self.taa_bgl,
+            &self.single_src_post_bgl,
+            &self.bloom_sampled_compute_bgl,
+            &self.bloom_up_compute_bgl,
+            &self.ana_compute_bgl,
+            &self.comp_bgl,
+            &self.blit_bgl,
+            &self.histogram_bgl,
+            &self.s_linear_clamp,
+            &self.taa_ubo,
+            &self.bloom_pre_ubo,
+            &self.bloom_down_ubos,
+            &self.bloom_up_ubos,
+            &self.ana_ubo_0,
+            &self.ana_ubo_1,
+            &self.comp_ubo,
+            &self.glass_ubo_0,
+            &self.histogram_ubo,
+            &self.histogram_buf,
+            &self.exposure_state_buf,
+            &scaled_targets,
+        );
+        self.scene_rt = scaled_targets.scene_rt;
+        self.taa_rts = scaled_targets.taa_rts;
+        self.bloom_down_rts = scaled_targets.bloom_down_rts;
+        self.bloom_up_rts = scaled_targets.bloom_up_rts;
+        self.ana_rt_a = scaled_targets.ana_rt_a;
+        self.ana_rt_b = scaled_targets.ana_rt_b;
+        self.composite_rt = scaled_targets.composite_rt;
+        self.taa_bgs = scaled_bgs.taa_bgs;
+        self.bloom_pre_bgs = scaled_bgs.bloom_pre_bgs;
+        self.bloom_down_bgs = scaled_bgs.bloom_down_bgs;
+        self.bloom_up_bgs = scaled_bgs.bloom_up_bgs;
+        self.ana_bg_0 = scaled_bgs.ana_bg_0;
+        self.ana_bg_1 = scaled_bgs.ana_bg_1;
+        self.comp_bgs = scaled_bgs.comp_bgs;
+        self.glass_bg_0 = scaled_bgs.glass_bg_0;
+        self.blit_bg = scaled_bgs.blit_bg;
+        self.histogram_bgs = scaled_bgs.histogram_bgs;
+        self.last_tuning = None;
+        self.glass_blur_dirty = true;
+        self.release_cinema_accum();
+        self.write_size_invariant_ubos(queue);
+        self.reset_accumulation(true);
     }
 
     pub fn cinema_accum_samples(&self) -> u32 {
@@ -1182,7 +1281,7 @@ impl PostPipeline {
 
         if win_changed {
             // Window dimensions changed: drop drag cache and rebuild both scaled + glass RTs
-            self.drag_cache = None;
+            self.release_drag_cache();
             let targets = create_targets(
                 device,
                 queue,
@@ -1194,6 +1293,7 @@ impl PostPipeline {
                 next_rh,
                 win_w,
                 win_h,
+                self.debug_readback,
             );
             let bgs = create_bind_groups(
                 device,
@@ -1269,6 +1369,8 @@ impl PostPipeline {
 
             cached.render_width = prev_rw;
             cached.render_height = prev_rh;
+            self.drag_cache_last_used = Some(Instant::now());
+            self.drag_cache_idle_frames = 0;
         } else {
             // Render-scale changed without window change: keep glass RTs intact and cache previous bank
             let scaled_targets = create_scaled_targets(
@@ -1280,6 +1382,7 @@ impl PostPipeline {
                 self.composite_format,
                 next_rw,
                 next_rh,
+                self.debug_readback,
             );
             let scaled_bgs = create_scaled_bind_groups(
                 device,
@@ -1339,6 +1442,8 @@ impl PostPipeline {
                 histogram_bgs: std::mem::replace(&mut self.histogram_bgs, scaled_bgs.histogram_bgs),
             };
             self.drag_cache = Some(old_bank);
+            self.drag_cache_last_used = Some(Instant::now());
+            self.drag_cache_idle_frames = 0;
         }
 
         self.last_tuning = None;
@@ -1354,7 +1459,7 @@ impl PostPipeline {
             return;
         }
         self.scene_storage_required = required;
-        self.drag_cache = None;
+        self.release_drag_cache();
         let effective_scene_fmt = if required {
             wgpu::TextureFormat::Rgba16Float
         } else {
@@ -1423,6 +1528,23 @@ impl PostPipeline {
         }
         if params.camera_moved {
             self.post_dirty = true;
+            if self.drag_cache.is_some() {
+                self.drag_cache_last_used = Some(Instant::now());
+                self.drag_cache_idle_frames = 0;
+            }
+        } else if self.drag_cache.is_some() {
+            self.drag_cache_idle_frames = self.drag_cache_idle_frames.saturating_add(1);
+            let elapsed = self
+                .drag_cache_last_used
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            let converged_paused = is_progressive && self.sample_count >= cap;
+            if (self.drag_cache_idle_frames >= 180 && elapsed >= Duration::from_secs(3))
+                || elapsed >= Duration::from_secs(5)
+                || converged_paused
+            {
+                self.release_drag_cache();
+            }
         }
 
         if is_progressive {
@@ -1516,7 +1638,7 @@ impl PostPipeline {
         plan: &FramePlan,
         mut profiler: Option<&mut GpuPassProfiler>,
     ) {
-        if plan.is_progressive {
+        if plan.is_progressive && self.cinema_accum_requested {
             if self.encode_cinema_accum_timed(
                 device,
                 queue,
@@ -1531,7 +1653,7 @@ impl PostPipeline {
             self.cinema_accum_samples = 0;
             if self.cinema_accum_buf.is_some() {
                 self.cinema_idle_frames = self.cinema_idle_frames.saturating_add(1);
-                if self.cinema_idle_frames >= 120 {
+                if !self.cinema_accum_requested || self.cinema_idle_frames >= 120 {
                     self.release_cinema_accum();
                 }
             }
@@ -1663,7 +1785,7 @@ impl PostPipeline {
                     let dst = &self.bloom_up_rts[i];
                     pass.set_pipeline(&self.bloom_up_pipeline);
                     pass.set_bind_group(0, &self.bloom_up_bgs[i], &[]);
-                    pass.dispatch_workgroups(dst.width.div_ceil(16), dst.height.div_ceil(16), 1);
+                    pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
                 }
             }
 
@@ -1671,10 +1793,18 @@ impl PostPipeline {
             if need_ana {
                 pass.set_pipeline(&self.ana_pipeline);
                 pass.set_bind_group(0, &self.ana_bg_0, &[]);
-                pass.dispatch_workgroups(self.ana_rt_a.width.div_ceil(64), self.ana_rt_a.height, 1);
+                pass.dispatch_workgroups(
+                    self.ana_rt_a.width.div_ceil(256),
+                    self.ana_rt_a.height,
+                    1,
+                );
 
                 pass.set_bind_group(0, &self.ana_bg_1, &[]);
-                pass.dispatch_workgroups(self.ana_rt_b.width.div_ceil(64), self.ana_rt_b.height, 1);
+                pass.dispatch_workgroups(
+                    self.ana_rt_b.width.div_ceil(256),
+                    self.ana_rt_b.height,
+                    1,
+                );
             }
         }
 

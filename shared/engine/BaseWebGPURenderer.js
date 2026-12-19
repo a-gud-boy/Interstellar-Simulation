@@ -411,8 +411,11 @@ export class BaseWebGPURenderer {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.noisePipeline);
     pass.setBindGroup(0, bg);
-    const wg = Math.ceil(volumeSize / 4);
-    pass.dispatchWorkgroups(wg, wg, wg);
+    pass.dispatchWorkgroups(
+      Math.ceil(volumeSize / 8),
+      Math.ceil(volumeSize / 8),
+      Math.ceil(volumeSize / 4)
+    );
     pass.end();
 
     device.queue.submit([encoder.finish()]);

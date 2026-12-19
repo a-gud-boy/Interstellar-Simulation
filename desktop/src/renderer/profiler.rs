@@ -8,7 +8,7 @@ const MAP_PENDING: u8 = 1;
 const MAP_READY: u8 = 2;
 const MAP_FAILED: u8 = 3;
 
-const MAX_QUERY_SLOTS: u32 = 64;
+const MAX_QUERY_SLOTS: u32 = 128;
 const RING_LEN: usize = 3;
 const HISTORY_LEN: usize = 60;
 
@@ -150,14 +150,10 @@ impl GpuPassProfiler {
         self.frame_cpu_start = Instant::now();
     }
 
-    pub fn timestamp_writes_for(
-        &mut self,
-        category: PassCategory,
-    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    fn allocate_slot_pair(&mut self, category: PassCategory) -> Option<(u32, u32)> {
         if !self.enabled || !self.hardware_supported {
             return None;
         }
-        let qs = self.query_set.as_ref()?;
         if self.next_slot + 2 > MAX_QUERY_SLOTS {
             return None;
         }
@@ -169,6 +165,18 @@ impl GpuPassProfiler {
             begin_idx,
             end_idx,
         });
+        Some((begin_idx, end_idx))
+    }
+
+    pub fn timestamp_writes_for(
+        &mut self,
+        category: PassCategory,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        if self.query_set.is_none() {
+            return None;
+        }
+        let (begin_idx, end_idx) = self.allocate_slot_pair(category)?;
+        let qs = self.query_set.as_ref()?;
         Some(wgpu::RenderPassTimestampWrites {
             query_set: qs,
             beginning_of_pass_write_index: Some(begin_idx),
@@ -180,21 +188,11 @@ impl GpuPassProfiler {
         &mut self,
         category: PassCategory,
     ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        if !self.enabled || !self.hardware_supported {
+        if self.query_set.is_none() {
             return None;
         }
+        let (begin_idx, end_idx) = self.allocate_slot_pair(category)?;
         let qs = self.query_set.as_ref()?;
-        if self.next_slot + 2 > MAX_QUERY_SLOTS {
-            return None;
-        }
-        let begin_idx = self.next_slot;
-        let end_idx = self.next_slot + 1;
-        self.next_slot += 2;
-        self.frame_passes.push(RecordedPass {
-            category,
-            begin_idx,
-            end_idx,
-        });
         Some(wgpu::ComputePassTimestampWrites {
             query_set: qs,
             beginning_of_pass_write_index: Some(begin_idx),
@@ -268,28 +266,12 @@ impl GpuPassProfiler {
                 slot.in_flight = false;
                 continue;
             }
-            let mut rm = 0.0_f64;
-            let mut taa = 0.0_f64;
-            let mut bl = 0.0_f64;
-            let mut comp = 0.0_f64;
-            if let Ok(view) = slot.buffer.slice(..).get_mapped_range() {
+            let (rm, taa, bl, comp) = if let Ok(view) = slot.buffer.slice(..).get_mapped_range() {
                 let timestamps: &[u64] = bytemuck::cast_slice(&view);
-                for p in &slot.passes {
-                    let b = timestamps.get(p.begin_idx as usize).copied().unwrap_or(0);
-                    let e = timestamps.get(p.end_idx as usize).copied().unwrap_or(0);
-                    if e >= b {
-                        let ms = ((e - b) as f64) * period;
-                        if ms < 500.0 {
-                            match p.category {
-                                PassCategory::Raymarch => rm += ms,
-                                PassCategory::Taa => taa += ms,
-                                PassCategory::Bloom => bl += ms,
-                                PassCategory::Composite => comp += ms,
-                            }
-                        }
-                    }
-                }
-            }
+                accumulate_pass_timings(&slot.passes, timestamps, period)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
             slot.buffer.unmap();
             slot.map_state.store(MAP_IDLE, Ordering::Release);
             slot.in_flight = false;
@@ -334,5 +316,109 @@ impl GpuPassProfiler {
             cpu_ms: self.cpu_ms,
             history: self.history.iter().copied().collect(),
         }
+    }
+}
+
+fn accumulate_pass_timings(
+    passes: &[RecordedPass],
+    timestamps: &[u64],
+    period_ms: f64,
+) -> (f64, f64, f64, f64) {
+    let mut rm = 0.0_f64;
+    let mut taa = 0.0_f64;
+    let mut bl = 0.0_f64;
+    let mut comp = 0.0_f64;
+    for p in passes {
+        let b = timestamps.get(p.begin_idx as usize).copied().unwrap_or(0);
+        let e = timestamps.get(p.end_idx as usize).copied().unwrap_or(0);
+        if e >= b {
+            let ms = ((e - b) as f64) * period_ms;
+            if ms < 500.0 {
+                match p.category {
+                    PassCategory::Raymarch => rm += ms,
+                    PassCategory::Taa => taa += ms,
+                    PassCategory::Bloom => bl += ms,
+                    PassCategory::Composite => comp += ms,
+                }
+            }
+        }
+    }
+    (rm, taa, bl, comp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_multiple_compute_passes_per_category_without_slot_collisions() {
+        // Simulate 4 multi-pass compute + render dispatches sharing Raymarch & Composite categories
+        let passes = vec![
+            RecordedPass {
+                category: PassCategory::Raymarch,
+                begin_idx: 0,
+                end_idx: 1,
+            },
+            RecordedPass {
+                category: PassCategory::Raymarch,
+                begin_idx: 2,
+                end_idx: 3,
+            },
+            RecordedPass {
+                category: PassCategory::Raymarch,
+                begin_idx: 4,
+                end_idx: 5,
+            },
+            RecordedPass {
+                category: PassCategory::Taa,
+                begin_idx: 6,
+                end_idx: 7,
+            },
+            RecordedPass {
+                category: PassCategory::Bloom,
+                begin_idx: 8,
+                end_idx: 9,
+            },
+            RecordedPass {
+                category: PassCategory::Composite,
+                begin_idx: 10,
+                end_idx: 11,
+            },
+            RecordedPass {
+                category: PassCategory::Composite,
+                begin_idx: 12,
+                end_idx: 13,
+            },
+        ];
+        // Verify disjoint slot indices
+        let mut seen = std::collections::HashSet::new();
+        for p in &passes {
+            assert!(seen.insert(p.begin_idx));
+            assert!(seen.insert(p.end_idx));
+            assert!(p.end_idx < MAX_QUERY_SLOTS);
+        }
+
+        // period_ms = 1e-6 (1 ns ticks -> ms)
+        let timestamps = [
+            1_000_000_u64,
+            2_500_000, // 1.5 ms
+            3_000_000,
+            4_250_000, // 1.25 ms
+            5_000_000,
+            5_750_000, // 0.75 ms -> total Raymarch = 3.5 ms
+            6_000_000,
+            6_500_000, // 0.5 ms TAA
+            7_000_000,
+            8_000_000, // 1.0 ms Bloom
+            9_000_000,
+            9_200_000, // 0.2 ms auto-exp histogram
+            9_300_000,
+            9_800_000, // 0.5 ms composite -> total Composite = 0.7 ms
+        ];
+        let (rm, taa, bl, comp) = accumulate_pass_timings(&passes, &timestamps, 1e-6);
+        assert!((rm - 3.5).abs() < 1e-6);
+        assert!((taa - 0.5).abs() < 1e-6);
+        assert!((bl - 1.0).abs() < 1e-6);
+        assert!((comp - 0.7).abs() < 1e-6);
     }
 }
