@@ -8,6 +8,8 @@ pub(super) const POINT_SOFTENING_FRAC: f64 = 0.015;
 pub(super) const SIE_CORE_FRAC: f64 = 0.035;
 pub(super) const NFW_CORE_FRAC: f64 = 0.04;
 pub(super) const NFW_RS_RATIO: f64 = 2.6;
+pub(super) const PROC_SUBHALO_BFRAC_BUDGET: f64 = 0.42;
+pub(super) const NFW_FOUR_KS: f64 = 1.5588027073065065;
 
 pub const MAX_SUBHALOS: usize = 256;
 pub const MAX_CUSTOM_CLUMPS: usize = 32;
@@ -144,6 +146,7 @@ pub fn generate_subhalo_catalog(count: usize) -> Vec<SubhaloDef> {
     }
 
     let mut rng = Mulberry32::new(0x4c45_4e53);
+    let mut raw_proc_sum = 0.0_f64;
     for i in SUBHALOS.len()..n {
         let u_rad = rng.next_f64();
         let angle = rng.next_f64() * std::f64::consts::TAU;
@@ -159,6 +162,7 @@ pub fn generate_subhalo_catalog(count: usize) -> Vec<SubhaloDef> {
         let y = r * angle.sin();
         let z = (z_rand * 2.0 - 1.0) * 1.15;
         let b_frac = 0.010 + 0.035 * u_mass.powf(2.2);
+        raw_proc_sum += b_frac;
         let core_frac = 0.06 + 0.08 * core_u;
         let ellip = 0.08 + 0.28 * ellip_u;
         let angle_rad = (pa_u - 0.5) * std::f64::consts::TAU;
@@ -178,6 +182,12 @@ pub fn generate_subhalo_catalog(count: usize) -> Vec<SubhaloDef> {
             angle_rad,
             temp_k,
         });
+    }
+    if raw_proc_sum > PROC_SUBHALO_BFRAC_BUDGET {
+        let scale = PROC_SUBHALO_BFRAC_BUDGET / raw_proc_sum;
+        for sh in out.iter_mut().skip(hero) {
+            sh.b_frac *= scale;
+        }
     }
     out
 }
@@ -497,9 +507,7 @@ pub fn eval_lens_field_with_catalog(
         let q4 = q2 * q2;
         let rs = NFW_RS_RATIO * theta_e;
         let core = NFW_CORE_FRAC * theta_e;
-        let x_e = theta_e / rs;
-        let g_xe = eval_nfw_functions(x_e).g;
-        let four_ks = (theta_e * x_e) / (rs * g_xe).max(1e-8);
+        let four_ks = NFW_FOUR_KS;
 
         let r2 = q2 * xp * xp + yp * yp + core * core;
         let r = r2.sqrt();

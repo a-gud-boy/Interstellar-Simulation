@@ -234,7 +234,7 @@ export class Renderer extends BaseWebGPURenderer {
     this.splatAccumBuf = device.createBuffer({
       label: 'tde-splat-accum-storage',
       size: SPLAT_TOTAL_VOXELS * 32,
-      usage: GPUBufferUsage.STORAGE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
     const makeDebrisTex = (label) =>
@@ -324,8 +324,8 @@ export class Renderer extends BaseWebGPURenderer {
     }
   }
 
-  _writeTdeParticleUniforms(state, simTime, dtSim) {
-    const tel = computeTdeTelemetry(state);
+  _writeTdeParticleUniforms(state, simTime, dtSim, precomputedTel = null) {
+    const tel = precomputedTel || computeTdeTelemetry(state);
     const f = this._tdeParticleF32;
     const coreWorld = rotateTiltVec(tel.corePosLocal, tel.streamTiltRad);
     const shockWorld = rotateTiltVec(tel.shockPosLocal, tel.streamTiltRad);
@@ -364,14 +364,9 @@ export class Renderer extends BaseWebGPURenderer {
   }
 
   _encodeSplatSequence(encoder) {
-    const wgClear = Math.ceil(SPLAT_TOTAL_VOXELS / 256);
     const wgPart = Math.ceil(TDE_PARTICLE_COUNT / 128);
 
-    const pClr = encoder.beginComputePass({ label: 'tde-splat-clear' });
-    pClr.setPipeline(this.tdeSplatClearPipeline);
-    pClr.setBindGroup(0, this.tdeSplatClearBg);
-    pClr.dispatchWorkgroups(wgClear, 1, 1);
-    pClr.end();
+    encoder.clearBuffer(this.splatAccumBuf, 0, this.splatAccumBuf.size);
 
     const pDep = encoder.beginComputePass({ label: 'tde-splat-deposit' });
     pDep.setPipeline(this.tdeSplatDepositPipeline);
@@ -386,11 +381,10 @@ export class Renderer extends BaseWebGPURenderer {
     pRes.end();
   }
 
-  _encodeTdeParticlesAndSplat(encoder, state, simTime, dtSec, isProgressive) {
+  _encodeTdeParticlesAndSplat(encoder, state, simTime, dtSec, isProgressive, precomputedTel = null) {
     if (
       !this.tdeParticlesInitPipeline ||
       !this.tdeParticlesStepPipeline ||
-      !this.tdeSplatClearPipeline ||
       !this.tdeSplatDepositPipeline ||
       !this.tdeSplatResolvePipeline
     ) {
@@ -414,7 +408,7 @@ export class Renderer extends BaseWebGPURenderer {
         Math.abs(m6 - p[2]) > 5e-2 ||
         Math.abs(mStar - p[3]) > 5e-2 ||
         Math.abs(tilt - p[4]) > 0.25 ||
-        Math.abs(phase - p[5]) > 0.14 ||
+        Math.abs(phase - p[5]) > 0.35 ||
         phaseJump
       ) {
         needReset = true;
@@ -424,7 +418,7 @@ export class Renderer extends BaseWebGPURenderer {
 
     const wgPart = Math.ceil(TDE_PARTICLE_COUNT / 128);
     if (needReset) {
-      this._writeTdeParticleUniforms(state, simTime, 0.045);
+      this._writeTdeParticleUniforms(state, simTime, 0.055, precomputedTel);
 
       const pInit = encoder.beginComputePass({ label: 'tde-particles-init' });
       pInit.setPipeline(this.tdeParticlesInitPipeline);
@@ -432,23 +426,15 @@ export class Renderer extends BaseWebGPURenderer {
       pInit.dispatchWorkgroups(wgPart, 1, 1);
       pInit.end();
 
-      // Seed voxel grid, run 6 Kerr steps, re-splat so velocity dispersion triggers shock heating, run 6 more steps, final splat
+      // Seed voxel grid, run 4 coalesced Kerr warmup steps so dispersion triggers shock heating, then final splat
       this._encodeSplatSequence(encoder);
-      for (let i = 0; i < 6; i++) {
-        const pStep = encoder.beginComputePass({ label: 'tde-particles-warmup' });
-        pStep.setPipeline(this.tdeParticlesStepPipeline);
-        pStep.setBindGroup(0, this.tdeParticlesBindGroup);
-        pStep.dispatchWorkgroups(wgPart, 1, 1);
-        pStep.end();
+      const pWarm = encoder.beginComputePass({ label: 'tde-particles-warmup' });
+      pWarm.setPipeline(this.tdeParticlesStepPipeline);
+      pWarm.setBindGroup(0, this.tdeParticlesBindGroup);
+      for (let i = 0; i < 4; i++) {
+        pWarm.dispatchWorkgroups(wgPart, 1, 1);
       }
-      this._encodeSplatSequence(encoder);
-      for (let i = 0; i < 6; i++) {
-        const pStep = encoder.beginComputePass({ label: 'tde-particles-warmup2' });
-        pStep.setPipeline(this.tdeParticlesStepPipeline);
-        pStep.setBindGroup(0, this.tdeParticlesBindGroup);
-        pStep.dispatchWorkgroups(wgPart, 1, 1);
-        pStep.end();
-      }
+      pWarm.end();
       this._encodeSplatSequence(encoder);
 
       this._particlesReset = false;
@@ -460,14 +446,13 @@ export class Renderer extends BaseWebGPURenderer {
     const flow = Number(state?.flowSpeed ?? 1.15);
     if (!isProgressive && dtSec > 0.0 && flow > 0.001) {
       const dtSub = Math.min(Math.max(dtSec, 0.004), 0.033) * 0.45 * 0.5;
-      this._writeTdeParticleUniforms(state, simTime, dtSub);
-      for (let sub = 0; sub < 2; sub++) {
-        const pStep = encoder.beginComputePass({ label: 'tde-particles-step' });
-        pStep.setPipeline(this.tdeParticlesStepPipeline);
-        pStep.setBindGroup(0, this.tdeParticlesBindGroup);
-        pStep.dispatchWorkgroups(wgPart, 1, 1);
-        pStep.end();
-      }
+      this._writeTdeParticleUniforms(state, simTime, dtSub, precomputedTel);
+      const pStep = encoder.beginComputePass({ label: 'tde-particles-step' });
+      pStep.setPipeline(this.tdeParticlesStepPipeline);
+      pStep.setBindGroup(0, this.tdeParticlesBindGroup);
+      pStep.dispatchWorkgroups(wgPart, 1, 1);
+      pStep.dispatchWorkgroups(wgPart, 1, 1);
+      pStep.end();
       this._encodeSplatSequence(encoder);
       this.particlesSimulated = true;
     }
@@ -477,12 +462,12 @@ export class Renderer extends BaseWebGPURenderer {
     this._rebuildTdeBindGroup();
   }
 
-  _writeTdeUniforms(state, camData, simTime, jitterX, jitterY) {
+  _writeTdeUniforms(state, camData, simTime, jitterX, jitterY, precomputedTel = null) {
     const f = this._tdeF32;
     const i = this._tdeI32;
     const basis = camData.basis;
     const skyRot = state.skyRotation || [0.38, 0.16];
-    const tel = computeTdeTelemetry(state);
+    const tel = precomputedTel || computeTdeTelemetry(state);
 
     f[0] = this.width;
     f[1] = this.height;
@@ -534,7 +519,7 @@ export class Renderer extends BaseWebGPURenderer {
     i[38] = state.quality | 0;
     i[39] = tel.swallowedDirect ? 1 : 0;
 
-    writeTdeFrameConstants(f, 40, state, camData);
+    writeTdeFrameConstants(f, 40, state, camData, tel);
     this.device.queue.writeBuffer(this.tdeUniformBuf, 0, this._tdeBufData);
   }
 
@@ -542,8 +527,9 @@ export class Renderer extends BaseWebGPURenderer {
     if ((state?.skyMode | 0) === 2 && !this._procSkyBaked) {
       this._ensureProceduralSky();
     }
-    this._encodeTdeParticlesAndSplat(encoder, state, simTime, dtSec, isProgressive);
-    this._writeTdeUniforms(state, camData, simTime, jitterX, jitterY);
+    const tel = computeTdeTelemetry(state);
+    this._encodeTdeParticlesAndSplat(encoder, state, simTime, dtSec, isProgressive, tel);
+    this._writeTdeUniforms(state, camData, simTime, jitterX, jitterY, tel);
     this.cursorProbe?.prepareFrame(this.width, this.height, this.frameIndex, {
       forceDisable: Boolean(opts.disableProbe),
     });

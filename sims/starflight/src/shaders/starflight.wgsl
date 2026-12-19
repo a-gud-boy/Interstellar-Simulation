@@ -117,6 +117,25 @@ fn evalPlanckBeam(tBase: f32, dBeam: f32, beamingGain: f32) -> f32 {
   return pow(max(baseRatio, 1e-5), clamp(beamingGain, 0.0, 2.0));
 }
 
+// Point-source Planck beaming with exact -2*log(d) solid-angle aberration factor (parity with star_catalog.wgsl)
+fn evalPointPlanckBeam(tBase: f32, dBeam: f32, beamingGain: f32) -> f32 {
+  let t0 = max(tBase, 250.0);
+  let d = max(dBeam, 1e-4);
+  let t1 = max(t0 * d, 40.0);
+
+  let logR = logExpm1(PLANCK_VIS_K / t0) - logExpm1(PLANCK_VIS_K / t1) - 2.0 * log(d);
+  var baseRatio : f32;
+  if (logR >= 0.0) {
+    let rawGain = exp(min(logR * 0.572, 12.0));
+    let excess = rawGain - 1.0;
+    baseRatio = 1.0 + excess / (1.0 + excess / 11.2);
+  } else {
+    let absL = -logR;
+    baseRatio = exp(-0.55 * absL / (1.0 + 0.16 * absL) - 0.022 * absL);
+  }
+  return pow(max(baseRatio, 1e-5), clamp(beamingGain, 0.0, 2.0));
+}
+
 fn evalPlanckChroma(tObs: f32) -> vec3f {
   let bbRaw = sampleBlackbody(tObs);
   // Deepen sub-800 K Wien tail toward velvety ruby-crimson
@@ -253,7 +272,7 @@ fn evalSpectralStarLayer(
     tEmit = mix(750.0, 1900.0, ry);
     let fwdIgnite = smoothstep(1.30, 2.45, doppler);
     bandpassGain = fwdIgnite * uvIrGain * 1.95;
-    let irBeam = evalPlanckBeam(2600.0, max(doppler * 0.55, 1.0), beamingGain);
+    let irBeam = evalPointPlanckBeam(2600.0, max(doppler * 0.55, 1.0), beamingGain);
     beamFactor = mix(1.0, irBeam, 0.65);
   } else if (spectralClass == 2) {
     // Hot UV O/B stars & White Dwarfs (14000K..95000K): crisp warm-amber to sapphire-white aft pinpoints
@@ -267,7 +286,7 @@ fn evalSpectralStarLayer(
     // Main sequence OBAFGKM (2800K..22000K)
     tEmit = 2800.0 * exp((ry * ry * 0.84 + ry * 0.16) * 2.061423);
     bandpassGain = 1.0;
-    let msBeam = evalPlanckBeam(tEmit, doppler, beamingGain);
+    let msBeam = evalPointPlanckBeam(tEmit, doppler, beamingGain);
     beamFactor = mix(1.0, msBeam, 0.88);
   }
 
@@ -581,36 +600,66 @@ fn defaultAsteroidParams() -> AsteroidParams {
   return ap;
 }
 
-// Per-cell deterministic 3D orientation, triaxial axes & regolith seed precomputed once per march/shade
+// Precomputed 16-entry mod-16 corridor flanking positions and asteroid orientation/axes/seed tables
+var<private> PROBE_CELL_OFFSETS: array<vec3f, 16> = array<vec3f, 16>(
+  vec3f(-9.057359, 0.020763, 9.391713),
+  vec3f(-8.299449, -1.315547, 8.673362),
+  vec3f(-9.030091, 0.582136, 6.911514),
+  vec3f(-8.707069, -0.618660, 8.440122),
+  vec3f(-9.050136, -0.696818, 8.625804),
+  vec3f(-8.217285, 0.055527, 8.544968),
+  vec3f(-8.394046, -0.366261, 8.159828),
+  vec3f(-8.493880, 0.274936, 9.614457),
+  vec3f(-8.729187, 0.192301, 7.281091),
+  vec3f(-8.247246, -0.049073, 8.229368),
+  vec3f(-9.271388, 0.605624, 7.332190),
+  vec3f(-9.294851, 0.117911, 9.325746),
+  vec3f(-8.759595, -1.023003, 7.891053),
+  vec3f(-9.230952, -1.102405, 7.087907),
+  vec3f(-8.549692, 0.264603, 8.692911),
+  vec3f(-9.019626, 0.819618, 9.697891)
+);
+
+var<private> AST_CELL_OFFSETS: array<vec3f, 16> = array<vec3f, 16>(
+  vec3f(9.181810, 1.336024, 22.278924),
+  vec3f(8.250437, 0.710395, 24.493679),
+  vec3f(8.291234, -1.232308, 22.937386),
+  vec3f(7.984775, 1.503593, 21.628851),
+  vec3f(9.125826, 1.757753, 23.688563),
+  vec3f(8.679802, 1.802421, 21.793111),
+  vec3f(8.106039, 1.726622, 25.818060),
+  vec3f(8.136291, 1.191857, 24.802321),
+  vec3f(8.202050, 0.124396, 23.102002),
+  vec3f(8.949695, -1.067234, 22.545542),
+  vec3f(8.607911, 1.809897, 23.010963),
+  vec3f(9.289392, 0.339828, 23.828841),
+  vec3f(9.290401, -0.821368, 21.799186),
+  vec3f(8.170541, -0.806947, 21.961756),
+  vec3f(8.002711, 1.551040, 25.081289),
+  vec3f(8.621654, -0.200332, 23.162790)
+);
+
+var<private> ASTEROID_TABLE: array<AsteroidParams, 16> = array<AsteroidParams, 16>(
+  AsteroidParams(mat3x3f(vec3f(-0.780720, -0.185112, 0.596833), vec3f(0.456294, 0.483677, 0.746895), vec3f(-0.426933, 0.855448, -0.293151)), vec3f(0.807148, 0.950889, 0.721878), vec3f(0.651488, 0.904190, 0.521108), 1.051648, vec3f(0.513982, 0.502536, 0.382612)),
+  AsteroidParams(mat3x3f(vec3f(-0.362445, 0.363320, 0.858273), vec3f(0.145205, 0.931656, -0.333065), vec3f(-0.920624, 0.003908, -0.390430)), vec3f(0.717437, 1.248548, 0.729449), vec3f(0.514716, 1.558873, 0.532095), 0.800930, vec3f(0.094332, 0.480893, 0.000202)),
+  AsteroidParams(mat3x3f(vec3f(-0.442313, -0.663926, -0.602960), vec3f(-0.823392, 0.034120, 0.566446), vec3f(-0.355506, 0.747019, -0.561764)), vec3f(0.935047, 1.275943, 0.697908), vec3f(0.874313, 1.628030, 0.487076), 0.783734, vec3f(0.461519, 0.447750, 0.467742)),
+  AsteroidParams(mat3x3f(vec3f(-0.124158, -0.964164, 0.234462), vec3f(-0.509266, 0.264714, 0.818886), vec3f(-0.851606, -0.017733, -0.523883)), vec3f(0.715306, 1.046814, 0.960683), vec3f(0.511663, 1.095821, 0.922912), 0.955279, vec3f(0.297604, 0.246332, 0.015361)),
+  AsteroidParams(mat3x3f(vec3f(0.074324, -0.402750, 0.912288), vec3f(0.804117, 0.565267, 0.184038), vec3f(-0.589807, 0.719907, 0.365871)), vec3f(0.736611, 0.951703, 0.677001), vec3f(0.542596, 0.905738, 0.458330), 1.050748, vec3f(0.400473, 0.290655, 0.742716)),
+  AsteroidParams(mat3x3f(vec3f(0.517426, 0.462159, 0.720194), vec3f(-0.457024, 0.860780, -0.224024), vec3f(-0.723464, -0.213230, 0.656607)), vec3f(0.783554, 0.997841, 0.878194), vec3f(0.613957, 0.995687, 0.771225), 1.002163, vec3f(0.323640, 0.392312, 0.143723)),
+  AsteroidParams(mat3x3f(vec3f(-0.895001, 0.430327, 0.117437), vec3f(0.380087, 0.873514, -0.304152), vec3f(-0.233468, -0.227580, -0.945357)), vec3f(0.920802, 1.214533, 0.678678), vec3f(0.847876, 1.475090, 0.460603), 0.823362, vec3f(0.552469, 0.141199, 0.516303)),
+  AsteroidParams(mat3x3f(vec3f(-0.801676, 0.236770, 0.548867), vec3f(-0.549139, -0.654445, -0.519758), vec3f(0.236140, -0.718082, 0.654673)), vec3f(0.997887, 0.866867, 0.763374), vec3f(0.995779, 0.751459, 0.582740), 1.002117, vec3f(0.530928, 0.617095, 0.021444)),
+  AsteroidParams(mat3x3f(vec3f(0.879064, 0.291482, -0.377206), vec3f(-0.136492, -0.604250, -0.785017), vec3f(-0.456745, 0.741566, -0.491389)), vec3f(0.921122, 1.011807, 0.679751), vec3f(0.848466, 1.023753, 0.462062), 0.988331, vec3f(0.181657, 0.652173, 0.524177)),
+  AsteroidParams(mat3x3f(vec3f(0.862534, 0.225795, -0.452827), vec3f(-0.288243, 0.954774, -0.072955), vec3f(0.415874, 0.193451, 0.888609)), vec3f(0.819461, 0.878238, 0.760840), vec3f(0.671516, 0.771303, 0.578877), 1.138643, vec3f(0.751578, 0.348060, 0.697499)),
+  AsteroidParams(mat3x3f(vec3f(-0.745752, 0.664071, -0.053511), vec3f(-0.363696, -0.338500, 0.867838), vec3f(0.558193, 0.666654, 0.493957)), vec3f(0.735628, 0.900045, 0.744708), vec3f(0.541148, 0.810081, 0.554590), 1.111055, vec3f(0.165344, 0.190013, 0.565513)),
+  AsteroidParams(mat3x3f(vec3f(0.502919, -0.368744, 0.781729), vec3f(0.841265, 0.416387, -0.344811), vec3f(-0.198355, 0.831054, 0.519620)), vec3f(1.006212, 1.105096, 0.696693), vec3f(1.012463, 1.221236, 0.485382), 0.904899, vec3f(0.133561, 0.596420, 0.576712)),
+  AsteroidParams(mat3x3f(vec3f(-0.247972, 0.164363, 0.954722), vec3f(-0.645517, -0.762881, -0.036326), vec3f(0.722369, -0.625298, 0.295272)), vec3f(0.695407, 0.995132, 0.829829), vec3f(0.483591, 0.990287, 0.688616), 1.004892, vec3f(0.621706, 0.150860, 0.730830)),
+  AsteroidParams(mat3x3f(vec3f(0.366551, -0.175638, 0.913669), vec3f(-0.051419, -0.984343, -0.168595), vec3f(0.928976, 0.014819, -0.369843)), vec3f(0.729556, 1.205572, 0.864080), vec3f(0.532252, 1.453404, 0.746635), 0.829482, vec3f(0.710348, 0.300788, 0.321540)),
+  AsteroidParams(mat3x3f(vec3f(-0.434719, 0.782263, 0.446187), vec3f(0.249658, -0.371350, 0.894299), vec3f(0.865269, 0.500163, -0.033866)), vec3f(0.705610, 1.086876, 0.827148), vec3f(0.497885, 1.181300, 0.684174), 0.920068, vec3f(0.271892, 0.730537, 0.039952)),
+  AsteroidParams(mat3x3f(vec3f(0.256692, 0.455182, -0.852595), vec3f(0.962754, -0.197947, 0.184178), vec3f(-0.084934, -0.868117, -0.489040)), vec3f(0.731469, 0.959107, 0.910411), vec3f(0.535047, 0.919886, 0.828848), 1.042636, vec3f(0.032607, 0.256905, 0.123708))
+);
+
 fn makeAsteroidParams(cellMod: i32) -> AsteroidParams {
-  let fm = f32(cellMod);
-  let h = hash33f(vec3f(fm * 1.73 + 5.1, fm * 2.91 + 13.7, fm * 4.19 + 29.3));
-  let yaw = h.x * TAU;
-  let pitch = (h.y - 0.5) * 2.4;
-  let roll = h.z * TAU;
-
-  let cy = cos(yaw); let sy = sin(yaw);
-  let cp = cos(pitch); let sp = sin(pitch);
-  let cr = cos(roll); let sr = sin(roll);
-
-  let ha = hash33f(vec3f(fm * 5.31 + 2.7, fm * 1.17 + 17.9, fm * 3.83 + 41.1));
-  let axes = vec3f(
-    mix(0.96, 1.44, ha.x),
-    mix(0.78, 1.16, ha.y),
-    mix(1.02, 1.50, ha.z)
-  );
-
-  var ap: AsteroidParams;
-  ap.rot = mat3x3f(
-    vec3f(cr * cy - sr * sp * sy, sr * cy + cr * sp * sy, -cp * sy),
-    vec3f(-sr * cp, cr * cp, sp),
-    vec3f(cr * sy + sr * sp * cy, sr * sy - cr * sp * cy, cp * cy)
-  );
-  ap.invAxes = vec3f(1.0) / axes;
-  ap.invAxes2 = ap.invAxes * ap.invAxes;
-  ap.minAxis = min(axes.x, min(axes.y, axes.z));
-  ap.seedOff = hash33f(vec3f(fm * 2.13 + 9.4, fm * 3.67 + 1.9, fm * 1.41 + 27.5)) * 0.77;
-  return ap;
+  return ASTEROID_TABLE[u32(cellMod) & 15u];
 }
 
 fn evalHeroCrater(uDir: vec3f, axis: vec3f, angRad: f32, depth: f32) -> f32 {
@@ -743,6 +792,16 @@ fn marchObject(
     return res;
   }
 
+  // Hollow-cylinder inner cull for Ring Gate: zero geometry exists for r_xy < 5.85.
+  // Because |p.xy(t)|^2 is convex on [t0, t1], its maximum occurs at the endpoints t0 or t1.
+  if (objId == 0) {
+    let p0xy = (ro.xy + t0 * rd.xy) - center.xy;
+    let p1xy = (ro.xy + t1 * rd.xy) - center.xy;
+    if (max(dot(p0xy, p0xy), dot(p1xy, p1xy)) < 5.85 * 5.85) {
+      return res;
+    }
+  }
+
   var astP = defaultAsteroidParams();
   if (objId == 2) {
     astP = makeAsteroidParams(cellMod);
@@ -770,7 +829,9 @@ fn marchObject(
 fn traceCorridorGeometry(ro: vec3f, rd: vec3f) -> HitInfo {
   var best: HitInfo;
   best.hit = false;
-  best.t = MAX_TRACE_DIST;
+  // All corridor objects lie within cylinder r_xy < 11.8 (origin is at xy = (0, 0))
+  let rdXY = length(rd.xy);
+  best.t = select(MAX_TRACE_DIST, min(MAX_TRACE_DIST, 11.8 / rdXY), rdXY > 1e-4);
   best.objId = -1;
   best.cellMod = 0;
   best.localPos = vec3f(0.0);
@@ -783,8 +844,8 @@ fn traceCorridorGeometry(ro: vec3f, rd: vec3f) -> HitInfo {
     let cellMod = ((cellK % 16) + 16) % 16;
     let cellZ = f32(cellK) * CELL_Z;
 
-    // Conservative Z-slab early termination for distant cells
-    if (c >= 2) {
+    // Conservative Z-slab early termination for distant cells (tightened by corridor exit cylinder)
+    if (c >= 1) {
       let distZ = select(max(0.0, ro.z - (cellZ + CELL_Z)), max(0.0, cellZ - ro.z), stepK > 0);
       if (distZ > best.t * abs(rd.z) + 1.0) {
         break;
@@ -797,24 +858,16 @@ fn traceCorridorGeometry(ro: vec3f, rd: vec3f) -> HitInfo {
       best = h0;
     }
 
-    // Deterministic mod-16 per-cell flanking offsets (central tunnel r_xy < 5.6 strictly clear)
-    let fm = f32(cellMod);
-    let hProbe = hash33f(vec3f(fm * 1.37 + 3.1, fm * 2.71 + 7.3, fm * 0.89 + 11.7));
-    let probeX = -(8.15 + 1.15 * hProbe.x);
-    let probeY = mix(-1.45, 1.15, hProbe.y);
-    let probeZ = cellZ + 8.5 + (hProbe.z - 0.5) * 3.2;
-
-    let h1 = marchObject(ro, rd, vec3f(probeX, probeY, probeZ), 2.30, 0.4, best.t, 1, cellMod, 0.0);
+    // Precomputed mod-16 per-cell flanking offsets (central tunnel r_xy < 5.6 strictly clear)
+    let uMod = u32(cellMod) & 15u;
+    let pOff = PROBE_CELL_OFFSETS[uMod];
+    let h1 = marchObject(ro, rd, vec3f(pOff.x, pOff.y, cellZ + pOff.z), 2.30, 0.4, best.t, 1, cellMod, 0.0);
     if (h1.hit && h1.t < best.t) {
       best = h1;
     }
 
-    let hAst = hash33f(vec3f(fm * 3.17 + 19.3, fm * 1.93 + 5.7, fm * 4.11 + 23.1));
-    let astX = 7.95 + 1.35 * hAst.x;
-    let astY = mix(-1.30, 2.05, hAst.y);
-    let astZ = cellZ + 23.8 + (hAst.z - 0.5) * 4.6;
-
-    let h2 = marchObject(ro, rd, vec3f(astX, astY, astZ), 1.95, 0.4, best.t, 2, cellMod, 0.0);
+    let aOff = AST_CELL_OFFSETS[uMod];
+    let h2 = marchObject(ro, rd, vec3f(aOff.x, aOff.y, cellZ + aOff.z), 1.95, 0.4, best.t, 2, cellMod, 0.0);
     if (h2.hit && h2.t < best.t) {
       best = h2;
     }
@@ -1153,7 +1206,6 @@ fn integrateCorridorVolume(
   tEnd: f32,
   bn: vec4f,
   quality: i32,
-  simTime: f32,
   doppler: f32,
   dColor: f32,
   beamingGain: f32,
@@ -1169,12 +1221,15 @@ fn integrateCorridorVolume(
     return vec4f(0.0, 0.0, 0.0, 1.0);
   }
 
-  var nSteps : i32 = 20;
+  var baseSteps : i32 = 20;
   if (quality <= 0) {
-    nSteps = 14;
+    baseSteps = 14;
   } else if (quality >= 2) {
-    nSteps = 28;
+    baseSteps = 28;
   }
+  // Scale march steps dynamically with ray segment length so foreground hits skip wasted samples
+  let segFrac = clamp((tEnd - tStart) / (VOL_MAX_DIST - tStart), 0.18, 1.0);
+  let nSteps = max(4, i32(ceil(f32(baseSteps) * segFrac)));
 
   let invStreakZ = 0.038 / max(dustStreakScale, 0.25);
   let invStreakFineZ = 0.082 / max(dustStreakScale, 0.25);
@@ -1213,27 +1268,34 @@ fn integrateCorridorVolume(
     let rangeMask = smoothstep(4.2, 15.0, tMid) * (1.0 - smoothstep(54.0, VOL_MAX_DIST, tMid));
 
     if (rangeMask > 0.001) {
-      if (dustDensity > 0.001) {
+      // Skip both 3D noise fetches inside the cleared central tunnel (rXY <= 1.4)
+      if (dustDensity > 0.001 && rXY > 1.4) {
         let uvw1 = vec3f(p.xy * 0.095, p.z * invStreakZ) + vec3f(0.37, 0.61, 0.19);
-        let uvw2 = vec3f(p.xy * 0.210, p.z * invStreakFineZ) + vec3f(0.73, 0.29, 0.53);
         let n1 = textureSampleLevel(uVolumeNoise, sVolume, uvw1, 0.0);
-        let n2 = textureSampleLevel(uVolumeNoise, sVolume, uvw2, 0.0);
 
-        let wisp = smoothstep(0.60, 0.94, n1.r * 0.52 + n1.g * 0.48);
-        let fil = smoothstep(0.64, 0.96, n1.g * 0.48 + n2.a * 0.58);
-        let clump = smoothstep(0.46, 0.84, n1.b);
-        let tunnelClear = smoothstep(1.4, 4.2, rXY);
-        let dens = (wisp * wisp * 0.22 + fil * fil * fil * 0.78) * clump * tunnelClear * rangeMask * dustDensity;
+        // Gate fine-scale n2 3D fetch on n1.b > 0.46 (~46% zero-clump skip!)
+        if (n1.b > 0.46) {
+          let clump = smoothstep(0.46, 0.84, n1.b);
+          let wisp = smoothstep(0.60, 0.94, n1.r * 0.52 + n1.g * 0.48);
+          var fil : f32 = 0.0;
+          if (n1.g > 0.12) {
+            let uvw2 = vec3f(p.xy * 0.210, p.z * invStreakFineZ) + vec3f(0.73, 0.29, 0.53);
+            let n2 = textureSampleLevel(uVolumeNoise, sVolume, uvw2, 0.0);
+            fil = smoothstep(0.64, 0.96, n1.g * 0.48 + n2.a * 0.58);
+          }
+          let tunnelClear = smoothstep(1.4, 4.2, rXY);
+          let dens = (wisp * wisp * 0.22 + fil * fil * fil * 0.78) * clump * tunnelClear * rangeMask * dustDensity;
 
-        if (dens > 0.002) {
-          let lineMix = smoothstep(0.32, 0.78, n1.b);
-          let emLineCol = (mix(haCol, o3Col, lineMix) + paCol) * (0.48 * mix(1.0, lineBeam, 0.45));
-          let cirrusCol = emLineCol + contCol * (0.42 + 0.35 * fil);
+          if (dens > 0.002) {
+            let lineMix = smoothstep(0.32, 0.78, n1.b);
+            let emLineCol = (mix(haCol, o3Col, lineMix) + paCol) * (0.48 * mix(1.0, lineBeam, 0.45));
+            let cirrusCol = emLineCol + contCol * (0.42 + 0.35 * fil);
 
-          let ext = dens * 0.0018;
-          let stepT = exp(-ext * dt);
-          volRad += trans * cirrusCol * (dens * 0.0042 * hgPhase * dt);
-          trans *= stepT;
+            let ext = dens * 0.0018;
+            let stepT = exp(-ext * dt);
+            volRad += trans * cirrusCol * (dens * 0.0042 * hgPhase * dt);
+            trans *= stepT;
+          }
         }
       }
 
@@ -1249,23 +1311,19 @@ fn integrateCorridorVolume(
           let tProj = dot(starWorld - ro, rdRest);
           if (tProj >= t0 && tProj < t1) {
             let dPerp = length((ro + rdRest * tProj) - starWorld);
-            let glintR = min(mix(0.018, 0.044, fract(rnd.y * 13.7)), max(pixelFwRest * tProj * 1.15, 0.0025));
+            let glintR = max(mix(0.018, 0.044, fract(rnd.y * 13.7)), min(pixelFwRest * tProj * 1.15, 0.12));
             let glow = exp(-min((dPerp * dPerp) / (glintR * glintR), 32.0));
             if (glow > 0.005) {
               let tKnot = mix(3400.0, 14500.0, rnd.z);
               let tKnotObs = tKnot * dColor;
               let knotCol = sampleBlackbody(tKnotObs);
-              let knotBeam = evalPlanckBeam(tKnot, doppler, beamingGain);
+              let knotBeam = evalPointPlanckBeam(tKnot, dColor, beamingGain);
               let wienCut = smoothstep(260.0, 780.0, tKnotObs);
               volRad += trans * knotCol * (glow * 2.15 * knotBeam * wienCut * starDensity * glintRange);
             }
           }
         }
       }
-    }
-
-    if (trans < 0.02) {
-      break;
     }
   }
 
@@ -1436,7 +1494,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     min(volMaxDist, VOL_MAX_DIST),
     bn,
     quality,
-    simTime,
     doppler,
     dColor,
     beamingGain,

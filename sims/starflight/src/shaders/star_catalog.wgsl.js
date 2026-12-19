@@ -101,14 +101,14 @@ fn invRotateSkyPos(pSky: vec3f, rot: vec2f) -> vec3f {
   return vec3f(cy * r1.x - sy * r1.z, r1.y, sy * r1.x + cy * r1.z);
 }
 
-@compute @workgroup_size(128, 1, 1)
-fn cs_transform_cull(@builtin(global_invocation_id) id: vec3u) {
-  let idx = id.x;
-  let totalStars = arrayLength(&catalogStars);
-  if (idx >= totalStars) {
-    return;
-  }
+var<workgroup> wgCount: atomic<u32>;
+var<workgroup> wgBase: u32;
 
+@compute @workgroup_size(128, 1, 1)
+fn cs_transform_cull(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
   let starDensity = max(u.spectralParams.y, 0.0);
   let skyIntensity = max(u.skyParams.x, 0.0);
   let catalogMode = u.extraParams.z;
@@ -116,147 +116,199 @@ fn cs_transform_cull(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
 
-  let star = catalogStars[idx];
-  let teff = max(f32(star.packedMeta & 0xFFFFu), 250.0);
-  let absMagV = f32(star.packedMeta >> 16u) * 0.001 - 12.0;
+  if (lid == 0u) {
+    atomicStore(&wgCount, 0u);
+  }
+  workgroupBarrier();
 
-  let res = max(u.resolution_time_frame.xy, vec2f(1.0));
-  let aspect = res.x / res.y;
-  let tanHalfFov = tan(clamp(u.jitter_fov_prog.z, 0.1, 2.8) * 0.5);
+  let idx = id.x;
+  let totalStars = arrayLength(&catalogStars);
 
-  let beta = clamp(u.camRight_beta.w, 0.0, 0.9999996);
-  let gamma = max(u.camUp_gamma.w, 1.0);
-  let oneMinusBeta = max(u.camFwd_oneMinusBeta.w, 0.0);
-  let flightDir = u.flightKinematics.x;
-  let dopplerStrength = clamp(u.flightKinematics.w, 0.0, 2.0);
-  let uvIrGain = max(u.spectralParams.z, 0.0);
-  let aberrationStrength = u.spectralParams.w;
-  let skyMode = i32(round(u.skyParams.y));
-  let skyRot = u.skyParams.zw;
-  let beamingGain = max(u.extraParams.x, 0.0);
-  let shipPosPc = u.extraParams.w;
+  var visible = false;
+  var outNdcRad = vec4f(0.0);
+  var outColLum = vec4f(0.0);
 
-  // Transform ICRS position into ship's rest frame and apply true 3D stellar parallax offset
-  let skyPos = icrsToSkyFrame(star.pos_pc);
-  let restPos = invRotateSkyPos(skyPos, skyRot);
-  let s = select(-1.0, 1.0, flightDir >= 0.0);
-  let relPos = restPos - vec3f(0.0, 0.0, shipPosPc * s);
-  let distPc = max(length(relPos), 0.05);
-  let rdRest = relPos / distPc;
+  if (idx < totalStars) {
+    let star = catalogStars[idx];
+    let teff = max(f32(star.packedMeta & 0xFFFFu), 250.0);
+    let absMagV = f32(star.packedMeta >> 16u) * 0.001 - 12.0;
 
-  // Cancellation-free exact Special Relativity rest-to-ship Lorentz aberration
-  var rdShip = rdRest;
-  var doppler : f32 = 1.0;
-  if (aberrationStrength > 0.5) {
-    let muRest = s * rdRest.z;
-    let onePlusMuRest = select(
-      1.0 + muRest,
-      (rdRest.x * rdRest.x + rdRest.y * rdRest.y) / max(1.0 - muRest, 1e-6),
-      muRest <= 0.0
-    );
-    let denomShip = select(
-      1.0 + beta * muRest,
-      oneMinusBeta + beta * onePlusMuRest,
-      muRest <= 0.0
-    );
-    let muPrime = select(
-      muRest + beta,
-      onePlusMuRest - oneMinusBeta,
-      muRest <= 0.0
-    ) / max(denomShip, 1e-7);
-    let perpScale = 1.0 / max(gamma * denomShip, 1e-7);
-    let rawShip = vec3f(rdRest.x * perpScale, rdRest.y * perpScale, s * muPrime);
-    let rawLen = length(rawShip);
-    rdShip = select(vec3f(0.0, 0.0, s), rawShip / max(rawLen, 1e-7), rawLen > 1e-7);
-    doppler = clamp(gamma * denomShip, 1e-4, 2500.0);
+    let res = max(u.resolution_time_frame.xy, vec2f(1.0));
+    let aspect = res.x / res.y;
+    let tanHalfFov = tan(clamp(u.jitter_fov_prog.z, 0.1, 2.8) * 0.5);
+
+    let beta = clamp(u.camRight_beta.w, 0.0, 0.9999996);
+    let gamma = max(u.camUp_gamma.w, 1.0);
+    let oneMinusBeta = max(u.camFwd_oneMinusBeta.w, 0.0);
+    let flightDir = u.flightKinematics.x;
+    let dopplerStrength = clamp(u.flightKinematics.w, 0.0, 2.0);
+    let uvIrGain = max(u.spectralParams.z, 0.0);
+    let aberrationStrength = u.spectralParams.w;
+    let skyMode = i32(round(u.skyParams.y));
+    let skyRot = u.skyParams.zw;
+    let beamingGain = max(u.extraParams.x, 0.0);
+    let shipPosPc = u.extraParams.w;
+
+    // Transform ICRS position into ship's rest frame and apply true 3D stellar parallax offset
+    let skyPos = icrsToSkyFrame(star.pos_pc);
+    let restPos = invRotateSkyPos(skyPos, skyRot);
+    let s = select(-1.0, 1.0, flightDir >= 0.0);
+    let relPos = restPos - vec3f(0.0, 0.0, shipPosPc * s);
+    let distPc = max(length(relPos), 0.05);
+    let rdRest = relPos / distPc;
+
+    // Cancellation-free exact Special Relativity rest-to-ship Lorentz aberration
+    var rdShip = rdRest;
+    var doppler : f32 = 1.0;
+    if (aberrationStrength > 0.5) {
+      let muRest = s * rdRest.z;
+      let onePlusMuRest = select(
+        1.0 + muRest,
+        (rdRest.x * rdRest.x + rdRest.y * rdRest.y) / max(1.0 - muRest, 1e-6),
+        muRest <= 0.0
+      );
+      let denomShip = select(
+        1.0 + beta * muRest,
+        oneMinusBeta + beta * onePlusMuRest,
+        muRest <= 0.0
+      );
+      let muPrime = select(
+        muRest + beta,
+        onePlusMuRest - oneMinusBeta,
+        muRest <= 0.0
+      ) / max(denomShip, 1e-7);
+      let perpScale = 1.0 / max(gamma * denomShip, 1e-7);
+      let rawShip = vec3f(rdRest.x * perpScale, rdRest.y * perpScale, s * muPrime);
+      let rawLen = length(rawShip);
+      rdShip = select(vec3f(0.0, 0.0, s), rawShip / max(rawLen, 1e-7), rawLen > 1e-7);
+      doppler = clamp(gamma * denomShip, 1e-4, 2500.0);
+    }
+
+    // Camera frustum projection & culling (ship frame)
+    let zCam = dot(rdShip, u.camFwd_oneMinusBeta.xyz);
+    if (zCam > 0.05) {
+      let ndcX = dot(rdShip, u.camRight_beta.xyz) / (zCam * aspect * tanHalfFov);
+      let ndcY = dot(rdShip, u.camUp_gamma.xyz) / (zCam * tanHalfFov);
+      if (abs(ndcX) <= 1.06 && abs(ndcY) <= 1.06) {
+        // Apparent magnitude m_V = M_V + 5 log10(d_pc) - 5
+        let appMagV = absMagV + log(distPc) * 2.1714724095 - 5.0;
+        let relMag = clamp(appMagV, -2.5, 16.0);
+        let dColor = pow(max(doppler, 1e-4), dopplerStrength);
+        let tObs = teff * max(dColor, 1e-4);
+        let skyGain = select(0.95, 1.18, skyMode >= 1) * starDensity * skyIntensity;
+
+        var bandpassGain : f32 = 1.0;
+        var beamFactor : f32 = 1.0;
+        var wienCut : f32 = smoothstep(240.0, 760.0, tObs);
+        var effRelMag : f32 = relMag;
+        var maySurvive = wienCut > 0.0;
+
+        if (maySurvive) {
+          if (teff < 2100.0) {
+            // Cool L/T Brown Dwarfs: bolometric IR->visible correction ignites inside forward headlight cone (D > 1.3)
+            wienCut = smoothstep(480.0, 920.0, tObs);
+            bandpassGain = smoothstep(1.25, 2.35, doppler) * uvIrGain * 3.8;
+            if (wienCut > 0.0 && bandpassGain > 1e-4) {
+              let irBeam = evalPlanckBeam(max(teff, 600.0), max(doppler * 0.55, 1.0), beamingGain);
+              beamFactor = mix(1.0, irBeam, 0.70);
+              effRelMag = mix(relMag, clamp(appMagV - 14.5, 2.5, 7.5), smoothstep(1.25, 2.1, doppler));
+            } else {
+              maySurvive = false;
+            }
+          } else if (teff < 3400.0 && absMagV > 12.0) {
+            // Nearby faint M dwarfs: IR bolometric boost when blueshifted into optical bandpass
+            let fwdBoost = smoothstep(1.15, 2.20, doppler);
+            bandpassGain = mix(1.0, 1.0 + 1.8 * uvIrGain, fwdBoost);
+            let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
+            beamFactor = mix(1.0, msBeam, 0.88);
+            effRelMag = mix(relMag, clamp(appMagV - 6.8, 2.5, 7.5), fwdBoost);
+          } else if (teff > 14500.0 && absMagV > 3.5) {
+            // Hot UV White Dwarfs: UV->visible bolometric boost when redshifted aft into optical window
+            let aftWin = smoothstep(0.018, 0.044, doppler) * (1.0 - smoothstep(0.45, 0.68, doppler));
+            let restTrace = 0.08 * smoothstep(0.68, 1.02, doppler) * (1.0 - smoothstep(1.45, 2.8, doppler));
+            bandpassGain = restTrace + aftWin * uvIrGain * 4.5;
+            if (bandpassGain > 1e-4) {
+              let uvBeam = mix(0.85, 1.45, smoothstep(0.025, 0.35, doppler));
+              beamFactor = pow(max(uvBeam, 1e-4), clamp(beamingGain, 0.0, 2.0));
+              effRelMag = mix(relMag, clamp(appMagV - 10.5, 2.5, 7.8), smoothstep(0.02, 0.15, aftWin));
+            } else {
+              maySurvive = false;
+            }
+          } else if (absMagV > 11.5 && teff > 7000.0) {
+            // Cool degenerate white dwarf (e.g., Procyon B)
+            let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
+            beamFactor = mix(1.0, msBeam, 0.88);
+            effRelMag = clamp(appMagV - 3.6, 2.5, 7.8);
+          } else {
+            // Main-sequence stars (99.97% of catalog): cheap upper-bound flux cull before evalPlanckBeam & sampleBlackbody
+            let rawFlux = exp(-0.921034 * (relMag - 1.5)) * 0.68;
+            let maxBeam = select(
+              1.0,
+              mix(1.0, pow(12.2, clamp(beamingGain, 0.0, 2.0)), 0.88),
+              doppler > 1.0
+            );
+            if (rawFlux * skyGain * maxBeam * wienCut < 0.0025) {
+              maySurvive = false;
+            } else {
+              let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
+              beamFactor = mix(1.0, msBeam, 0.88);
+            }
+          }
+        }
+
+        if (maySurvive) {
+          let effFlux = exp(-0.921034 * (effRelMag - 1.5)) * 0.68;
+          let totalLum = effFlux * skyGain * bandpassGain * beamFactor * wienCut;
+          if (totalLum >= 0.0025) {
+            var col = sampleBlackbody(tObs);
+            if (tObs < 820.0) {
+              col = mix(vec3f(1.0, 0.03, 0.003), col, smoothstep(260.0, 820.0, tObs));
+            } else if (tObs > 32000.0) {
+              col = mix(col, vec3f(0.48, 0.72, 1.00), smoothstep(32000.0, 120000.0, tObs) * 0.25);
+            }
+            let rgb = clamp(col * totalLum, vec3f(0.0), vec3f(28.0));
+            let magBright = clamp((5.5 - effRelMag) / 7.0, 0.0, 1.0);
+            let coreSigmaPx = mix(0.54, 1.12, magBright);
+            // Tighten faint-star quad radius under extreme relativistic headlight clustering
+            let headCompress = smoothstep(0.85, 0.995, beta);
+            let minRadPx = mix(1.65, 1.15, headCompress);
+            let maxRadPx = mix(5.8, 4.4, headCompress);
+            let quadRadiusPx = mix(minRadPx, maxRadPx, magBright);
+            visible = true;
+            outNdcRad = vec4f(ndcX, ndcY, quadRadiusPx, coreSigmaPx);
+            outColLum = vec4f(rgb, magBright);
+          }
+        }
+      }
+    }
   }
 
-  // Camera frustum projection & culling (ship frame)
-  let zCam = dot(rdShip, u.camFwd_oneMinusBeta.xyz);
-  if (zCam <= 0.05) {
-    return;
+  var localSlot : u32 = 0u;
+  if (visible) {
+    localSlot = atomicAdd(&wgCount, 1u);
   }
-  let ndcX = dot(rdShip, u.camRight_beta.xyz) / (zCam * aspect * tanHalfFov);
-  let ndcY = dot(rdShip, u.camUp_gamma.xyz) / (zCam * tanHalfFov);
-  if (abs(ndcX) > 1.06 || abs(ndcY) > 1.06) {
-    return;
+  workgroupBarrier();
+
+  if (lid == 0u) {
+    let c = atomicLoad(&wgCount);
+    if (c > 0u) {
+      wgBase = atomicAdd(&drawArgs.instanceCount, c);
+    }
   }
+  workgroupBarrier();
 
-  // Apparent magnitude m_V = M_V + 5 log10(d_pc) - 5 and flux conversion
-  let appMagV = absMagV + log(distPc) * 2.1714724095 - 5.0;
-  let relMag = clamp(appMagV, -2.5, 16.0);
-  let flux = exp(-0.921034 * (relMag - 1.5)) * 0.68;
-
-  // Spectral bandpass + relativistic Doppler/Planck shift
-  let dColor = pow(max(doppler, 1e-4), dopplerStrength);
-  let tObs = teff * max(dColor, 1e-4);
-
-  var col = sampleBlackbody(tObs);
-  if (tObs < 820.0) {
-    col = mix(vec3f(1.0, 0.03, 0.003), col, smoothstep(260.0, 820.0, tObs));
-  } else if (tObs > 32000.0) {
-    col = mix(col, vec3f(0.48, 0.72, 1.00), smoothstep(32000.0, 120000.0, tObs) * 0.25);
+  if (visible) {
+    let outSlot = wgBase + localSlot;
+    visibleStarsOut[outSlot].ndc_rad_sigma = outNdcRad;
+    visibleStarsOut[outSlot].color_lum = outColLum;
   }
-
-  var bandpassGain : f32 = 1.0;
-  var beamFactor : f32 = 1.0;
-  var wienCut : f32 = smoothstep(240.0, 760.0, tObs);
-  var effRelMag : f32 = relMag;
-
-  if (teff < 2100.0) {
-    // Cool L/T Brown Dwarfs: bolometric IR->visible correction ignites inside forward headlight cone (D > 1.3)
-    bandpassGain = smoothstep(1.25, 2.35, doppler) * uvIrGain * 3.8;
-    let irBeam = evalPlanckBeam(max(teff, 600.0), max(doppler * 0.55, 1.0), beamingGain);
-    beamFactor = mix(1.0, irBeam, 0.70);
-    wienCut = smoothstep(480.0, 920.0, tObs);
-    effRelMag = mix(relMag, clamp(appMagV - 14.5, 2.5, 7.5), smoothstep(1.25, 2.1, doppler));
-  } else if (teff < 3400.0 && absMagV > 12.0) {
-    // Nearby faint M dwarfs: IR bolometric boost when blueshifted into optical bandpass
-    let fwdBoost = smoothstep(1.15, 2.20, doppler);
-    bandpassGain = mix(1.0, 1.0 + 1.8 * uvIrGain, fwdBoost);
-    let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
-    beamFactor = mix(1.0, msBeam, 0.88);
-    effRelMag = mix(relMag, clamp(appMagV - 6.8, 2.5, 7.5), fwdBoost);
-  } else if (teff > 14500.0 && absMagV > 3.5) {
-    // Hot UV White Dwarfs: UV->visible bolometric boost when redshifted aft into optical window
-    let aftWin = smoothstep(0.018, 0.044, doppler) * (1.0 - smoothstep(0.45, 0.68, doppler));
-    let restTrace = 0.08 * smoothstep(0.68, 1.02, doppler) * (1.0 - smoothstep(1.45, 2.8, doppler));
-    bandpassGain = restTrace + aftWin * uvIrGain * 4.5;
-    let uvBeam = mix(0.85, 1.45, smoothstep(0.025, 0.35, doppler));
-    beamFactor = pow(max(uvBeam, 1e-4), clamp(beamingGain, 0.0, 2.0));
-    effRelMag = mix(relMag, clamp(appMagV - 10.5, 2.5, 7.8), smoothstep(0.02, 0.15, aftWin));
-  } else if (absMagV > 11.5 && teff > 7000.0) {
-    // Cool degenerate white dwarf (e.g., Procyon B)
-    let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
-    beamFactor = mix(1.0, msBeam, 0.88);
-    effRelMag = clamp(appMagV - 3.6, 2.5, 7.8);
-  } else {
-    let msBeam = evalPlanckBeam(teff, doppler, beamingGain);
-    beamFactor = mix(1.0, msBeam, 0.88);
-  }
-
-  let effFlux = exp(-0.921034 * (effRelMag - 1.5)) * 0.68;
-  let skyGain = select(0.95, 1.18, skyMode >= 1) * starDensity * skyIntensity;
-  let totalLum = effFlux * skyGain * bandpassGain * beamFactor * wienCut;
-  if (totalLum < 0.0025) {
-    return;
-  }
-
-  let rgb = clamp(col * totalLum, vec3f(0.0), vec3f(28.0));
-  let magBright = clamp((5.5 - effRelMag) / 7.0, 0.0, 1.0);
-  let coreSigmaPx = mix(0.54, 1.12, magBright);
-  let quadRadiusPx = mix(2.2, 6.2, magBright);
-
-  let outSlot = atomicAdd(&drawArgs.instanceCount, 1u);
-  visibleStarsOut[outSlot].ndc_rad_sigma = vec4f(ndcX, ndcY, quadRadiusPx, coreSigmaPx);
-  visibleStarsOut[outSlot].color_lum = vec4f(rgb, magBright);
 }
 
 struct VSOut {
   @builtin(position) pos  : vec4f,
   @location(0) localPx    : vec2f,
   @location(1) colorBright: vec4f, // rgb = peak HDR radiance, w = magBright
-  @location(2) coreSigma  : f32,
+  @location(2) sigmaRadSq : vec2f, // x = coreSigmaPx, y = radiusPx^2
 };
 
 @vertex
@@ -292,14 +344,17 @@ fn vs_star(
   out.pos = vec4f(ndcCenter + jitterNdc + offsetNdc, 0.0, 1.0);
   out.localPx = corner * radiusPx;
   out.colorBright = star.color_lum;
-  out.coreSigma = coreSigma;
+  out.sigmaRadSq = vec2f(coreSigma, radiusPx * radiusPx);
   return out;
 }
 
 @fragment
 fn fs_star(in: VSOut) -> @location(0) vec4f {
   let r2 = dot(in.localPx, in.localPx);
-  let s = max(in.coreSigma, 0.35);
+  if (r2 > in.sigmaRadSq.y) {
+    discard;
+  }
+  let s = max(in.sigmaRadSq.x, 0.35);
   let core = exp(-min(r2 / (s * s), 28.0));
   var psf = core;
   let bright = in.colorBright.w;
@@ -307,7 +362,8 @@ fn fs_star(in: VSOut) -> @location(0) vec4f {
     let bf = (bright - 0.25) / 0.75;
     let moffatR = mix(1.25, 2.35, bf);
     let uM2 = r2 / (moffatR * moffatR);
-    psf += (0.12 * bf) / pow(1.0 + uM2, 2.35);
+    let invM = 1.0 / (1.0 + uM2);
+    psf += (0.12 * bf) * (invM * invM * sqrt(invM));
   }
   return vec4f(in.colorBright.rgb * psf, 0.0);
 }

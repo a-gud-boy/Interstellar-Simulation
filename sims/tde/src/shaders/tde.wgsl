@@ -174,27 +174,52 @@ fn sampleBlackbody(tempK: f32) -> vec3f {
   return textureSampleLevel(uBlackbodyLut, sLut, vec2f(uCoord, 0.5), 0.0).rgb;
 }
 
-fn rotateTiltX(v: vec3f, angleRad: f32) -> vec3f {
-  let c = cos(angleRad);
-  let s = sin(angleRad);
+fn rotateTiltXTrig(v: vec3f, c: f32, s: f32) -> vec3f {
   return vec3f(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
 }
+
+struct TdeFrameCtx {
+  tFlow             : f32,
+  phase             : f32,
+  rpVis             : f32,
+  rel               : f32,
+  streamDens        : f32,
+  shockInt          : f32,
+  diskDens          : f32,
+  jetInt            : f32,
+  tiltCos           : f32,
+  tiltSin           : f32,
+  shockGainBase     : f32,
+  holeDim           : f32,
+  nozzleCol         : vec3f,
+  coreFade          : f32,
+  coreRad           : f32,
+  coreMaxR2         : f32,
+  dirToBh           : vec3f,
+  invStretch        : f32,
+  shockGate         : f32,
+  baseTScale        : f32,
+  streamSwallowDim  : f32,
+  beamExpStream     : f32,
+  phaseDisk         : f32,
+  diskActive        : bool,
+  diskHScaleShock   : f32,
+  diskSwallowDim    : f32,
+  beamExpDisk       : f32,
+  lobeInvScale      : vec3f,
+};
 
 struct VolSample {
   emission   : vec3f,
   extinction : f32,
 };
 
-fn computeFrequencyShift(
-  pos: vec3f,
+fn computeFrequencyShiftFromFields(
+  f: KSFields,
   vel3: vec3f,
   rayP: vec3f,
-  pt: f32,
-  a: f32,
-  a2: f32,
-  lensing: f32
+  pt: f32
 ) -> f32 {
-  let f = evalKSFields(pos, a, a2, lensing);
   let lv = dot(f.l, vel3);
   let v2 = dot(vel3, vel3);
   let denom = max(1.0 - 2.0 * f.H * (1.0 - lv) * (1.0 - lv) - v2, 0.025);
@@ -208,96 +233,77 @@ fn computeFrequencyShift(
 // intact/tidal-stretched stellar core, and nozzle self-intersection shock.
 fn evalTidalDebris(
   pos: vec3f,
-  rKerr: f32,
+  fMid: KSFields,
   rayP: vec3f,
   pt: f32,
   rPlus: f32,
-  a: f32,
-  a2: f32,
-  lensing: f32,
   camDistFade: f32,
-  lowDetail: bool
+  lowDetail: bool,
+  ctx: TdeFrameCtx
 ) -> VolSample {
   var outS: VolSample;
   outS.emission = vec3f(0.0);
   outS.extinction = 0.0;
 
-  let streamDens = max(u.streamParams.x, 0.0);
-  let shockInt   = max(u.streamParams.y, 0.0);
-  if (streamDens <= 0.001 && shockInt <= 0.001) {
+  if (ctx.streamDens <= 0.001 && ctx.shockInt <= 0.001) {
     return outS;
   }
 
-  let t = u.resolution_time_frame.z * max(u.visualParams.x, 0.05);
-  let phase = clamp(u.camUp_tdePhase.w, 0.02, 1.0);
-  let beta  = max(u.camFwd_beta.w, 0.4);
-  let precess = u.visualParams.y;
-  let rpVis = u.visualParams.z;
-  let ecc = u.rayConsts.w;
-  let tilt = u.visualParams.w;
-  let swallowed = (u.modes_pad.w != 0);
-  let rel = clamp(u.camPos_relMode.w, 0.0, 1.0);
-
-  // Transform point into orbital stream plane (tilted around +X)
-  let q = rotateTiltX(pos, -tilt);
-  let rHoriz = length(q.xz);
+  let rKerr = fMid.r;
 
   // --- A. Self-Intersection Nozzle Shock & Reprocessing Halo (world space) ---
-  let shockPos = u.shockPosConsts.xyz;
-  let dShock = pos - shockPos;
-  let rShockDist = length(dShock);
-  if (shockInt > 0.001 && rShockDist < 11.5) {
-    let nUV = u.shockPosConsts.xyz * 0.075 + dShock * 0.075 - vec3f(0.0, t * 0.28, 0.0);
-    let turb = textureSampleLevel(uVolumeNoise, sVolume, nUV, 0.0);
-    let lobeScale = vec3f(1.25, 0.72 + 0.35 * phase, 1.45);
-    let rPlume = length(dShock / lobeScale);
-    let nozzleCore = exp(-rPlume * rPlume * 0.78) * (0.45 + 0.95 * turb.g);
-    let reprocHalo = exp(-rShockDist * rShockDist * 0.115) * (0.35 + 0.65 * turb.r) * (0.35 + 0.65 * phase);
+  if (ctx.shockInt > 0.001) {
+    let dShock = pos - u.shockPosConsts.xyz;
+    let dShockSq = dot(dShock, dShock);
+    if (dShockSq < 132.25) {
+      let nUV = u.shockPosConsts.xyz * 0.075 + dShock * 0.075 - vec3f(0.0, ctx.tFlow * 0.28, 0.0);
+      let turb = textureSampleLevel(uVolumeNoise, sVolume, nUV, 0.0);
+      let dScaled = dShock * ctx.lobeInvScale;
+      let rPlumeSq = dot(dScaled, dScaled);
+      let nozzleCore = exp(-rPlumeSq * 0.78) * (0.45 + 0.95 * turb.g);
+      let reprocHalo = exp(-dShockSq * 0.115) * (0.35 + 0.65 * turb.r) * (0.35 + 0.65 * ctx.phase);
 
-    let phaseShock = smoothstep(0.14, 0.45, phase) * (1.0 - 0.35 * smoothstep(0.72, 1.0, phase));
-    let holeDim = select(1.0, 0.22, swallowed);
-    let sGain = shockInt * phaseShock * holeDim * camDistFade;
-
-    let nozzleCol = sampleBlackbody(u.shockPosConsts.w) * vec3f(0.88, 0.96, 1.15);
-    let haloCol   = sampleBlackbody(mix(12500.0, 21000.0, 0.5 * turb.r)) * vec3f(1.04, 0.86, 1.08);
-    outS.emission += (nozzleCol * (nozzleCore * 1.45) + haloCol * (reprocHalo * 0.20)) * sGain;
-    outS.extinction += (nozzleCore * 0.55 + reprocHalo * 0.24) * shockInt * holeDim;
+      let sGain = ctx.shockGainBase * camDistFade;
+      let haloCol = sampleBlackbody(mix(12500.0, 21000.0, 0.5 * turb.r)) * vec3f(1.04, 0.86, 1.08);
+      outS.emission += (ctx.nozzleCol * (nozzleCore * 1.45) + haloCol * (reprocHalo * 0.20)) * sGain;
+      outS.extinction += (nozzleCore * 0.55 + reprocHalo * 0.24) * ctx.shockInt * ctx.holeDim;
+    }
   }
 
   // --- B. Disrupted Stellar Core (dominant at early tdePhase, Roche elongated) ---
-  let corePos = u.starCoreConsts.xyz;
-  let coreRad = max(u.starCoreConsts.w, 0.18);
-  let dCore = pos - corePos;
-  let dCoreSq = dot(dCore, dCore);
-  let coreFade = (1.0 - smoothstep(0.45, 0.92, phase));
-  if (coreFade > 0.01 && dCoreSq < (coreRad * 6.5) * (coreRad * 6.5)) {
-    let dirToBh = normalize(-corePos + vec3f(1e-5, 0.0, 0.0));
-    let axial = dot(dCore, dirToBh);
-    let perpVec = dCore - axial * dirToBh;
-    let stretch = 1.0 + 1.15 * min(beta, 3.0) * smoothstep(0.05, 0.45, phase);
-    let ellipDist = length(perpVec) + abs(axial) / stretch;
-    let rNorm = ellipDist / coreRad;
-    if (rNorm < 2.6) {
-      let puff = textureSampleLevel(uVolumeNoise, sVolume, dCore * 0.18 + vec3f(t * 0.15, 0.0, 0.0), 0.0);
-      let photosphere = exp(-rNorm * rNorm * 2.1) * (0.78 + 0.44 * puff.r);
-      let stellarCol = sampleBlackbody(mix(6400.0, 12800.0, smoothstep(0.0, 1.8, rNorm)));
-      outS.emission += stellarCol * (photosphere * 5.2 * coreFade * streamDens * camDistFade);
-      outS.extinction += photosphere * 1.45 * coreFade * streamDens;
+  if (ctx.coreFade > 0.01) {
+    let dCore = pos - u.starCoreConsts.xyz;
+    let dCoreSq = dot(dCore, dCore);
+    if (dCoreSq < ctx.coreMaxR2) {
+      let axial = dot(dCore, ctx.dirToBh);
+      let perpVec = dCore - axial * ctx.dirToBh;
+      let ellipDist = length(perpVec) + abs(axial) * ctx.invStretch;
+      let rNorm = ellipDist / ctx.coreRad;
+      if (rNorm < 2.6) {
+        let puff = textureSampleLevel(uVolumeNoise, sVolume, dCore * 0.18 + vec3f(ctx.tFlow * 0.15, 0.0, 0.0), 0.0);
+        let photosphere = exp(-rNorm * rNorm * 2.1) * (0.78 + 0.44 * puff.r);
+        let stellarCol = sampleBlackbody(mix(6400.0, 12800.0, smoothstep(0.0, 1.8, rNorm)));
+        outS.emission += stellarCol * (photosphere * 5.2 * ctx.coreFade * ctx.streamDens * camDistFade);
+        outS.extinction += photosphere * 1.45 * ctx.coreFade * ctx.streamDens;
+      }
     }
   }
 
   // --- C. GPU Compute Kerr Particle Debris & Emergent Self-Intersection Shocks (3D Voxel Splatting) ---
   let uvwDebris = vec3f(
-    pos.x / 68.0 + 0.5,
-    pos.y / 20.0 + 0.5,
-    pos.z / 68.0 + 0.5
+    pos.x * (1.0 / 68.0) + 0.5,
+    pos.y * (1.0 / 20.0) + 0.5,
+    pos.z * (1.0 / 68.0) + 0.5
   );
-  if (streamDens > 0.001 && rKerr > rPlus * 1.04 && all(uvwDebris >= vec3f(0.01)) && all(uvwDebris <= vec3f(0.99))) {
+  if (ctx.streamDens > 0.001 && rKerr > rPlus * 1.04 && all(uvwDebris >= vec3f(0.01)) && all(uvwDebris <= vec3f(0.99))) {
     let voxDT = textureSampleLevel(uDebrisDensityTemp, sDebrisClamp, uvwDebris, 0.0);
     let splatDens = voxDT.r;
     if (splatDens > 0.012) {
       let voxVel = textureSampleLevel(uDebrisVel, sDebrisClamp, uvwDebris, 0.0);
-      let sTime = t * 0.55;
+      // Transform point into orbital stream plane only when voxel is populated (using hoisted trig)
+      let q = rotateTiltXTrig(pos, ctx.tiltCos, -ctx.tiltSin);
+      let rHoriz = length(q.xz);
+      let sTime = ctx.tFlow * 0.55;
       let phi = atan2(q.z, q.x);
       let fUv = vec3f(phi * 0.55 + sTime * 0.45, log2(max(rHoriz, 0.8)) * 0.42, q.y * 0.55);
       let n0 = textureSampleLevel(uVolumeNoise, sVolume, fUv, 0.0);
@@ -314,24 +320,23 @@ fn evalTidalDebris(
         velWorld *= sqrt(0.52 / v2);
       } else if (v2 < 1e-5) {
         let speedFallback = clamp(inverseSqrt(max(rKerr, 1.35)), 0.05, 0.62);
-        velWorld = rotateTiltX(normalize(vec3f(q.z, 0.0, -q.x)), tilt) * speedFallback;
+        velWorld = rotateTiltXTrig(normalize(vec3f(q.z, 0.0, -q.x)), ctx.tiltCos, ctx.tiltSin) * speedFallback;
       }
 
-      let g = computeFrequencyShift(pos, velWorld, rayP, pt, a, a2, lensing);
-      let gEff = mix(mix(1.0, g, 0.28), g, rel);
-      let beaming = clamp(pow(gEff, mix(1.6, 2.8, rel)), 0.22, 3.6);
+      let g = computeFrequencyShiftFromFields(fMid, velWorld, rayP, pt);
+      let gEff = mix(mix(1.0, g, 0.28), g, ctx.rel);
+      let beaming = clamp(pow(gEff, ctx.beamExpStream), 0.22, 3.6);
 
       // Emergent shock temperature boost from overlapping particle velocity dispersion + Kerr proximity heating
-      let emergentShock = clamp(voxDT.b + voxVel.a * 1.65, 0.0, 2.4) * shockInt;
-      let shockGate = smoothstep(0.10, 0.42, phase);
-      let baseT = max(voxDT.g, 0.35) * 12000.0 * (0.68 + 0.38 * u.skyParams.w / 11200.0)
-                + emergentShock * 13500.0 * shockGate;
+      let emergentShock = clamp(voxDT.b + voxVel.a * 1.65, 0.0, 2.4) * ctx.shockInt;
+      let baseT = max(voxDT.g, 0.35) * ctx.baseTScale
+                + emergentShock * 13500.0 * ctx.shockGate;
       let tailCool = clamp(voxDT.a, 0.0, 1.0);
       let tempShifted = mix(baseT, min(baseT, 6200.0), tailCool * 0.60) * mix(1.0, gEff, 0.68);
       let col = sampleBlackbody(tempShifted);
 
-      let dens = splatDens * filament * streamDens * select(1.0, 0.42, swallowed);
-      let proxBoost = 1.0 + 0.45 * clamp(rpVis / max(rKerr, rpVis * 0.7), 0.2, 1.4) + 0.65 * emergentShock * shockGate;
+      let dens = splatDens * filament * ctx.streamDens * ctx.streamSwallowDim;
+      let proxBoost = 1.0 + 0.45 * clamp(ctx.rpVis / max(rKerr, ctx.rpVis * 0.7), 0.2, 1.4) + 0.65 * emergentShock * ctx.shockGate;
       let emissiveGain = proxBoost * beaming * camDistFade * 0.36;
       outS.emission += col * (dens * emissiveGain);
       outS.extinction += dens * (0.42 + 0.46 * filament);
@@ -341,40 +346,30 @@ fn evalTidalDebris(
   return outS;
 }
 
-fn swallowedF(b: bool) -> f32 {
-  return select(0.0, 1.0, b);
-}
-
 // Volumetric circularization accretion disk forming around r_ISCO .. rOuter
 fn evalCircularDisk(
   pos: vec3f,
-  rKerr: f32,
+  fMid: KSFields,
   rayP: vec3f,
   pt: f32,
   rIsco: f32,
   rOuter: f32,
   rPlus: f32,
   a: f32,
-  a2: f32,
-  lensing: f32,
   camDistFade: f32,
-  lowDetail: bool
+  lowDetail: bool,
+  ctx: TdeFrameCtx
 ) -> VolSample {
   var outD: VolSample;
   outD.emission = vec3f(0.0);
   outD.extinction = 0.0;
 
-  let diskDens = max(u.streamParams.z, 0.0);
-  let phase = clamp(u.camUp_tdePhase.w, 0.02, 1.0);
-  let phaseDisk = smoothstep(0.18, 0.68, phase);
-  if (diskDens <= 0.001 || phaseDisk <= 0.01) {
-    return outD;
-  }
+  let rKerr = fMid.r;
   if (rKerr <= rPlus * 1.02 || rKerr >= rOuter * 1.06) {
     return outD;
   }
 
-  let hScale = (0.14 + 0.042 * (rKerr - rIsco) * 0.35 + 0.16 * phase) * (1.0 + 0.15 * clamp(u.streamParams.y, 0.0, 2.0));
+  let hScale = (0.14 + 0.042 * (rKerr - rIsco) * 0.35 + 0.16 * ctx.phase) * ctx.diskHScaleShock;
   let vDens = exp(-(pos.y * pos.y) / max(hScale * hScale, 0.015));
   if (vDens < 0.006) {
     return outD;
@@ -387,54 +382,56 @@ fn evalCircularDisk(
     return outD;
   }
 
-  let t = u.resolution_time_frame.z * max(u.visualParams.x, 0.05);
   let omega = inverseSqrt(max(rKerr * rKerr * rKerr, 0.8)) * 0.85;
   let phi = atan2(pos.z, pos.x);
-  let advPhase = phi + omega * t * 3.8;
-  let uvN = vec3f(cos(advPhase) * 0.32 + rKerr * 0.11, pos.y * 0.55, sin(advPhase) * 0.32 - t * 0.14);
+  let advPhase = phi + omega * ctx.tFlow * 3.8;
+  let uvN = vec3f(cos(advPhase) * 0.32 + rKerr * 0.11, pos.y * 0.55, sin(advPhase) * 0.32 - ctx.tFlow * 0.14);
   let nMain = textureSampleLevel(uVolumeNoise, sVolume, uvN, 0.0);
   var structFac = mix(0.45, 1.45, nMain.g * 0.6 + nMain.r * 0.4);
   if (!lowDetail) {
-    let nFine = textureSampleLevel(uVolumeNoise, sVolume, uvN * 2.4 + vec3f(0.19, 0.0, -t * 0.25), 0.0);
+    let nFine = textureSampleLevel(uVolumeNoise, sVolume, uvN * 2.4 + vec3f(0.19, 0.0, -ctx.tFlow * 0.25), 0.0);
     structFac *= mix(0.75, 1.28, nFine.a);
   }
 
   let rho = max(sqrt(pos.x * pos.x + pos.z * pos.z), 0.1);
   let kepSpeed = clamp(inverseSqrt(max(rKerr - 0.65 * a, 1.15)), 0.06, 0.72);
   let velWorld = vec3f(pos.z / rho, 0.0, -pos.x / rho) * kepSpeed;
-  let g = computeFrequencyShift(pos, velWorld, rayP, pt, a, a2, lensing);
-  let rel = clamp(u.camPos_relMode.w, 0.0, 1.0);
-  let gEff = mix(mix(1.0, g, 0.28), g, rel);
-  let beaming = clamp(pow(gEff, mix(1.75, 3.25, rel)), 0.15, 4.2);
+  let g = computeFrequencyShiftFromFields(fMid, velWorld, rayP, pt);
+  let gEff = mix(mix(1.0, g, 0.28), g, ctx.rel);
+  let beaming = clamp(pow(gEff, ctx.beamExpDisk), 0.15, 4.2);
 
   let rNorm = clamp((rOuter - rKerr) / max(rOuter - rIsco, 1.0), 0.0, 1.0);
   let tempK = u.skyParams.w * (0.62 + 1.25 * rNorm * rNorm) * mix(1.0, gEff, 0.82);
   let col = sampleBlackbody(tempK);
 
-  let swallowedDim = select(1.0, 0.18, u.modes_pad.w != 0);
-  let dens = vDens * rProf * structFac * diskDens * phaseDisk * swallowedDim;
+  let dens = vDens * rProf * structFac * ctx.diskDens * ctx.phaseDisk * ctx.diskSwallowDim;
   outD.emission = col * (dens * 0.68 * beaming * camDistFade);
   outD.extinction = dens * 0.42;
   return outD;
 }
 
 // Blandford-Znajek collimated twin polar jet (Swift J1644 regime)
-fn evalTdeJet(pos: vec3f, rayDpos: vec3f, rPlus: f32, camDistFade: f32) -> vec3f {
-  let jetInt = max(u.streamParams.w, 0.0);
-  if (jetInt <= 0.002) {
-    return vec3f(0.0);
-  }
+fn evalTdeJet(pos: vec3f, rayDpos: vec3f, rPlus: f32, camDistFade: f32, ctx: TdeFrameCtx) -> vec3f {
   let ay = abs(pos.y);
   if (ay < rPlus * 0.7 || ay > 38.0) {
     return vec3f(0.0);
   }
-  let rho = sqrt(pos.x * pos.x + pos.z * pos.z);
+  let rho2 = pos.x * pos.x + pos.z * pos.z;
+  // Max possible (coneR * 2.5)^2 at ay=38 is ~24.6; skip pow/atan2/noise outside cylinder
+  if (rho2 > 25.0) {
+    return vec3f(0.0);
+  }
   let coneR = 0.28 + 0.115 * pow(ay, 0.74);
-  let sheath = exp(-((rho - 0.45 * coneR) * (rho - 0.45 * coneR)) / max(0.32 * coneR * coneR, 0.04));
-  let core = exp(-(rho * rho) / max(0.36 * coneR * coneR, 0.04));
-  let t = u.resolution_time_frame.z * max(u.visualParams.x, 0.05);
+  let maxJetR = coneR * 2.5;
+  if (rho2 > maxJetR * maxJetR) {
+    return vec3f(0.0);
+  }
+  let rho = sqrt(rho2);
+  let coneR2 = coneR * coneR;
+  let sheath = exp(-((rho - 0.45 * coneR) * (rho - 0.45 * coneR)) / max(0.32 * coneR2, 0.04));
+  let core = exp(-rho2 / max(0.36 * coneR2, 0.04));
   let phi = atan2(pos.z, pos.x);
-  let jUv = vec3f(cos(phi) * 0.24, ay * 0.12 - t * 1.9, sin(phi) * 0.24);
+  let jUv = vec3f(cos(phi) * 0.24, ay * 0.12 - ctx.tFlow * 1.9, sin(phi) * 0.24);
   let n = textureSampleLevel(uVolumeNoise, sVolume, jUv, 0.0);
 
   let jetSign = select(-1.0, 1.0, pos.y >= 0.0);
@@ -443,7 +440,7 @@ fn evalTdeJet(pos: vec3f, rayDpos: vec3f, rPlus: f32, camDistFade: f32) -> vec3f
   let boost = clamp(pow(1.0 / max(1.0 + 0.52 * cosBeam, 0.35), 1.65), 0.35, 3.2);
   let verticalEnv = smoothstep(rPlus * 0.7, rPlus * 2.2, ay) * (1.0 - smoothstep(14.0, 36.0, ay));
   let col = mix(vec3f(0.55, 0.72, 1.25), vec3f(0.92, 0.78, 1.35), sheath);
-  return col * ((core * 0.85 + sheath * 0.65) * (0.45 + 0.9 * n.g) * verticalEnv * boost * jetInt * 0.42 * camDistFade);
+  return col * ((core * 0.85 + sheath * 0.65) * (0.45 + 0.9 * n.g) * verticalEnv * boost * ctx.jetInt * 0.42 * camDistFade);
 }
 
 // ============================================================================
@@ -589,6 +586,53 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let maxSlabY   = u.rayConsts.z;
   let hasJet     = (u.streamParams.w > 0.002);
 
+  // Hoist all loop-invariant TDE volume, shock, core, and disk constants out of the 145..320 step loop
+  let phase = clamp(u.camUp_tdePhase.w, 0.02, 1.0);
+  let betaVal = max(u.camFwd_beta.w, 0.4);
+  let tiltRad = u.visualParams.w;
+  let swallowed = (u.modes_pad.w != 0);
+  let rel = clamp(u.camPos_relMode.w, 0.0, 1.0);
+  let streamDens = max(u.streamParams.x, 0.0);
+  let shockInt = max(u.streamParams.y, 0.0);
+  let diskDens = max(u.streamParams.z, 0.0);
+  let jetInt = max(u.streamParams.w, 0.0);
+  let phaseShock = smoothstep(0.14, 0.45, phase) * (1.0 - 0.35 * smoothstep(0.72, 1.0, phase));
+  let holeDim = select(1.0, 0.22, swallowed);
+  let coreRad = max(u.starCoreConsts.w, 0.18);
+  let coreMaxR = coreRad * 6.5;
+  let stretch = 1.0 + 1.15 * min(betaVal, 3.0) * smoothstep(0.05, 0.45, phase);
+  let phaseDisk = smoothstep(0.18, 0.68, phase);
+  let frameCtx = TdeFrameCtx(
+    u.resolution_time_frame.z * max(u.visualParams.x, 0.05),
+    phase,
+    u.visualParams.z,
+    rel,
+    streamDens,
+    shockInt,
+    diskDens,
+    jetInt,
+    cos(tiltRad),
+    sin(tiltRad),
+    shockInt * phaseShock * holeDim,
+    holeDim,
+    sampleBlackbody(u.shockPosConsts.w) * vec3f(0.88, 0.96, 1.15),
+    1.0 - smoothstep(0.45, 0.92, phase),
+    coreRad,
+    coreMaxR * coreMaxR,
+    normalize(-u.starCoreConsts.xyz + vec3f(1e-5, 0.0, 0.0)),
+    1.0 / stretch,
+    smoothstep(0.10, 0.42, phase),
+    12000.0 * (0.68 + 0.38 * u.skyParams.w / 11200.0),
+    select(1.0, 0.42, swallowed),
+    mix(1.6, 2.8, rel),
+    phaseDisk,
+    diskDens > 0.001 && phaseDisk > 0.01,
+    1.0 + 0.15 * clamp(shockInt, 0.0, 2.0),
+    select(1.0, 0.18, swallowed),
+    mix(1.75, 3.25, rel),
+    vec3f(1.0 / 1.25, 1.0 / (0.72 + 0.35 * phase), 1.0 / 1.45)
+  );
+
   var radiance = vec3f(0.0);
   var transmittance : f32 = 1.0;
   var rayDist : f32 = 0.0;
@@ -617,17 +661,18 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       break;
     }
 
+    let useRk2 = (r > rPlus * 5.2 + 2.5);
     let hScale = clamp((r - 0.85 * rPlus) * 0.072, 0.045, 2.55) * qualScale;
-    let maxStep = select(2.6, 1.35, r < 34.0);
-    var h = clamp(hScale, 0.032, maxStep);
+    let inEmptyHighLat = useRk2 && abs(pos.y) > 10.5 && (pos.x * pos.x + pos.z * pos.z) > 25.0;
+    let maxStep = select(select(2.6, 1.35, r < 34.0), 2.4, inEmptyHighLat);
+    var h = clamp(select(hScale, hScale * 1.45, inEmptyHighLat), 0.032, maxStep);
     if (step == 0) {
       h *= mix(0.65, 1.0, bn.x);
     }
 
-    let useRk2 = (r > rPlus * 5.2 + 2.5);
     var posNext: vec3f;
     var pNext: vec3f;
-    var rMidEst = r;
+    var midF: KSFields;
 
     if (!useRk2) {
       let k2 = evalGeodesicRHS(pos + 0.5 * h * k1.dpos, p + 0.5 * h * k1.dp, pt, a, a2, lensing);
@@ -635,26 +680,26 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       let k4 = evalGeodesicRHS(pos + h * k3.dpos, p + h * k3.dp, pt, a, a2, lensing);
       posNext = pos + (h / 6.0) * (k1.dpos + 2.0 * k2.dpos + 2.0 * k3.dpos + k4.dpos);
       pNext   = p   + (h / 6.0) * (k1.dp   + 2.0 * k2.dp   + 2.0 * k3.dp   + k4.dp);
-      rMidEst = k2.f.r;
+      midF = k2.f;
     } else {
       let k2 = evalGeodesicRHS(pos + 0.5 * h * k1.dpos, p + 0.5 * h * k1.dp, pt, a, a2, lensing);
       posNext = pos + h * k2.dpos;
       pNext   = p   + h * k2.dp;
-      rMidEst = k2.f.r;
+      midF = k2.f;
     }
 
+    let rMid = midF.r;
     let segLen = length(posNext - pos);
     let midDist = rayDist + 0.5 * segLen;
     let camDistFade = smoothstep(0.0, 0.85, midDist);
     let lowDet = lowDetailBase || (transmittance < 0.09);
 
-    if (rMidEst < 38.0) {
+    if (rMid < 38.0) {
       let midPos = mix(pos, posNext, fract(bn.y + f32(step) * 0.61803399));
       let midP = 0.5 * (p + pNext);
-      let rMid = evalKerrR(midPos, a2);
 
-      // Accumulate TDE debris stream + shock + stellar core
-      let tdeSamp = evalTidalDebris(midPos, rMid, midP, pt, rPlus, a, a2, lensing, camDistFade, lowDet);
+      // Accumulate TDE debris stream + shock + stellar core (reusing k2.f metric fields)
+      let tdeSamp = evalTidalDebris(midPos, midF, midP, pt, rPlus, camDistFade, lowDet, frameCtx);
       if (tdeSamp.extinction > 1e-6 || dot(tdeSamp.emission, tdeSamp.emission) > 1e-9) {
         let tau = tdeSamp.extinction * segLen;
         let stepT = exp(-tau);
@@ -673,9 +718,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       }
 
       // Accumulate circularization accretion disk
-      let inSlab = (min(pos.y, posNext.y) <= maxSlabY && max(pos.y, posNext.y) >= -maxSlabY);
+      let inSlab = frameCtx.diskActive && (min(pos.y, posNext.y) <= maxSlabY && max(pos.y, posNext.y) >= -maxSlabY);
       if (inSlab && transmittance > 0.008 && rMid < rOuter * 1.1) {
-        let diskSamp = evalCircularDisk(midPos, rMid, midP, pt, rIsco, rOuter, rPlus, a, a2, lensing, camDistFade, lowDet);
+        let diskSamp = evalCircularDisk(midPos, midF, midP, pt, rIsco, rOuter, rPlus, a, camDistFade, lowDet, frameCtx);
         if (diskSamp.extinction > 1e-6 || dot(diskSamp.emission, diskSamp.emission) > 1e-9) {
           let tauD = diskSamp.extinction * segLen;
           let stepTD = exp(-tauD);
@@ -696,7 +741,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
       if (hasJet && transmittance > 0.008) {
         let jPos = mix(pos, posNext, fract(bn.z + f32(step) * 0.38196601));
-        let jEmit = evalTdeJet(jPos, k1.dpos, rPlus, camDistFade);
+        let jEmit = evalTdeJet(jPos, k1.dpos, rPlus, camDistFade, frameCtx);
         radiance += transmittance * jEmit * segLen;
       }
     }

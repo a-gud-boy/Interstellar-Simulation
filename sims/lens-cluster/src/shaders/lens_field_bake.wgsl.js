@@ -27,6 +27,7 @@ const POINT_SOFT   : f32 = 0.015;
 const SIE_CORE     : f32 = 0.035;
 const NFW_CORE     : f32 = 0.04;
 const NFW_RS_RATIO : f32 = 2.6;
+const NFW_FOUR_KS  : f32 = 1.5588027; // Exact xE / (NFW_RS_RATIO * g(xE)) for NFW_RS_RATIO = 2.6
 
 struct NfwVals {
   g: f32,
@@ -129,12 +130,139 @@ fn addSoftenedSie(acc: ptr<function, LensAcc>, tx: f32, ty: f32, bScale: f32, q:
   (*acc).psiXY += cs * (pxxp - pyyp) + (c2 - s2) * pxyp;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_bake_field(@builtin(global_invocation_id) gid: vec3u) {
-  let gridSize = u32(round(b.grid_model_thetaE.x));
-  if (gid.x >= gridSize || gid.y >= gridSize) {
+struct PrecompSubhalo {
+  pos_b_s      : vec4f, // (sx0, sy0, bScale, s)
+  trig_q_qp    : vec4f, // (c, si, qClamped, qp)
+  coeff_rCut2  : vec4f, // (bSqrtQ, bSqrtQOverQp, refDk, farCut2)
+  rotMat       : vec4f, // (c2, s2, cs, q2)
+};
+
+var<workgroup> wgSubhalos: array<PrecompSubhalo, 64>;
+
+fn buildPrecompSubhalo(
+  entry: SubhaloEntry,
+  posScale: f32,
+  bMul: f32,
+  sMul: f32,
+  cRight: vec3f,
+  cUp: vec3f,
+  allowFarCutoff: bool
+) -> PrecompSubhalo {
+  let d0 = entry.pos_bFrac;
+  let d1 = entry.shape_meta;
+  let gPos = vec3f(d0.x, d0.y, d0.w) * posScale;
+  let sx0 = dot(gPos, cRight);
+  let sy0 = dot(gPos, cUp);
+  let bScale = d0.z * bMul;
+  let s = d1.x * sMul;
+  let qClamped = clamp(1.0 - d1.y, 0.45, 1.0);
+  let q2 = qClamped * qClamped;
+  let qp2 = 1.0 - q2;
+  let qp = select(sqrt(max(qp2, 0.0)), 0.0, qp2 < 1e-5);
+  let bSqrtQ = bScale * sqrt(qClamped);
+  let bSqrtQOverQp = select(bSqrtQ / max(qp, 1e-6), 0.0, qp == 0.0);
+  let c = cos(d1.z);
+  let si = sin(d1.z);
+  let refDk = max((1.0 + q2 + 2.0 * qClamped) * s * s, 1e-8);
+  let rCut = 6.0 * max(bScale, s);
+  let farCut2 = select(1e20, rCut * rCut, allowFarCutoff && bScale < 0.08 * sMul);
+  return PrecompSubhalo(
+    vec4f(sx0, sy0, bScale, s),
+    vec4f(c, si, qClamped, qp),
+    vec4f(bSqrtQ, bSqrtQOverQp, refDk, farCut2),
+    vec4f(c * c, si * si, c * si, q2)
+  );
+}
+
+fn addSoftenedSiePrecomp(acc: ptr<function, LensAcc>, tx: f32, ty: f32, sh: PrecompSubhalo) {
+  let bScale = sh.pos_b_s.z;
+  if (bScale <= 1e-7) {
     return;
   }
+  let s = sh.pos_b_s.w;
+  let r2 = tx * tx + ty * ty;
+
+  // Far-field isothermal monopole cutoff for small subhalos (skips atan + 2*log)
+  if (r2 > sh.coeff_rCut2.w) {
+    let r = sqrt(r2 + s * s);
+    let denom = r + s;
+    let invD = 1.0 / denom;
+    let invR = 1.0 / r;
+    let bInvD = bScale * invD;
+    let k = bInvD * invR * invD;
+    (*acc).psi += bScale * (r - s);
+    (*acc).alpha.x += bInvD * tx;
+    (*acc).alpha.y += bInvD * ty;
+    (*acc).psiXX += bInvD - k * tx * tx;
+    (*acc).psiYY += bInvD - k * ty * ty;
+    (*acc).psiXY += -k * tx * ty;
+    return;
+  }
+
+  let c = sh.trig_q_qp.x;
+  let si = sh.trig_q_qp.y;
+  let qp = sh.trig_q_qp.w;
+  let q2 = sh.rotMat.w;
+
+  let xp = c * tx + si * ty;
+  let yp = -si * tx + c * ty;
+  let s2Val = s * s;
+  let psiK = sqrt(q2 * (s2Val + xp * xp) + yp * yp + 1e-8);
+
+  var axp : f32;
+  var ayp : f32;
+  var dPsi : f32;
+  var pxxp : f32;
+  var pyyp : f32;
+  var pxyp : f32;
+
+  if (qp == 0.0) {
+    let denom = max(psiK + s, 1e-6);
+    let invD = 1.0 / denom;
+    let invPsi = 1.0 / max(psiK, 1e-6);
+    axp = bScale * xp * invD;
+    ayp = bScale * yp * invD;
+    dPsi = bScale * (psiK - s - s * log(0.5 * denom / max(s, 1e-5)));
+    pxxp = bScale * invD * (1.0 - xp * xp * invPsi * invD);
+    pyyp = bScale * invD * (1.0 - yp * yp * invPsi * invD);
+    pxyp = -bScale * xp * yp * invPsi * invD * invD;
+  } else {
+    let ps = max(psiK + s, 1e-6);
+    let pqs = max(psiK + q2 * s, 1e-6);
+    let bSqrtQ = sh.coeff_rCut2.x;
+    let bSqrtQOverQp = sh.coeff_rCut2.y;
+    axp = bSqrtQOverQp * atan((qp * xp) / ps);
+    let arg = clamp((qp * yp) / pqs, -0.99995, 0.99995);
+    ayp = bSqrtQOverQp * 0.5 * log((1.0 + arg) / (1.0 - arg));
+
+    let dK = max(xp * xp + yp * yp + (1.0 + q2) * s2Val + 2.0 * s * psiK, 1e-7);
+    let invPsiDk = 1.0 / max(psiK * dK, 1e-8);
+    dPsi = xp * axp + yp * ayp - 0.5 * bSqrtQ * s * log(max(dK / sh.coeff_rCut2.z, 1e-8));
+
+    pxxp = bSqrtQ * (q2 * s2Val + yp * yp + s * psiK) * invPsiDk;
+    pyyp = bSqrtQ * (xp * xp + s2Val + s * psiK) * invPsiDk;
+    pxyp = -bSqrtQ * xp * yp * invPsiDk;
+  }
+
+  (*acc).psi += dPsi;
+  (*acc).alpha.x += c * axp - si * ayp;
+  (*acc).alpha.y += si * axp + c * ayp;
+
+  let c2 = sh.rotMat.x;
+  let s2 = sh.rotMat.y;
+  let cs = sh.rotMat.z;
+  (*acc).psiXX += c2 * pxxp - 2.0 * cs * pxyp + s2 * pyyp;
+  (*acc).psiYY += s2 * pxxp + 2.0 * cs * pxyp + c2 * pyyp;
+  (*acc).psiXY += cs * (pxxp - pyyp) + (c2 - s2) * pxyp;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_bake_field(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let gridSize = u32(round(b.grid_model_thetaE.x));
+  let inBounds = gid.x < gridSize && gid.y < gridSize;
 
   let fSize = f32(gridSize);
   let halfExt = max(b.grid_model_thetaE.y, 1.0);
@@ -166,77 +294,97 @@ fn cs_bake_field(@builtin(global_invocation_id) gid: vec3u) {
   acc.psiXY = 0.0;
 
   if (lensModel == 0) {
-    let eps = POINT_SOFT * thetaE;
-    let r2 = tx * tx + ty * ty + eps * eps;
-    let te2 = thetaE * thetaE;
-    let invR2 = 1.0 / r2;
-    let invR4 = invR2 * invR2;
+    if (inBounds) {
+      let eps = POINT_SOFT * thetaE;
+      let r2 = tx * tx + ty * ty + eps * eps;
+      let te2 = thetaE * thetaE;
+      let invR2 = 1.0 / r2;
+      let invR4 = invR2 * invR2;
 
-    acc.psi += 0.5 * te2 * log(r2 / max(eps * eps, 1e-8));
-    acc.alpha += te2 * vec2f(tx, ty) * invR2;
-    acc.psiXX += te2 * (r2 - 2.0 * tx * tx) * invR4;
-    acc.psiYY += te2 * (r2 - 2.0 * ty * ty) * invR4;
-    acc.psiXY += -2.0 * te2 * tx * ty * invR4;
+      acc.psi += 0.5 * te2 * log(r2 / max(eps * eps, 1e-8));
+      acc.alpha += te2 * vec2f(tx, ty) * invR2;
+      acc.psiXX += te2 * (r2 - 2.0 * tx * tx) * invR4;
+      acc.psiYY += te2 * (r2 - 2.0 * ty * ty) * invR4;
+      acc.psiXY += -2.0 * te2 * tx * ty * invR4;
+    }
   } else if (lensModel == 1) {
-    let q = clamp(1.0 - ellip, 0.25, 1.0);
-    let s = SIE_CORE * thetaE;
-    addSoftenedSie(&acc, tx, ty, thetaE, q, s, lensAngleRad);
+    if (inBounds) {
+      let q = clamp(1.0 - ellip, 0.25, 1.0);
+      let s = SIE_CORE * thetaE;
+      addSoftenedSie(&acc, tx, ty, thetaE, q, s, lensAngleRad);
+    }
   } else {
-    let c = cos(lensAngleRad);
-    let si = sin(lensAngleRad);
-    let xp = c * tx + si * ty;
-    let yp = -si * tx + c * ty;
+    if (inBounds) {
+      let c = cos(lensAngleRad);
+      let si = sin(lensAngleRad);
+      let xp = c * tx + si * ty;
+      let yp = -si * tx + c * ty;
 
-    let q = clamp(1.0 - ellip, 0.30, 1.0);
-    let q2 = q * q;
-    let q4 = q2 * q2;
-    let rs = NFW_RS_RATIO * thetaE;
-    let core = NFW_CORE * thetaE;
-    let xE = thetaE / rs;
-    let gXE = evalNfwFunctions(xE).g;
-    let fourKs = (thetaE * xE) / max(rs * gXE, 1e-6);
+      let q = clamp(1.0 - ellip, 0.30, 1.0);
+      let q2 = q * q;
+      let q4 = q2 * q2;
+      let rs = NFW_RS_RATIO * thetaE;
+      let core = NFW_CORE * thetaE;
+      let fourKs = NFW_FOUR_KS;
 
-    let R2 = q2 * xp * xp + yp * yp + core * core;
-    let R = sqrt(R2);
-    let uCoord = R / rs;
-    let nfw = evalNfwFunctions(uCoord);
+      let R2 = q2 * xp * xp + yp * yp + core * core;
+      let R = sqrt(R2);
+      let uCoord = R / rs;
+      let nfw = evalNfwFunctions(uCoord);
 
-    let psiNorm = 0.5 * fourKs * rs * rs;
-    let a1 = fourKs * (nfw.g / (uCoord * uCoord));
-    let kappaRad = 0.5 * fourKs * nfw.F;
-    let a2 = (2.0 * (kappaRad - a1)) / max(R2, 1e-7);
+      let psiNorm = 0.5 * fourKs * rs * rs;
+      let a1 = fourKs * (nfw.g / (uCoord * uCoord));
+      let kappaRad = 0.5 * fourKs * nfw.F;
+      let a2 = (2.0 * (kappaRad - a1)) / max(R2, 1e-7);
 
-    acc.psi += psiNorm * nfw.hPsi;
-    let axp = a1 * q2 * xp;
-    let ayp = a1 * yp;
-    acc.alpha.x += c * axp - si * ayp;
-    acc.alpha.y += si * axp + c * ayp;
+      acc.psi += psiNorm * nfw.hPsi;
+      let axp = a1 * q2 * xp;
+      let ayp = a1 * yp;
+      acc.alpha.x += c * axp - si * ayp;
+      acc.alpha.y += si * axp + c * ayp;
 
-    let pxxp = q2 * a1 + q4 * xp * xp * a2;
-    let pyyp = a1 + yp * yp * a2;
-    let pxyp = q2 * xp * yp * a2;
+      let pxxp = q2 * a1 + q4 * xp * xp * a2;
+      let pyyp = a1 + yp * yp * a2;
+      let pxyp = q2 * xp * yp * a2;
 
-    let c2 = c * c;
-    let s2 = si * si;
-    let cs = c * si;
-    acc.psiXX += c2 * pxxp - 2.0 * cs * pxyp + s2 * pyyp;
-    acc.psiYY += s2 * pxxp + 2.0 * cs * pxyp + c2 * pyyp;
-    acc.psiXY += cs * (pxxp - pyyp) + (c2 - s2) * pxyp;
+      let c2 = c * c;
+      let s2 = si * si;
+      let cs = c * si;
+      acc.psiXX += c2 * pxxp - 2.0 * cs * pxyp + s2 * pyyp;
+      acc.psiYY += s2 * pxxp + 2.0 * cs * pxyp + c2 * pyyp;
+      acc.psiXY += cs * (pxxp - pyyp) + (c2 - s2) * pxyp;
+    }
 
     if (subhaloStrength > 1e-4 && catalogCount > 0u) {
       let clusterScale = thetaE / 2.85;
+      let bMul = thetaE * subhaloStrength;
       let totalLimit = min(customCount + catalogCount, arrayLength(&bSubhalos));
-      for (var i = customCount; i < totalLimit; i++) {
-        let entry = bSubhalos[i];
-        let d0 = entry.pos_bFrac;
-        let d1 = entry.shape_meta;
-        let gPos = vec3f(d0.x, d0.y, d0.w) * clusterScale;
-        let sx0 = dot(gPos, cRight);
-        let sy0 = dot(gPos, cUp);
-        let bSh = d0.z * thetaE * subhaloStrength;
-        let sSh = d1.x * thetaE;
-        let qSh = clamp(1.0 - d1.y, 0.45, 1.0);
-        addSoftenedSie(&acc, tx - sx0, ty - sy0, bSh, qSh, sSh, d1.z);
+      var base = customCount;
+      loop {
+        if (base >= totalLimit) {
+          break;
+        }
+        let tileCount = min(64u, totalLimit - base);
+        if (lid < tileCount) {
+          wgSubhalos[lid] = buildPrecompSubhalo(
+            bSubhalos[base + lid],
+            clusterScale,
+            bMul,
+            thetaE,
+            cRight,
+            cUp,
+            true
+          );
+        }
+        workgroupBarrier();
+        if (inBounds) {
+          for (var j = 0u; j < tileCount; j++) {
+            let sh = wgSubhalos[j];
+            addSoftenedSiePrecomp(&acc, tx - sh.pos_b_s.x, ty - sh.pos_b_s.y, sh);
+          }
+        }
+        workgroupBarrier();
+        base += 64u;
       }
     }
   }
@@ -244,18 +392,29 @@ fn cs_bake_field(@builtin(global_invocation_id) gid: vec3u) {
   // User-placed interactive mass clumps (active across all lens models)
   if (customCount > 0u) {
     let clumpLimit = min(customCount, arrayLength(&bSubhalos));
-    for (var i = 0u; i < clumpLimit; i++) {
-      let entry = bSubhalos[i];
-      let d0 = entry.pos_bFrac;
-      let d1 = entry.shape_meta;
-      let gPos = vec3f(d0.x, d0.y, d0.w);
-      let sx0 = dot(gPos, cRight);
-      let sy0 = dot(gPos, cUp);
-      let bClump = d0.z * thetaE;
-      let sClump = d1.x * thetaE;
-      let qClump = clamp(1.0 - d1.y, 0.45, 1.0);
-      addSoftenedSie(&acc, tx - sx0, ty - sy0, bClump, qClump, sClump, d1.z);
+    let tileCount = min(64u, clumpLimit);
+    if (lid < tileCount) {
+      wgSubhalos[lid] = buildPrecompSubhalo(
+        bSubhalos[lid],
+        1.0,
+        thetaE,
+        thetaE,
+        cRight,
+        cUp,
+        false
+      );
     }
+    workgroupBarrier();
+    if (inBounds) {
+      for (var j = 0u; j < tileCount; j++) {
+        let sh = wgSubhalos[j];
+        addSoftenedSiePrecomp(&acc, tx - sh.pos_b_s.x, ty - sh.pos_b_s.y, sh);
+      }
+    }
+  }
+
+  if (!inBounds) {
+    return;
   }
 
   if (extShear > 1e-5) {
@@ -294,36 +453,28 @@ fn splatCausticSegment(
   let fSize = f32(gridSizeU);
   let pix0 = (p0 / (2.0 * halfExt) + 0.5) * fSize - 0.5;
   let pix1 = (p1 / (2.0 * halfExt) + 0.5) * fSize - 0.5;
-  let segLen = length(pix1 - pix0);
+  let delta = pix1 - pix0;
+  let segLen = length(delta);
   if (segLen > fSize * 0.35) {
     return;
   }
 
-  let steps = clamp(i32(ceil(segLen * 2.0)), 1, 20);
-  let stepWeight = max(segLen / f32(steps), 0.35);
+  // Tight DDA line deposit (1 atomic/step; cs_resolve_caustics applies the 3x3 smoothing kernel)
+  let maxAxis = max(abs(delta.x), abs(delta.y));
+  let steps = clamp(i32(ceil(maxAxis * 1.25)), 1, 32);
+  let stepWeight = max(segLen / f32(steps), 0.45);
+  let iw = u32(clamp(stepWeight * 512.0, 1.0, 4096.0));
   let maxCoord = i32(gridSizeU) - 1;
+  let invSteps = 1.0 / f32(steps);
 
   for (var s = 0; s < steps; s++) {
-    let t = (f32(s) + 0.5) / f32(steps);
-    let px = mix(pix0, pix1, t);
-    if (px.x < -1.0 || px.y < -1.0 || px.x > fSize || px.y > fSize) {
-      continue;
-    }
-    let base = vec2i(round(px));
-    for (var dy = -1; dy <= 1; dy++) {
-      let cy = base.y + dy;
-      if (cy < 0 || cy > maxCoord) { continue; }
-      for (var dx = -1; dx <= 1; dx++) {
-        let cx = base.x + dx;
-        if (cx < 0 || cx > maxCoord) { continue; }
-        let d = length(vec2f(f32(cx), f32(cy)) - px);
-        let w = max(0.0, 1.0 - d * 0.68) * stepWeight;
-        let iw = u32(clamp(w * 256.0, 0.0, 4096.0));
-        if (iw > 0u) {
-          let bufIdx = (u32(cy) * gridSizeU + u32(cx)) * 2u + channel;
-          atomicAdd(&causticAccum[bufIdx], iw);
-        }
-      }
+    let t = (f32(s) + 0.5) * invSteps;
+    let px = pix0 + delta * t;
+    let cx = i32(round(px.x));
+    let cy = i32(round(px.y));
+    if (cx >= 0 && cx <= maxCoord && cy >= 0 && cy <= maxCoord) {
+      let bufIdx = (u32(cy) * gridSizeU + u32(cx)) * 2u + channel;
+      atomicAdd(&causticAccum[bufIdx], iw);
     }
   }
 }

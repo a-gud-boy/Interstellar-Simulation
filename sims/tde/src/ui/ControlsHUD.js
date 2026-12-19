@@ -292,6 +292,7 @@ export function createHUD({
   const errorNotice = document.getElementById('webgpu-error');
 
   const controlBindings = new Map();
+  const draggingKeys = new Set();
   const presetButtons = new Map();
   const presetMeta = new Map();
   const textCache = Object.create(null);
@@ -353,6 +354,13 @@ export function createHUD({
           input.step = String(spec.step);
           input.value = String(state[spec.key] ?? spec.min);
           syncRangeVisuals(input, valueEl, spec.format);
+          const markDragging = () => draggingKeys.add(spec.key);
+          const clearDragging = () => draggingKeys.delete(spec.key);
+          input.addEventListener('pointerdown', markDragging);
+          input.addEventListener('pointerup', clearDragging);
+          input.addEventListener('pointercancel', clearDragging);
+          input.addEventListener('blur', clearDragging);
+          input.addEventListener('change', clearDragging);
           input.addEventListener('input', () => {
             syncRangeVisuals(input, valueEl, spec.format);
             onParamChange(spec.key, Number(input.value));
@@ -373,7 +381,7 @@ export function createHUD({
           controlBindings.set(spec.key, {
             type: 'range',
             set(val) {
-              if (val === undefined || val === null) return;
+              if (val === undefined || val === null || draggingKeys.has(spec.key)) return;
               input.value = String(val);
               syncRangeVisuals(input, valueEl, spec.format);
             },

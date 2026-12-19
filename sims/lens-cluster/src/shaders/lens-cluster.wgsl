@@ -81,6 +81,7 @@ const POINT_SOFT     : f32 = 0.015;
 const SIE_CORE       : f32 = 0.035;
 const NFW_CORE       : f32 = 0.04;
 const NFW_RS_RATIO   : f32 = 2.6;
+const NFW_FOUR_KS    : f32 = 1.5588027;
 
 fn isBadFloat(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
@@ -191,9 +192,7 @@ fn evalFarFieldMonopole(
     gamma = kappa;
   } else if (lensModel == 2) {
     let rs = NFW_RS_RATIO * thetaE;
-    let xE = thetaE / rs;
-    let gXE = evalNfwFunctions(xE).g;
-    let fourKs = (thetaE * xE) / max(rs * gXE, 1e-6);
+    let fourKs = NFW_FOUR_KS;
     let uCoord = r / rs;
     let nfw = evalNfwFunctions(uCoord);
     let alphaOverR = fourKs * (nfw.g / max(uCoord * uCoord, 1e-8));
@@ -495,19 +494,23 @@ fn evalClusterGalaxies3D(
       accumRgb += cCol * transm;
       transm *= (1.0 - op);
     } else {
-      let cA = cos(lensAngleRad);
-      let sA = sin(lensAngleRad);
-      let qBcg = clamp(1.0 - ellip * 0.82, 0.38, 1.0);
-      let rotXY = vec2f(cA * pC.x + sA * pC.y, (-sA * pC.x + cA * pC.y) / qBcg);
-      let rEll = length(vec3f(rotXY.x, rotXY.y, pC.z / 0.75)) / max(0.42 * thetaE, 0.25);
-      if (rEll < 3.4) {
-        let fade = smoothstep(3.4, 2.0, rEll);
-        let sersic = exp(-3.1 * pow(rEll + 0.04, 0.58)) * fade;
-        let core = exp(-rEll * rEll * 22.0) * 1.55 * fade;
-        let bcgCol = sampleBlackbody(3650.0) * (sersic * 1.28 + core) * clusterLight;
-        let op = clamp(sersic * 0.45 * min(clusterLight, 1.4), 0.0, 0.82);
-        accumRgb += bcgCol * transm;
-        transm *= (1.0 - op);
+      let bcgScale = max(0.42 * thetaE, 0.25);
+      let bcgMaxR = 3.4 * bcgScale;
+      if (dot(pC, pC) < bcgMaxR * bcgMaxR) {
+        let cA = cos(lensAngleRad);
+        let sA = sin(lensAngleRad);
+        let qBcg = clamp(1.0 - ellip * 0.82, 0.38, 1.0);
+        let rotXY = vec2f(cA * pC.x + sA * pC.y, (-sA * pC.x + cA * pC.y) / qBcg);
+        let rEll = length(vec3f(rotXY.x, rotXY.y, pC.z / 0.75)) / bcgScale;
+        if (rEll < 3.4) {
+          let fade = smoothstep(3.4, 2.0, rEll);
+          let sersic = exp(-3.1 * pow(rEll + 0.04, 0.58)) * fade;
+          let core = exp(-rEll * rEll * 22.0) * 1.55 * fade;
+          let bcgCol = sampleBlackbody(3650.0) * (sersic * 1.28 + core) * clusterLight;
+          let op = clamp(sersic * 0.45 * min(clusterLight, 1.4), 0.0, 0.82);
+          accumRgb += bcgCol * transm;
+          transm *= (1.0 - op);
+        }
       }
     }
   }
@@ -528,11 +531,16 @@ fn evalClusterGalaxies3D(
       let tG = dot(gPos - ro, rd);
       if (tG > 0.05) {
         let dVec = (ro + rd * tG) - gPos;
+        let clumpScale = max(0.24 * d0.z * thetaE * 3.5, 0.14);
+        let maxBound = 3.2 * clumpScale;
+        if (dot(dVec, dVec) >= maxBound * maxBound) {
+          continue;
+        }
         let cG = cos(d1.z);
         let sG = sin(d1.z);
         let qG = clamp(1.0 - d1.y, 0.45, 1.0);
         let rLoc = vec2f(cG * dVec.x + sG * dVec.y, (-sG * dVec.x + cG * dVec.y) / qG);
-        let rad = length(vec3f(rLoc.x, rLoc.y, dVec.z * 1.15)) / max(0.24 * d0.z * thetaE * 3.5, 0.14);
+        let rad = length(vec3f(rLoc.x, rLoc.y, dVec.z * 1.15)) / clumpScale;
         if (rad < 3.2) {
           let mFade = smoothstep(3.2, 1.9, rad);
           let sersic = exp(-3.0 * pow(rad + 0.05, 0.62)) * mFade;
@@ -562,12 +570,16 @@ fn evalClusterGalaxies3D(
       let tG = dot(gPos - ro, rd);
       if (tG > 0.05) {
         let dVec = (ro + rd * tG) - gPos;
+        let sizeScale = max(select(0.14 * thetaE, 0.22 * thetaE, i - customCount < 6u), 0.10);
+        let maxBound = 3.2 * sizeScale;
+        if (dot(dVec, dVec) >= maxBound * maxBound) {
+          continue;
+        }
         let cG = cos(d1.z);
         let sG = sin(d1.z);
         let qG = clamp(1.0 - d1.y, 0.45, 1.0);
         let rLoc = vec2f(cG * dVec.x + sG * dVec.y, (-sG * dVec.x + cG * dVec.y) / qG);
-        let sizeScale = select(0.14 * thetaE, 0.22 * thetaE, i - customCount < 6u);
-        let rad = length(vec3f(rLoc.x, rLoc.y, dVec.z * 1.15)) / max(sizeScale, 0.10);
+        let rad = length(vec3f(rLoc.x, rLoc.y, dVec.z * 1.15)) / sizeScale;
         if (rad < 3.2) {
           let mFade = smoothstep(3.2, 1.9, rad);
           let sersic = exp(-3.0 * pow(rad + 0.05, 0.62)) * mFade;
@@ -752,14 +764,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   dUVdy = clamp(dUVdy, vec2f(-0.2), vec2f(0.2));
   let sampleUv = vec2f(uv1.x, clamp(uv1.y, 0.002, 0.998));
 
-  // Sky textures sampled UNCONDITIONALLY in uniform control flow
-  let realSky = textureSampleGrad(uSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
-  let procSky = textureSampleGrad(uProcSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
-  let skySample = select(realSky, procSky, skyMode == 1);
+  // Sample only the active 4K sky texture (uniform skyMode + explicit gradients)
+  var skySample: vec3f;
+  if (skyMode == 1) {
+    skySample = textureSampleGrad(uProcSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
+  } else {
+    skySample = textureSampleGrad(uSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
+  }
 
   let fieldHalfExt = max(uFieldMeta.extent_counts.x, 1.0);
-  let cauUv = clamp(theta / (2.0 * fieldHalfExt) + vec2f(0.5), vec2f(0.001), vec2f(0.999));
-  let cauSample = textureSampleLevel(uCausticMap, sLut, cauUv, 0.0);
 
   let bnCoord = vec2i(in.pos.xy) & vec2i(127);
   let bnRaw = textureLoad(uBlueNoise, bnCoord, 0);
@@ -794,6 +807,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     }
 
     if (abs(theta.x) < fieldHalfExt * 0.96 && abs(theta.y) < fieldHalfExt * 0.96) {
+      let cauUv = clamp(theta / (2.0 * fieldHalfExt) + vec2f(0.5), vec2f(0.001), vec2f(0.999));
+      let cauSample = textureSampleLevel(uCausticMap, sLut, cauUv, 0.0);
       let tanCauMask = clamp(cauSample.r * 1.15, 0.0, 1.0);
       radiance = mix(radiance, vec3f(1.45, 0.34, 0.86), tanCauMask * 0.92);
 

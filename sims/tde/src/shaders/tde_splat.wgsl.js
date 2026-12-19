@@ -66,8 +66,11 @@ fn cs_splat_particles(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let gridCoord = uvw * vec3f(f32(GRID_X), f32(GRID_Y), f32(GRID_Z)) - vec3f(0.5);
-  let i0 = clamp(vec3i(floor(gridCoord)), vec3i(0), vec3i(i32(GRID_X) - 2, i32(GRID_Y) - 2, i32(GRID_Z) - 2));
-  let f = clamp(gridCoord - vec3f(i0), vec3f(0.0), vec3f(1.0));
+  let vi = clamp(
+    vec3i(round(gridCoord)),
+    vec3i(0),
+    vec3i(i32(GRID_X) - 1, i32(GRID_Y) - 1, i32(GRID_Z) - 1)
+  );
 
   let tempNorm = clamp(p.vel_temp.w / 12000.0, 0.15, 4.0);
   let shock = clamp(p.aux.y, 0.0, 2.5);
@@ -75,33 +78,21 @@ fn cs_splat_particles(@builtin(global_invocation_id) id: vec3u) {
   let v2 = clamp(dot(p.vel_temp.xyz, p.vel_temp.xyz), 0.0, 0.60);
   let tailFlag = select(0.0, 1.0, abs(p.aux.x - 1.0) < 0.25);
 
-  // 2x2x2 trilinear scatter across neighboring voxels
-  for (var dz: i32 = 0; dz < 2; dz++) {
-    let wz = select(1.0 - f.z, f.z, dz == 1);
-    let vz = u32(i0.z + dz);
-    for (var dy: i32 = 0; dy < 2; dy++) {
-      let wy = select(1.0 - f.y, f.y, dy == 1);
-      let vy = u32(i0.y + dy);
-      for (var dx: i32 = 0; dx < 2; dx++) {
-        let wx = select(1.0 - f.x, f.x, dx == 1);
-        let vx = u32(i0.x + dx);
-        let w = mass * wx * wy * wz;
-        let wFp = w * FP_SCALE;
-        let qMass = u32(clamp(round(wFp), 0.0, 65535.0));
-        if (qMass > 0u) {
-          let vox = (vz * GRID_Y + vy) * GRID_X + vx;
-          let base = vox * 8u;
-          atomicAdd(&splatAccum[base + 0u], qMass);
-          atomicAdd(&splatAccum[base + 1u], u32(round(wFp * tempNorm)));
-          atomicAdd(&splatAccum[base + 2u], u32(round(wFp * shock)));
-          atomicAdd(&splatAccum[base + 3u], u32(round(wFp * velShift.x)));
-          atomicAdd(&splatAccum[base + 4u], u32(round(wFp * velShift.y)));
-          atomicAdd(&splatAccum[base + 5u], u32(round(wFp * velShift.z)));
-          atomicAdd(&splatAccum[base + 6u], u32(round(wFp * v2)));
-          atomicAdd(&splatAccum[base + 7u], u32(round(wFp * tailFlag)));
-        }
-      }
-    }
+  // 1-tap nearest-voxel deposit (uDebrisDensityTemp/Vel use hardware trilinear filtering -> 8x fewer atomics)
+  let wFp = mass * FP_SCALE;
+  let qMass = u32(clamp(round(wFp), 0.0, 65535.0));
+  if (qMass > 0u) {
+    let qMassF = f32(qMass);
+    let vox = (u32(vi.z) * GRID_Y + u32(vi.y)) * GRID_X + u32(vi.x);
+    let base = vox * 8u;
+    atomicAdd(&splatAccum[base + 0u], qMass);
+    atomicAdd(&splatAccum[base + 1u], u32(round(qMassF * tempNorm)));
+    atomicAdd(&splatAccum[base + 2u], u32(round(qMassF * shock)));
+    atomicAdd(&splatAccum[base + 3u], u32(round(qMassF * velShift.x)));
+    atomicAdd(&splatAccum[base + 4u], u32(round(qMassF * velShift.y)));
+    atomicAdd(&splatAccum[base + 5u], u32(round(qMassF * velShift.z)));
+    atomicAdd(&splatAccum[base + 6u], u32(round(qMassF * v2)));
+    atomicAdd(&splatAccum[base + 7u], u32(round(qMassF * tailFlag)));
   }
 }
 

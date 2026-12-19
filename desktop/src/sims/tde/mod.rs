@@ -434,11 +434,11 @@ pub struct TdeSim {
     extra_bg: wgpu::BindGroup,
     particle_ubo: wgpu::Buffer,
     _particle_buf: wgpu::Buffer,
-    _splat_accum_buf: wgpu::Buffer,
+    splat_accum_buf: wgpu::Buffer,
     _debris_dt_tex: wgpu::Texture,
     _debris_vel_tex: wgpu::Texture,
     particles_bg: wgpu::BindGroup,
-    splat_clear_bg: wgpu::BindGroup,
+    _splat_clear_bg: wgpu::BindGroup,
     splat_deposit_bg: wgpu::BindGroup,
     splat_resolve_bg: wgpu::BindGroup,
     particles_reset: bool,
@@ -473,7 +473,7 @@ impl TdeSim {
         let splat_accum_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tde-splat-accum-storage"),
             size: (SPLAT_TOTAL_VOXELS as u64) * 32,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -622,11 +622,11 @@ impl TdeSim {
             extra_bg,
             particle_ubo,
             _particle_buf: particle_buf,
-            _splat_accum_buf: splat_accum_buf,
+            splat_accum_buf,
             _debris_dt_tex: debris_dt_tex,
             _debris_vel_tex: debris_vel_tex,
             particles_bg,
-            splat_clear_bg,
+            _splat_clear_bg: splat_clear_bg,
             splat_deposit_bg,
             splat_resolve_bg,
             particles_reset: true,
@@ -639,19 +639,19 @@ impl TdeSim {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("init-tde-particles"),
             });
-        sim.dispatch_particles_and_splat(assets, &mut init_enc, 0.016);
+        let tel = compute_tde_telemetry(
+            sim.bh_mass_m6 as f64,
+            sim.star_mass_solar as f64,
+            sim.beta as f64,
+            sim.tde_phase as f64,
+            sim.spin as f64,
+        );
+        sim.dispatch_particles_and_splat(assets, &mut init_enc, 0.016, &tel);
         assets.queue.submit([init_enc.finish()]);
         sim
     }
 
-    fn write_particle_uniforms(&self, assets: &SharedGpuAssets, dt_sim: f32) {
-        let tel = compute_tde_telemetry(
-            self.bh_mass_m6 as f64,
-            self.star_mass_solar as f64,
-            self.beta as f64,
-            self.tde_phase as f64,
-            self.spin as f64,
-        );
+    fn write_particle_uniforms(&self, assets: &SharedGpuAssets, dt_sim: f32, tel: &TdeTelemetry) {
         let tilt_rad = (self.stream_tilt_deg as f64) * (std::f64::consts::PI / 180.0);
         let core_world = rotate_tilt_local(tel.core_pos_local, tilt_rad);
         let shock_world = rotate_tilt_local(tel.shock_pos_local, tilt_rad);
@@ -690,17 +690,8 @@ impl TdeSim {
     }
 
     fn encode_splat_sequence(&self, encoder: &mut wgpu::CommandEncoder) {
-        let wg_clear = SPLAT_TOTAL_VOXELS.div_ceil(256);
         let wg_part = TDE_PARTICLE_COUNT.div_ceil(128);
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tde-splat-clear"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipes.splat_clear_pipeline);
-            pass.set_bind_group(0, &self.splat_clear_bg, &[]);
-            pass.dispatch_workgroups(wg_clear, 1, 1);
-        }
+        encoder.clear_buffer(&self.splat_accum_buf, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("tde-splat-deposit"),
@@ -726,6 +717,7 @@ impl TdeSim {
         assets: &SharedGpuAssets,
         encoder: &mut wgpu::CommandEncoder,
         dt_sec: f32,
+        tel: &TdeTelemetry,
     ) {
         let mut need_reset = self.particles_reset || self.last_particle_sig.is_none();
         if let Some(prev) = self.last_particle_sig {
@@ -737,7 +729,7 @@ impl TdeSim {
                 || (self.bh_mass_m6 - prev[2]).abs() > 5e-2
                 || (self.star_mass_solar - prev[3]).abs() > 5e-2
                 || (self.stream_tilt_deg - prev[4]).abs() > 0.25
-                || (self.tde_phase - prev[5]).abs() > 0.14
+                || (self.tde_phase - prev[5]).abs() > 0.35
                 || phase_jump
             {
                 need_reset = true;
@@ -747,7 +739,7 @@ impl TdeSim {
 
         let wg_part = TDE_PARTICLE_COUNT.div_ceil(128);
         if need_reset {
-            self.write_particle_uniforms(assets, 0.045);
+            self.write_particle_uniforms(assets, 0.055, tel);
             {
                 let mut init_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("tde-particles-init"),
@@ -758,24 +750,16 @@ impl TdeSim {
                 init_pass.dispatch_workgroups(wg_part, 1, 1);
             }
             self.encode_splat_sequence(encoder);
-            for _ in 0..6 {
+            {
                 let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("tde-particles-warmup"),
                     timestamp_writes: None,
                 });
                 step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
                 step_pass.set_bind_group(0, &self.particles_bg, &[]);
-                step_pass.dispatch_workgroups(wg_part, 1, 1);
-            }
-            self.encode_splat_sequence(encoder);
-            for _ in 0..6 {
-                let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("tde-particles-warmup2"),
-                    timestamp_writes: None,
-                });
-                step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
-                step_pass.set_bind_group(0, &self.particles_bg, &[]);
-                step_pass.dispatch_workgroups(wg_part, 1, 1);
+                for _ in 0..4 {
+                    step_pass.dispatch_workgroups(wg_part, 1, 1);
+                }
             }
             self.encode_splat_sequence(encoder);
             self.particles_reset = false;
@@ -792,14 +776,15 @@ impl TdeSim {
 
         if !self.paused && dt_sec > 0.0 && self.flow_speed > 0.001 {
             let dt_sub = dt_sec.clamp(0.004, 0.033) * 0.45 * 0.5;
-            self.write_particle_uniforms(assets, dt_sub);
-            for _ in 0..2 {
+            self.write_particle_uniforms(assets, dt_sub, tel);
+            {
                 let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("tde-particles-step"),
                     timestamp_writes: None,
                 });
                 step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
                 step_pass.set_bind_group(0, &self.particles_bg, &[]);
+                step_pass.dispatch_workgroups(wg_part, 1, 1);
                 step_pass.dispatch_workgroups(wg_part, 1, 1);
             }
             self.encode_splat_sequence(encoder);
@@ -812,14 +797,8 @@ impl TdeSim {
         render_height: u32,
         frame_index: u32,
         jitter: [f32; 2],
+        tel: &TdeTelemetry,
     ) -> TdeUniforms {
-        let tel = compute_tde_telemetry(
-            self.bh_mass_m6 as f64,
-            self.star_mass_solar as f64,
-            self.beta as f64,
-            self.tde_phase as f64,
-            self.spin as f64,
-        );
         let a = self.spin.clamp(0.0, 0.998);
         let a2 = a * a;
         let lensing = self.lensing.clamp(0.0, 1.0);
@@ -906,7 +885,11 @@ impl TdeSim {
         let escape_r = (r_outer * 2.2).max(cam_r * 1.45).max(62.0);
         let capture_r = r_plus * 1.022;
         let tilt_rad = (self.stream_tilt_deg as f64) * (DEG2RAD as f64);
-        let max_slab_y = 2.6 + (tilt_rad.sin().abs() as f32) * 28.0;
+        let max_disk_h = (0.14
+            + 0.042 * (r_outer - r_isco).max(0.0) * 0.35
+            + 0.16 * self.tde_phase.clamp(0.02, 1.0))
+            * (1.0 + 0.15 * self.shock_intensity.clamp(0.0, 2.0));
+        let max_slab_y = (2.35 * max_disk_h).max(1.2);
 
         let shock_world = rotate_tilt_local(tel.shock_pos_local, tilt_rad);
         let core_world = rotate_tilt_local(tel.core_pos_local, tilt_rad);
@@ -1311,8 +1294,15 @@ impl Simulation for TdeSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        self.dispatch_particles_and_splat(assets, encoder, dt);
-        let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);
+        let tel = compute_tde_telemetry(
+            self.bh_mass_m6 as f64,
+            self.star_mass_solar as f64,
+            self.beta as f64,
+            self.tde_phase as f64,
+            self.spin as f64,
+        );
+        self.dispatch_particles_and_splat(assets, encoder, dt, &tel);
+        let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter, &tel);
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));

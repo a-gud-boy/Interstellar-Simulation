@@ -542,6 +542,7 @@ pub struct LensClusterSim {
     source_galaxy_count: usize,
     last_upload_sig: Option<(i32, u64)>,
     last_bake_sig: Option<[f32; 15]>,
+    caustics_dirty: bool,
 }
 
 impl LensClusterSim {
@@ -769,6 +770,7 @@ impl LensClusterSim {
             source_galaxy_count,
             last_upload_sig: None,
             last_bake_sig: None,
+            caustics_dirty: true,
         };
 
         let mut init_enc = assets
@@ -829,88 +831,111 @@ impl LensClusterSim {
             if needs_cam_basis { c_up[2] } else { 0.0 },
         ];
 
+        let mut lens_params_changed = self.last_bake_sig.is_none();
+        let mut cam_basis_changed = false;
         if let Some(prev) = self.last_bake_sig {
-            let changed = sig
+            if sig[..9]
                 .iter()
-                .zip(prev.iter())
-                .any(|(a, b)| (a - b).abs() > 1e-5);
-            if !changed {
-                return;
+                .zip(prev[..9].iter())
+                .any(|(a, b)| (a - b).abs() > 1e-5)
+            {
+                lens_params_changed = true;
+            } else if needs_cam_basis {
+                let cam_tol = if self.camera.moved { 0.012 } else { 1e-4 };
+                cam_basis_changed = sig[9..]
+                    .iter()
+                    .zip(prev[9..].iter())
+                    .any(|(a, b)| (a - b).abs() > cam_tol);
             }
         }
-        self.last_bake_sig = Some(sig);
 
-        let bake_ubo = LensBakeUniforms {
-            grid_model_theta_e: [
-                FIELD_GRID_SIZE as f32,
-                field_half_extent,
-                self.lens_model as f32,
-                theta_e,
-            ],
-            shape_params: [ellip, ext_shear, lens_angle_rad, shear_angle_rad],
-            subhalo_counts: [
-                subhalo_strength,
-                custom_count as f32,
-                catalog_count as f32,
-                0.0,
-            ],
-            cam_right_pad: [c_right[0], c_right[1], c_right[2], 0.0],
-            cam_up_pad: [c_up[0], c_up[1], c_up[2], 0.0],
-        };
-        assets
-            .queue
-            .write_buffer(&self.bake_ubo, 0, bytemuck::bytes_of(&bake_ubo));
+        let need_field_bake = lens_params_changed || cam_basis_changed;
+        let need_caustics =
+            lens_params_changed || (self.show_caustics != 0 && (need_field_bake || self.caustics_dirty));
 
-        let meta_ubo = LensFieldMeta {
-            extent_counts: [
-                field_half_extent,
-                FIELD_GRID_SIZE as f32,
-                custom_count as f32,
-                catalog_count.min(LUMINOUS_CATALOG_CAP) as f32,
-            ],
-            source_flags: [
-                self.source_galaxy_count as f32,
-                catalog_count as f32,
-                subhalo_strength,
-                0.0,
-            ],
-        };
-        assets
-            .queue
-            .write_buffer(&self.field_meta_ubo, 0, bytemuck::bytes_of(&meta_ubo));
+        if !need_field_bake && !need_caustics {
+            return;
+        }
 
         let wg = FIELD_GRID_SIZE.div_ceil(8);
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("lens-bake-field-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.bake_field_pipeline);
-            pass.set_bind_group(0, &self.bake_field_bg, &[]);
-            pass.dispatch_workgroups(wg, wg, 1);
+        if need_field_bake {
+            self.last_bake_sig = Some(sig);
+            self.caustics_dirty = true;
+
+            let bake_ubo = LensBakeUniforms {
+                grid_model_theta_e: [
+                    FIELD_GRID_SIZE as f32,
+                    field_half_extent,
+                    self.lens_model as f32,
+                    theta_e,
+                ],
+                shape_params: [ellip, ext_shear, lens_angle_rad, shear_angle_rad],
+                subhalo_counts: [
+                    subhalo_strength,
+                    custom_count as f32,
+                    catalog_count as f32,
+                    0.0,
+                ],
+                cam_right_pad: [c_right[0], c_right[1], c_right[2], 0.0],
+                cam_up_pad: [c_up[0], c_up[1], c_up[2], 0.0],
+            };
+            assets
+                .queue
+                .write_buffer(&self.bake_ubo, 0, bytemuck::bytes_of(&bake_ubo));
+
+            let meta_ubo = LensFieldMeta {
+                extent_counts: [
+                    field_half_extent,
+                    FIELD_GRID_SIZE as f32,
+                    custom_count as f32,
+                    catalog_count.min(LUMINOUS_CATALOG_CAP) as f32,
+                ],
+                source_flags: [
+                    self.source_galaxy_count as f32,
+                    catalog_count as f32,
+                    subhalo_strength,
+                    0.0,
+                ],
+            };
+            assets
+                .queue
+                .write_buffer(&self.field_meta_ubo, 0, bytemuck::bytes_of(&meta_ubo));
+
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lens-bake-field-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.bake_field_pipeline);
+                pass.set_bind_group(0, &self.bake_field_bg, &[]);
+                pass.dispatch_workgroups(wg, wg, 1);
+            }
         }
 
-        encoder.clear_buffer(&self.caustic_accum_buf, 0, None);
+        if need_caustics {
+            encoder.clear_buffer(&self.caustic_accum_buf, 0, None);
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("lens-splat-caustics-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.splat_caustics_pipeline);
-            pass.set_bind_group(0, &self.splat_caustics_bg, &[]);
-            pass.dispatch_workgroups(wg, wg, 1);
-        }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lens-splat-caustics-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.splat_caustics_pipeline);
+                pass.set_bind_group(0, &self.splat_caustics_bg, &[]);
+                pass.dispatch_workgroups(wg, wg, 1);
+            }
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("lens-resolve-caustics-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.resolve_caustics_pipeline);
-            pass.set_bind_group(0, &self.resolve_caustics_bg, &[]);
-            pass.dispatch_workgroups(wg, wg, 1);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lens-resolve-caustics-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.resolve_caustics_pipeline);
+                pass.set_bind_group(0, &self.resolve_caustics_bg, &[]);
+                pass.dispatch_workgroups(wg, wg, 1);
+            }
+            self.caustics_dirty = false;
         }
     }
 

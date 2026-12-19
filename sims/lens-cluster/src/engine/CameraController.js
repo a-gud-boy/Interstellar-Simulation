@@ -620,6 +620,7 @@ export class LensClusterCamera {
   }
 
   dispose() {
+    this._rectCache?.dispose?.();
     if (this._canvasBoundTo) {
       this._canvasBoundTo.removeEventListener('contextmenu', this._onContextMenu);
       this._canvasBoundTo.removeEventListener('pointerdown', this._onPointerDown);

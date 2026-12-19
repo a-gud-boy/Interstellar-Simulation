@@ -184,8 +184,8 @@ function rotateLocalTilt(vec, tiltRad) {
  *   +32..35: starCoreConsts (coreX, coreY, coreZ, coreRadius)
  *   +36..39: skyTrig    (cosRotX, sinRotX, cosRotY, sinRotY)
  */
-export function writeTdeFrameConstants(outF32, offset, state, camData) {
-  const tel = computeTdeTelemetry(state);
+export function writeTdeFrameConstants(outF32, offset, state, camData, precomputedTel = null) {
+  const tel = precomputedTel || computeTdeTelemetry(state);
   const a = tel.spin;
   const a2 = tel.spin2;
   const lensing = clamp(Number.isFinite(Number(state.lensingStrength)) ? Number(state.lensingStrength) : 1.0, 0.0, 1.0);
@@ -314,7 +314,10 @@ export function writeTdeFrameConstants(outF32, offset, state, camData) {
   const camR = Math.hypot(px, py, pz);
   const escapeR = Math.max(Math.max(rOuter * 2.2, camR * 1.45), 62.0);
   const captureR = rPlus * 1.022;
-  const maxSlabY = 2.6 + Math.abs(Math.sin(tel.streamTiltRad)) * 28.0;
+  // Circularization disk lies in the un-tilted equatorial plane (y = 0); bound matches vDens >= 0.006
+  const shockInt = clamp(Number.isFinite(Number(state.shockIntensity)) ? Number(state.shockIntensity) : 1.45, 0.0, 2.0);
+  const maxDiskHScale = (0.14 + 0.042 * Math.max(rOuter - rIsco, 0.0) * 0.35 + 0.16 * tel.tdePhase) * (1.0 + 0.15 * shockInt);
+  const maxSlabY = Math.max(1.2, 2.35 * maxDiskHScale);
 
   outF32[offset + 24] = escapeR;
   outF32[offset + 25] = captureR;

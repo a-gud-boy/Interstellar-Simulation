@@ -166,6 +166,7 @@ export class Renderer extends BaseWebGPURenderer {
           { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         ],
       });
+      this.catalogFormat = this.hdrFormat === 'rg11b10ufloat' ? 'rg11b10ufloat' : 'rgba16float';
       this.catalogQuadPipeline = device.createRenderPipeline({
         label: 'star-catalog-quad-pipe',
         layout: device.createPipelineLayout({ bindGroupLayouts: [this.catalogQuadBgl] }),
@@ -174,7 +175,7 @@ export class Renderer extends BaseWebGPURenderer {
           module: modCatalog,
           entryPoint: 'fs_star',
           targets: [{
-            format: 'rgba16float',
+            format: this.catalogFormat,
             blend: {
               color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
               alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
@@ -310,7 +311,7 @@ export class Renderer extends BaseWebGPURenderer {
     this.catalogTex = this.device.createTexture({
       label: 'star-catalog-hdr',
       size: [w, h, 1],
-      format: 'rgba16float',
+      format: this.catalogFormat || 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.catalogView = this.catalogTex.createView();

@@ -14,6 +14,7 @@ import {
 
 async function bootstrap() {
   let sweeping = false;
+  let sweepSyncAccum = 0;
 
   const app = await createSimApp({
     simId: 'tde',
@@ -48,6 +49,7 @@ async function bootstrap() {
     onExtraAction: (actionName, _payload, ctx) => {
       if (actionName === 'disruptEvolve') {
         sweeping = true;
+        sweepSyncAccum = 0;
         ctx.state.paused = false;
         ctx.state.tdePhase = 0.06;
         ctx.hud?.syncState({ paused: false, tdePhase: 0.06, sweeping: true });
@@ -69,10 +71,14 @@ async function bootstrap() {
         ctx.simTime += dt;
         if (sweeping) {
           ctx.state.tdePhase = Math.min(0.98, (ctx.state.tdePhase || 0.06) + dt * 0.095);
-          ctx.hud?.syncState({ tdePhase: ctx.state.tdePhase, sweeping: true });
+          sweepSyncAccum += dt;
           if (ctx.state.tdePhase >= 0.98) {
             sweeping = false;
-            ctx.hud?.syncState({ sweeping: false });
+            sweepSyncAccum = 0;
+            ctx.hud?.syncState({ tdePhase: ctx.state.tdePhase, sweeping: false });
+          } else if (sweepSyncAccum >= 0.085) {
+            sweepSyncAccum = 0;
+            ctx.hud?.syncState({ tdePhase: ctx.state.tdePhase, sweeping: true });
           }
         }
       }
