@@ -93,11 +93,10 @@ fn cs_step(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let uvw = (vec3f(id) + vec3f(0.5)) / vec3f(dims);
-  let fallback = initMriVoxel(uvw);
   let dtRaw = u.turb_orbit_dt_time.z;
   let doReset = u.dens_reset_pad.y > 0.5;
   if (doReset || dtRaw <= 1e-6) {
-    textureStore(uOutDisk, vec3i(id), fallback);
+    textureStore(uOutDisk, vec3i(id), initMriVoxel(uvw));
     return;
   }
 
@@ -125,7 +124,6 @@ fn cs_step(@builtin(global_invocation_id) id: vec3u) {
   let drDt = -orbitSpeed * (0.045 + 0.42 * plungeFac);
   let duRdR = 1.0 / max(2.0 * max(uvw.x, 0.04) * radialSpan, 0.25);
 
-  let phiU0 = fract(uvw.z + 0.5 * omegaK * INV_TAU * dtSim);
   let uR0 = clamp(uvw.x - 0.5 * drDt * duRdR * dtSim, 0.005, 0.995);
   let uY0 = clamp(uvw.y, 0.01, 0.99);
   let rMid = mix(rPlus * 1.04, rOuter, uR0 * uR0);
@@ -174,7 +172,7 @@ fn cs_step(@builtin(global_invocation_id) id: vec3u) {
   let heatTarget = clamp(0.82 + 0.58 * stress + 0.28 * fineN.g, 0.72, 1.80);
   let nextHeat = mix(prev.g, heatTarget, clamp(dtSim * 1.4, 0.02, 0.42));
 
-  let nextState = sanitizeDiskState(vec4f(nextDens, nextHeat, bPhi, bRad), fallback);
+  let nextState = sanitizeDiskState(vec4f(nextDens, nextHeat, bPhi, bRad), vec4f(1.0, 1.0, 0.85, 0.2));
   textureStore(uOutDisk, vec3i(id), nextState);
 }
 `;

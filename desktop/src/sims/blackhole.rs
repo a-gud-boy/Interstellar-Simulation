@@ -1334,43 +1334,45 @@ impl BlackholeSim {
         let param_changed = self.mri_needs_init
             || (self.spin - self.last_mri_spin).abs() > 0.02
             || (self.disk_outer_radius - self.last_mri_outer).abs() > 0.25;
-        if param_changed {
-            let init_u = self.build_disk_sim_uniforms(clamped_dt, true);
-            assets
-                .queue
-                .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&init_u));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("bh-mri-reinit"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.disk_init_pipeline);
-            pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
-            pass.dispatch_workgroups(
-                MRI_RAD_SIZE.div_ceil(4),
-                MRI_VERT_SIZE.div_ceil(4),
-                MRI_PHI_SIZE.div_ceil(4),
-            );
-            self.mri_read_idx ^= 1;
-            self.mri_needs_init = false;
-            self.last_mri_spin = self.spin;
-            self.last_mri_outer = self.disk_outer_radius;
-        } else if !self.paused {
-            let step_u = self.build_disk_sim_uniforms(clamped_dt, false);
-            assets
-                .queue
-                .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&step_u));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("bh-mri-step"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.disk_step_pipeline);
-            pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
-            pass.dispatch_workgroups(
-                MRI_RAD_SIZE.div_ceil(4),
-                MRI_VERT_SIZE.div_ceil(4),
-                MRI_PHI_SIZE.div_ceil(4),
-            );
-            self.mri_read_idx ^= 1;
+        if self.disk_density > 0.001 {
+            if param_changed {
+                let init_u = self.build_disk_sim_uniforms(clamped_dt, true);
+                assets
+                    .queue
+                    .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&init_u));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("bh-mri-reinit"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.disk_init_pipeline);
+                pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
+                pass.dispatch_workgroups(
+                    MRI_RAD_SIZE.div_ceil(4),
+                    MRI_VERT_SIZE.div_ceil(4),
+                    MRI_PHI_SIZE.div_ceil(4),
+                );
+                self.mri_read_idx ^= 1;
+                self.mri_needs_init = false;
+                self.last_mri_spin = self.spin;
+                self.last_mri_outer = self.disk_outer_radius;
+            } else if !self.paused {
+                let step_u = self.build_disk_sim_uniforms(clamped_dt, false);
+                assets
+                    .queue
+                    .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&step_u));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("bh-mri-step"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.disk_step_pipeline);
+                pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
+                pass.dispatch_workgroups(
+                    MRI_RAD_SIZE.div_ceil(4),
+                    MRI_VERT_SIZE.div_ceil(4),
+                    MRI_PHI_SIZE.div_ceil(4),
+                );
+                self.mri_read_idx ^= 1;
+            }
         }
 
         let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);
@@ -1439,33 +1441,35 @@ impl BlackholeSim {
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        let full_refine = self.paused || self.quality >= 2;
-        if full_refine {
-            self.adaptive_tiles
-                .set_thresholds(&assets.queue, 0.14, 0.30, 0.075);
-        } else {
-            self.adaptive_tiles
-                .set_thresholds(&assets.queue, 0.72, 0.84, 0.50);
-        }
+        let is_progressive = self.paused && !self.camera.moved;
+        if !is_progressive {
+            if self.quality >= 2 {
+                self.adaptive_tiles
+                    .set_thresholds(&assets.queue, 0.42, 0.64, 0.28);
+            } else {
+                self.adaptive_tiles
+                    .set_thresholds(&assets.queue, 0.72, 0.84, 0.50);
+            }
 
-        let ts_classify = profiler
-            .as_deref_mut()
-            .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
-        self.adaptive_tiles
-            .encode_classify(&assets.device, encoder, scene_view, ts_classify);
+            let ts_classify = profiler
+                .as_deref_mut()
+                .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+            self.adaptive_tiles
+                .encode_classify(&assets.device, encoder, scene_view, ts_classify);
 
-        {
-            let ts_refine =
-                profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("blackhole-refine"),
-                timestamp_writes: ts_refine,
-            });
-            pass.set_pipeline(&self.pipelines.refine_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
-            pass.set_bind_group(2, g2_bg, &[]);
-            pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
+            {
+                let ts_refine =
+                    profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("blackhole-refine"),
+                    timestamp_writes: ts_refine,
+                });
+                pass.set_pipeline(&self.pipelines.refine_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
+                pass.set_bind_group(2, g2_bg, &[]);
+                pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
+            }
         }
     }
 }

@@ -31,21 +31,18 @@ fn sanitizeState(v: vec4f, fallback: vec4f) -> vec4f {
   return vec4f(clamp(clean.r, 0.0, 4.0), clamp(clean.g, 0.8, 3.2), vel.x, vel.y);
 }
 
-fn evalBinaryGravity(posRot: vec2f, m1: f32, m2: f32, c1: vec2f, c2: vec2f) -> vec2f {
-  let dVec1 = posRot - c1;
-  let dVec2 = posRot - c2;
-  let r1 = length(dVec1);
-  let r2 = length(dVec2);
-
+fn evalBinaryGravityFromOffsets(dVec1: vec2f, dVec2: vec2f, r1: f32, r2: f32, m1: f32, m2: f32) -> vec2f {
   // Softened Paczynski-Wiita two-body gravitational acceleration (drives genuine apsidal
   // precession, tidal nozzle stripping at L1/L2/L3, and spiral shock wakes).
   let rSoft1 = 0.55 * m1;
   let eps1 = max(0.32 * m1, 0.08);
-  let denom1 = max((max(r1 - rSoft1, 0.0) * max(r1 - rSoft1, 0.0) + eps1 * eps1) * max(r1, 0.12), 1e-4);
+  let dr1 = max(r1 - rSoft1, 0.0);
+  let denom1 = max((dr1 * dr1 + eps1 * eps1) * max(r1, 0.12), 1e-4);
 
   let rSoft2 = 0.55 * m2;
   let eps2 = max(0.32 * m2, 0.08);
-  let denom2 = max((max(r2 - rSoft2, 0.0) * max(r2 - rSoft2, 0.0) + eps2 * eps2) * max(r2, 0.12), 1e-4);
+  let dr2 = max(r2 - rSoft2, 0.0);
+  let denom2 = max((dr2 * dr2 + eps2 * eps2) * max(r2, 0.12), 1e-4);
 
   return -(m1 / denom1) * dVec1 - (m2 / denom2) * dVec2;
 }
@@ -173,12 +170,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let fieldHalfSize = max(u.bridge_outer_half_t.z, 1.0);
   let invSpan = 1.0 / (2.0 * fieldHalfSize);
   let posRot = (uv * 2.0 - 1.0) * fieldHalfSize;
-  let eqInit = initFluidState(posRot);
 
   let dtIn = u.dt_reset_roche.x;
   let doReset = u.dt_reset_roche.y > 0.5;
   if (doReset || dtIn <= 1e-6) {
-    textureStore(uOutTidal, vec2i(id.xy), eqInit);
+    textureStore(uOutTidal, vec2i(id.xy), initFluidState(posRot));
     return;
   }
 
@@ -244,8 +240,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let nuPhys = 0.0050 + 0.0033 * clamp(bridgeIntensity, 0.0, 2.0);
   let alphaVisc = min(nuPhys * dtFluid * invCell2, 0.20);
 
-  // Live two-body Paczynski-Wiita binary gravitational acceleration
-  let accGrav = evalBinaryGravity(posRot, m1, m2, c1, c2);
+  // Live two-body Paczynski-Wiita binary gravitational acceleration (reuse dVec1/dVec2/r1/r2)
+  let dVec1 = posRot - c1;
+  let dVec2 = posRot - c2;
+  let r1 = length(dVec1);
+  let r2 = length(dVec2);
+  let accGrav = evalBinaryGravityFromOffsets(dVec1, dVec2, r1, r2, m1, m2);
 
   // Exact basis rotation of inertial-velocity components into the next rotating frame:
   // A_rot(t + dt) = R(+omega * dt) A_rot(t)
@@ -275,10 +275,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var sigmaNext = sigma * exp(clamp(-divU * dtFluid, -0.32, 0.32)) + alphaDiff * lapSigma;
 
   // Inner black hole horizon absorption sinks + mini-disk angular momentum replenishment
-  let dVec1 = posRot - c1;
-  let dVec2 = posRot - c2;
-  let r1 = length(dVec1);
-  let r2 = length(dVec2);
   let sink1 = smoothstep(0.58 * m1, 1.48 * m1, r1);
   let sink2 = smoothstep(0.58 * m2, 1.48 * m2, r2);
   sigmaNext *= sink1 * sink2;
@@ -293,6 +289,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var tempNext = mix(temp, tEq, clamp(dtFluid * 0.45, 0.02, 0.28));
   tempNext += (shockHeat + ringdownHeat) * dtFluid * 1.35;
 
+  // Lazily evaluate initFluidState(posRot) only in reservoir/rim/mini-disk feed zones
+  var eqInit = vec4f(0.0, 1.0, 0.0, 0.0);
+  var hasEqInit = false;
+
   // Outer CBD mass reservoir sponge (replenishes accreted mass cleanly at 0.78..1.05 * rOuter)
   if (diskDensity > 0.001) {
     let outerFeed = smoothstep(rOuter * 0.74, rOuter * 0.96, rCom)
@@ -300,9 +300,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let rimSeedZone = smoothstep(rCav * 0.95, rCav * 1.15, rCom)
                     * (1.0 - smoothstep(rCav * 1.15, rCav * 1.55, rCom));
     let feedRate = clamp((outerFeed * 0.35 + rimSeedZone * 0.06) * dtFluid, 0.0, 0.45);
-    sigmaNext = mix(sigmaNext, eqInit.r, feedRate);
-    let velBlend = clamp(outerFeed * 0.55 * dtFluid, 0.0, 0.55);
-    vNext = mix(vNext, eqInit.ba, velBlend);
+    if (feedRate > 1e-5 || outerFeed > 1e-5) {
+      eqInit = initFluidState(posRot);
+      hasEqInit = true;
+      sigmaNext = mix(sigmaNext, eqInit.r, feedRate);
+      let velBlend = clamp(outerFeed * 0.55 * dtFluid, 0.0, 0.55);
+      vNext = mix(vNext, eqInit.ba, velBlend);
+    }
   }
 
   // Cavity-interior control via bridgeIntensity (maintains vacuum / tunable tidal feeding)
@@ -317,6 +321,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let miniZone2 = smoothstep(0.85 * m2, 1.55 * m2, r2) * (1.0 - smoothstep(rOut2 * 0.72, rOut2 * 1.05, r2));
     let miniZone = max(miniZone1, miniZone2);
     if (miniZone > 0.01) {
+      if (!hasEqInit) {
+        eqInit = initFluidState(posRot);
+        hasEqInit = true;
+      }
       let feedM = clamp(miniZone * 0.14 * dtFluid * clamp(bridgeIntensity, 0.2, 2.0), 0.0, 0.25);
       sigmaNext = mix(sigmaNext, eqInit.r, feedM);
       vNext = mix(vNext, eqInit.ba, feedM * 0.85);
@@ -332,6 +340,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     sigmaNext *= inCavity;
   }
 
-  let outState = sanitizeState(vec4f(sigmaNext, tempNext, vNext.x, vNext.y), eqInit);
+  let outState = sanitizeState(vec4f(sigmaNext, tempNext, vNext.x, vNext.y), vec4f(0.0, 1.0, 0.0, 0.0));
   textureStore(uOutTidal, vec2i(id.xy), outState);
 }

@@ -180,43 +180,10 @@ export class Renderer extends BaseWebGPURenderer {
       ];
     }
 
-    // Seed initial tidal hydrodynamics immediately on startup (cs_init + warm-up burst)
-    if (this.tidalInitPipeline && this.tidalPipeline && this.tidalBindGroups[0]) {
-      const defBin = computeBinaryState({ massRatio: 1.0, separation: 7.4 }, 0.0);
-      const halfSz = Math.max(28.0 * 1.15, defBin.d * 3.8);
-      this._writeTidalUniforms(
-        { diskDensity: 1.15, bridgeIntensity: 1.25, diskOuterRadius: 28.0 },
-        defBin,
-        halfSz,
-        0.0,
-        0.028,
-        false
-      );
-      const enc = device.createCommandEncoder({ label: 'init-tidal' });
-      const wg = Math.ceil(TIDAL_SIZE / 8);
-      {
-        const pass = enc.beginComputePass();
-        pass.setPipeline(this.tidalInitPipeline);
-        pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
-        pass.dispatchWorkgroups(wg, wg, 1);
-        pass.end();
-        const tmp = this.tidalReadIdx;
-        this.tidalReadIdx = this.tidalWriteIdx;
-        this.tidalWriteIdx = tmp;
-      }
-      for (let step = 0; step < 28; step++) {
-        const pass = enc.beginComputePass();
-        pass.setPipeline(this.tidalPipeline);
-        pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
-        pass.dispatchWorkgroups(wg, wg, 1);
-        pass.end();
-        const tmp = this.tidalReadIdx;
-        this.tidalReadIdx = this.tidalWriteIdx;
-        this.tidalWriteIdx = tmp;
-      }
-      device.queue.submit([enc.finish()]);
-      this.tidalComputed = true;
-    }
+    // Defer initial tidal warmup until first active frame so non-default presets
+    // don't pay for a discarded 29-pass default startup burst.
+    this._tidalReset = true;
+    this._lastTidalSig = null;
   }
 
   _onSkyTextureUpdated() {
@@ -365,14 +332,15 @@ export class Renderer extends BaseWebGPURenderer {
     f[59] = binState.rCavity;
 
     const flowCycle = 15.0;
-    const tNorm0 = simTime / flowCycle;
+    const flowTime = simTime * (Number.isFinite(Number(state.timeWarp)) ? Number(state.timeWarp) : 1.0);
+    const tNorm0 = flowTime / flowCycle;
     const phase0 = tNorm0 - Math.floor(tNorm0);
     const tNorm1 = tNorm0 + 0.5;
     const phase1 = tNorm1 - Math.floor(tNorm1);
     f[60] = 0.5 - 0.5 * Math.cos(Math.PI * 2.0 * phase0);
     f[61] = (phase0 - 0.5) * flowCycle;
     f[62] = (phase1 - 0.5) * flowCycle;
-    f[63] = simTime * 0.038;
+    f[63] = flowTime * 0.038;
 
     f[64] = Math.cos(binState.phaseRad);
     f[65] = Math.sin(binState.phaseRad);
@@ -389,6 +357,19 @@ export class Renderer extends BaseWebGPURenderer {
 
   _encodeTidalIfNeeded(encoder, state, binState, fieldHalfSize, simTime, dtSec, isProgressive) {
     if (state.diskDensity <= 0.001 && state.bridgeIntensity <= 0.001) {
+      if (!this.tidalComputed && this.tidalInitPipeline && this.tidalBindGroups[this.tidalReadIdx]) {
+        this._writeTidalUniforms(state, binState, fieldHalfSize, simTime, 0.0, true);
+        const wg = Math.ceil(TIDAL_SIZE / 8);
+        const initPass = encoder.beginComputePass({ label: 'tidal-vacuum-init' });
+        initPass.setPipeline(this.tidalInitPipeline);
+        initPass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+        initPass.dispatchWorkgroups(wg, wg, 1);
+        initPass.end();
+        const tmp0 = this.tidalReadIdx;
+        this.tidalReadIdx = this.tidalWriteIdx;
+        this.tidalWriteIdx = tmp0;
+        this.tidalComputed = true;
+      }
       this._tidalReset = true;
       this._lastTidalSig = null;
       return;
@@ -398,17 +379,16 @@ export class Renderer extends BaseWebGPURenderer {
     const dens = state.diskDensity;
     const bridge = state.bridgeIntensity;
     const outer = state.diskOuterRadius;
-    const d = binState.d;
 
+    // Avoid 29-pass hard resets on diskDensity/bridgeIntensity drags or gradual 2.5PN inspiral:
+    // let the live tidal fluid adapt smoothly unless massRatio, outer radius, or domain scale shifts significantly.
     let needReset = this._tidalReset || !this._lastTidalSig;
     if (!needReset) {
       const prev = this._lastTidalSig;
       if (
         Math.abs(q - prev[0]) > 1e-4 ||
-        Math.abs(dens - prev[1]) > 1e-3 ||
-        Math.abs(bridge - prev[2]) > 1e-3 ||
-        Math.abs(outer - prev[3]) > 0.1 ||
-        Math.abs(d - prev[4]) > 1.25
+        Math.abs(outer - prev[3]) > 0.25 ||
+        Math.abs(fieldHalfSize - prev[4]) > Math.max(prev[4], 1.0) * 0.18
       ) {
         needReset = true;
       }
@@ -423,28 +403,26 @@ export class Renderer extends BaseWebGPURenderer {
             binState,
             fieldHalfSize,
             simTime,
-            0.028,
+            0.024,
             false
           );
-          const initPass = encoder.beginComputePass();
-          initPass.setPipeline(this.tidalInitPipeline);
-          initPass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
-          initPass.dispatchWorkgroups(wg, wg, 1);
-          initPass.end();
-          const tmp0 = this.tidalReadIdx;
+          const pass = encoder.beginComputePass({ label: 'tidal-reset-burst' });
+          pass.setPipeline(this.tidalInitPipeline);
+          pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
+          pass.dispatchWorkgroups(wg, wg, 1);
+          let tmp = this.tidalReadIdx;
           this.tidalReadIdx = this.tidalWriteIdx;
-          this.tidalWriteIdx = tmp0;
+          this.tidalWriteIdx = tmp;
 
-          for (let sub = 0; sub < 28; sub++) {
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(this.tidalPipeline);
+          pass.setPipeline(this.tidalPipeline);
+          for (let sub = 0; sub < 24; sub++) {
             pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
             pass.dispatchWorkgroups(wg, wg, 1);
-            pass.end();
-            const tmp = this.tidalReadIdx;
+            tmp = this.tidalReadIdx;
             this.tidalReadIdx = this.tidalWriteIdx;
             this.tidalWriteIdx = tmp;
           }
+          pass.end();
         } else {
           const dtSub = Math.min(Math.max(dtSec, 0.004), 0.033) * 0.5;
           this._writeTidalUniforms(
@@ -455,16 +433,16 @@ export class Renderer extends BaseWebGPURenderer {
             dtSub,
             false
           );
+          const pass = encoder.beginComputePass({ label: 'tidal-step' });
+          pass.setPipeline(this.tidalPipeline);
           for (let sub = 0; sub < 2; sub++) {
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(this.tidalPipeline);
             pass.setBindGroup(0, this.tidalBindGroups[this.tidalReadIdx]);
             pass.dispatchWorkgroups(wg, wg, 1);
-            pass.end();
             const tmp = this.tidalReadIdx;
             this.tidalReadIdx = this.tidalWriteIdx;
             this.tidalWriteIdx = tmp;
           }
+          pass.end();
         }
         this.tidalComputed = true;
       }
@@ -473,7 +451,7 @@ export class Renderer extends BaseWebGPURenderer {
       this._tidalSigStore[1] = dens;
       this._tidalSigStore[2] = bridge;
       this._tidalSigStore[3] = outer;
-      this._tidalSigStore[4] = d;
+      this._tidalSigStore[4] = fieldHalfSize;
       this._lastTidalSig = this._tidalSigStore;
     }
   }
@@ -564,7 +542,9 @@ export class Renderer extends BaseWebGPURenderer {
     const fieldHalfSize = Math.max(Math.max(state.diskOuterRadius, activeBin.rCavity + 4.0) * 1.15, activeBin.d * 3.8);
 
     return this._captureOffscreenPNG(state, simTime, (encoder) => {
-      this._encodeTidalIfNeeded(encoder, state, activeBin, fieldHalfSize, simTime, 0.0, true);
+      if (!this.tidalComputed) {
+        this._encodeTidalIfNeeded(encoder, state, activeBin, fieldHalfSize, simTime, 0.0, true);
+      }
       this._encodeBinaryAndTaa(encoder, state, camData, simTime, activeBin, fieldHalfSize, 0.0, 0.0, 1.0, Boolean(state.paused), {
         disableProbe: true,
       });

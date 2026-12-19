@@ -8,7 +8,6 @@
  *  - Pass 5: Troy Sobotka AgX Filmic Tone Mapping + subtle CA, vignette, film grain & sRGB composite
  */
 
-import { NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { WORMHOLE_WGSL } from '../shaders/wormhole.wgsl.js';
 import { BaseWebGPURenderer } from '../../../../shared/engine/BaseWebGPURenderer.js';
 import { createAdaptiveTilePass } from '../../../../shared/engine/adaptiveTilePass.js';
@@ -64,10 +63,9 @@ export class Renderer extends BaseWebGPURenderer {
     // 1. Samplers
     this._initCommonSamplers();
 
-    // 2. Compile & validate all WGSL shader modules (retains NOISE_BAKE_COMPUTE_WGSL contract)
+    // 2. Compile & validate all WGSL shader modules (single NOISE_BAKE_COMPUTE_WGSL compile via base helper)
     device.pushErrorScope('validation');
-    const [modNoise, [, modMipmap], modWormhole] = await Promise.all([
-      this._compileModule('noiseBake', NOISE_BAKE_COMPUTE_WGSL, true),
+    const [[modNoise, modMipmap], modWormhole] = await Promise.all([
       this._compileBaseCommonShaders(),
       this._compileModule('wormhole', WORMHOLE_WGSL, true),
     ]);
@@ -282,7 +280,7 @@ export class Renderer extends BaseWebGPURenderer {
 
     const tanHalfFov = Math.tan(clamp(camData.fovY, 0.1, 2.8) * 0.5);
     const camR = evalWormholeR(camL, metricType, rho, throatLen, lensingW);
-    const escapeL = Math.max(Math.abs(camL) * 3.0 + 40.0, throatLen + 4.0 * Math.max(lensingW, 0.35) + 80.0);
+    const escapeL = Math.max(Math.abs(camL) + 18.0, throatLen + 16.0 * Math.max(lensingW, 0.35) + 12.0, 6.0 * rho);
 
     // 1. resolution_time_frame
     f[0] = this.width;
@@ -378,6 +376,18 @@ export class Renderer extends BaseWebGPURenderer {
       const wgX = Math.ceil(w / 8);
       const wgY = Math.ceil(h / 8);
 
+      // Focus live 4x RGSS tile refinement tightly on portal-rim/Einstein-ring discontinuities;
+      // skip cs_refine during 128x paused progressive accumulation (Halton AA already supersamples)
+      // and during probe-only cursor updates.
+      const runRefine = !isProgressive && !opts.probeOnly;
+      if (runRefine) {
+        if ((state?.quality | 0) >= 2) {
+          this.adaptiveTiles.setThresholds(0.42, 0.64, 0.28);
+        } else {
+          this.adaptiveTiles.setThresholds(0.72, 0.84, 0.50);
+        }
+      }
+
       const tsPrimary = this.profiler?.timestampWritesFor('raymarch');
       const primaryPass = encoder.beginComputePass({
         label: 'wormhole-primary',
@@ -390,27 +400,31 @@ export class Renderer extends BaseWebGPURenderer {
       primaryPass.dispatchWorkgroups(wgX, wgY, 1);
       primaryPass.end();
 
-      const tsClassify = this.profiler?.timestampWritesFor('raymarch');
-      this.adaptiveTiles.encodeClassify(encoder, { timestampWrites: tsClassify });
+      if (runRefine) {
+        const tsClassify = this.profiler?.timestampWritesFor('raymarch');
+        this.adaptiveTiles.encodeClassify(encoder, { timestampWrites: tsClassify });
 
-      const tsRefine = this.profiler?.timestampWritesFor('raymarch');
-      const refinePass = encoder.beginComputePass({
-        label: 'wormhole-refine',
-        ...(tsRefine ? { timestampWrites: tsRefine } : {}),
-      });
-      refinePass.setPipeline(this.whRefinePipeline);
-      refinePass.setBindGroup(0, this.whBindGroup);
-      refinePass.setBindGroup(1, this.whOutBindGroup);
-      refinePass.setBindGroup(2, this.cursorProbe.bindGroup);
-      refinePass.dispatchWorkgroupsIndirect(this.adaptiveTiles.dispatchArgsBuffer, 0);
-      refinePass.end();
+        const tsRefine = this.profiler?.timestampWritesFor('raymarch');
+        const refinePass = encoder.beginComputePass({
+          label: 'wormhole-refine',
+          ...(tsRefine ? { timestampWrites: tsRefine } : {}),
+        });
+        refinePass.setPipeline(this.whRefinePipeline);
+        refinePass.setBindGroup(0, this.whBindGroup);
+        refinePass.setBindGroup(1, this.whOutBindGroup);
+        refinePass.setBindGroup(2, this.cursorProbe.bindGroup);
+        refinePass.dispatchWorkgroupsIndirect(this.adaptiveTiles.dispatchArgsBuffer, 0);
+        refinePass.end();
+      }
 
       if (!opts.disableProbe) {
         this.cursorProbe.encodeReadback(encoder);
       }
     }
 
-    this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
+    if (!opts.probeOnly) {
+      this.post.encodeTaa(encoder, this.width, this.height, blendFactor, isProgressive);
+    }
   }
 
   render(state, camData, simTime, options = {}) {
@@ -424,7 +438,7 @@ export class Renderer extends BaseWebGPURenderer {
       encodeSceneAndTaa: (encoder, jx, jy, blend, isProg) =>
         this._encodeWormholeAndTaa(encoder, state, camData, simTime, jx, jy, blend, isProg),
       encodeProbeOnly: (encoder) => {
-        this._encodeWormholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 0.0, true);
+        this._encodeWormholeAndTaa(encoder, state, camData, simTime, 0.0, 0.0, 0.0, true, { probeOnly: true });
         return false;
       },
     });

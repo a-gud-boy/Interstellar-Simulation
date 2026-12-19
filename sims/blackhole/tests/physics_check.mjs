@@ -443,6 +443,7 @@ const expectedFiles = [
   '../../shared/assets/physicalLuts.js',
   '../../shared/shaders/common.wgsl.js',
   'src/shaders/blackhole.wgsl.js',
+  'src/shaders/blackhole_disk_sim.wgsl.js',
   '../../shared/shaders/post.wgsl.js',
   'src/engine/Presets.js',
   'src/engine/Physics.js',

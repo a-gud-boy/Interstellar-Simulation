@@ -15,8 +15,6 @@ import {
 const TIDAL_RESET_KEYS = new Set([
   'massRatio',
   'separation',
-  'diskDensity',
-  'bridgeIntensity',
   'diskOuterRadius',
 ]);
 

@@ -153,7 +153,32 @@ fn evalGeodesicFull(pos: vec3f, dir: vec3f) -> GeodesicFull {
 }
 
 fn evalGeodesicAccel(pos: vec3f, dir: vec3f) -> vec3f {
-  return evalGeodesicFull(pos, dir).dv;
+  let m1 = u.binaryMass_sep.x;
+  let m2 = u.binaryMass_sep.y;
+  let lensing = u.camRight_lensing.w;
+
+  let d1 = pos - u.binaryC1_omega.xyz;
+  let d2 = pos - u.binaryC2_gwOmega.xyz;
+  let invR1 = inverseSqrt(max(dot(d1, d1), 1e-10));
+  let invR2 = inverseSqrt(max(dot(d2, d2), 1e-10));
+
+  let phi = 0.5 * (m1 * invR1 + m2 * invR2);
+  let k1 = -0.5 * m1 * (invR1 * invR1 * invR1);
+  let k2 = -0.5 * m2 * (invR2 * invR2 * invR2);
+  let gradPhi = k1 * d1 + k2 * d2;
+
+  let phiC = min(phi, 0.95);
+  let blFactor = lensing * ((4.0 - 2.0 * phiC) / max(1.0 - phiC * phiC, 0.05));
+  let gradTot = blFactor * gradPhi;
+
+  var dv = gradTot - dot(gradTot, dir) * dir;
+  if (lensing > 1e-6 && phi > 0.012) {
+    let opPhi = 1.0 + phiC;
+    let invN = min(max(1.0 - phiC, 0.05) / (opPhi * opPhi * opPhi), 1.0);
+    let Bg = 8.0 * (k1 * cross(d1, u.binaryV1_rH1.xyz) + k2 * cross(d2, u.binaryV2_rH2.xyz));
+    dv += (lensing * invN) * cross(dir, Bg);
+  }
+  return dv;
 }
 
 fn evalGwKick(pos: vec3f, dir: vec3f, gwc: GwConsts) -> vec4f {
@@ -235,15 +260,25 @@ fn sampleDiskNoise(posRotXZ: vec2f, rCom: f32, phiRot: f32, logR: f32, yNorm: f3
   let dt1       = u.flowConsts.z;
   let globalRot = u.flowConsts.w;
 
-  let spiralU0 = phiU + 2.25 * logR - (omegaVis * dt0 + globalRot) * INV_TAU;
-  let spiralU1 = phiU + 2.25 * logR - (omegaVis * dt1 + globalRot) * INV_TAU;
-  let radV0    = logR * 1.12 + dt0 * 0.010;
-  let radV1    = logR * 1.12 + dt1 * 0.010;
   let zCoord   = yNorm * 0.28 + 0.5;
-
-  let n0 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU0, radV0, zCoord), 0.0);
-  let n1 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU1, radV1, zCoord), 0.0);
-  let cbdNoise = mix(n1, n0, blend);
+  var cbdNoise: vec4f;
+  if (blend <= 1e-4) {
+    let spiralU1 = phiU + 2.25 * logR - (omegaVis * dt1 + globalRot) * INV_TAU;
+    let radV1    = logR * 1.12 + dt1 * 0.010;
+    cbdNoise = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU1, radV1, zCoord), 0.0);
+  } else if (blend >= 0.9999) {
+    let spiralU0 = phiU + 2.25 * logR - (omegaVis * dt0 + globalRot) * INV_TAU;
+    let radV0    = logR * 1.12 + dt0 * 0.010;
+    cbdNoise = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU0, radV0, zCoord), 0.0);
+  } else {
+    let spiralU0 = phiU + 2.25 * logR - (omegaVis * dt0 + globalRot) * INV_TAU;
+    let spiralU1 = phiU + 2.25 * logR - (omegaVis * dt1 + globalRot) * INV_TAU;
+    let radV0    = logR * 1.12 + dt0 * 0.010;
+    let radV1    = logR * 1.12 + dt1 * 0.010;
+    let n0 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU0, radV0, zCoord), 0.0);
+    let n1 = textureSampleLevel(uVolumeNoise, sVolume, vec3f(spiralU1, radV1, zCoord), 0.0);
+    cbdNoise = mix(n1, n0, blend);
+  }
 
   if (lowDetail) {
     return cbdNoise;
@@ -285,7 +320,9 @@ fn evalDiskVolume(
   cosOrb: f32,
   sinOrb: f32,
   camDistFade: f32,
-  lowDetail: bool
+  lowDetail: bool,
+  cachedH: f32,
+  cachedRCom: f32
 ) -> DiskSample {
   var outDisk: DiskSample;
   outDisk.emission = vec3f(0.0);
@@ -307,16 +344,18 @@ fn evalDiskVolume(
     return outDisk;
   }
 
-  let rCom = length(posRotXZ);
-  let m1 = u.binaryMass_sep.x;
-  let m2 = u.binaryMass_sep.y;
-  let d = u.binaryMass_sep.z;
+  let rCom = select(length(posRotXZ), cachedRCom, cachedRCom >= 0.0);
   let rCav = u.field_rayConsts.w;
-  let rOuter = max(u.diskParams.y, rCav + 4.0);
-
-  let d1XZ = length(posRotXZ - vec2f(-m2 * d, 0.0));
-  let d2XZ = length(posRotXZ - vec2f(m1 * d, 0.0));
-  let H = diskScaleHeight(rCom, d1XZ, d2XZ, rCav, rOuter);
+  var H = cachedH;
+  if (H <= 0.0) {
+    let m1 = u.binaryMass_sep.x;
+    let m2 = u.binaryMass_sep.y;
+    let d = u.binaryMass_sep.z;
+    let rOuter = max(u.diskParams.y, rCav + 4.0);
+    let d1XZ = length(posRotXZ - vec2f(-m2 * d, 0.0));
+    let d2XZ = length(posRotXZ - vec2f(m1 * d, 0.0));
+    H = diskScaleHeight(rCom, d1XZ, d2XZ, rCav, rOuter);
+  }
   let absY = abs(posY);
   if (absY > H * 2.65) {
     return outDisk;
@@ -403,8 +442,8 @@ fn evalDiskVolume(
   let bbColor = sampleBlackbody(T_obs);
 
   let tr = clamp(T_local / 4900.0, 0.15, 4.0);
-  let thermalPower = (tr * tr) * inverseSqrt(sqrt(sqrt(tr)));
-  let heightComp = 1.0 / pow(max(H * 2.8, 0.28), 0.36);
+  let thermalPower = tr * tr;
+  let heightComp = exp2(-0.36 * log2(max(H * 2.8, 0.28)));
 
   let emitStrength = localDensity * thermalPower * beaming * heightComp * 1.18;
   outDisk.emission = bbColor * emitStrength;
@@ -590,6 +629,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   if (hasGw) {
     gwBaseStep = PI / (5.2 * max(u.binaryC2_gwOmega.w, 0.05));
   }
+  let rFarBound = max(rOuter * 1.15, d * 2.5);
+  let gwActiveR = min(escapeR, max(rOuter * 1.45, 42.0));
+  let gwActiveRSq = gwActiveR * gwActiveR;
   let lowDetailBase = (quality <= 0);
 
   let r0Gw = 0.8 * d;
@@ -606,6 +648,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let cosOrb = u.rotTrig_skyTrig.x;
   let sinOrb = u.rotTrig_skyTrig.y;
 
+  let isProbePixel = (uProbeReq.z > 0.5)
+    && (abs(floor(in.pos.x) - floor(uProbeReq.x)) < 0.5)
+    && (abs(floor(in.pos.y) - floor(uProbeReq.y)) < 0.5);
+
   var radiance = vec3f(0.0);
   var transmittance : f32 = 1.0;
   var rayDist : f32 = 0.0;
@@ -620,6 +666,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var probeMaxPhi : f32 = 0.0;
   var probeMaxTidalK : f32 = 0.0;
   var probeBestTau : f32 = 0.0;
+  var probeDiskWeight : f32 = 0.0;
+  var probeDiskPos : vec3f = vec3f(0.0);
   var probeBestPos : vec3f = pos;
   var probeHitDisk = false;
 
@@ -650,20 +698,33 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let clear2 = select(1e6, k1.r2 - 0.82 * rH2, m2 > 0.0);
     let minClear = min(clear1, clear2);
     let minMassR = min(select(1e6, k1.r1, m1 > 0.0), select(1e6, k1.r2, m2 > 0.0));
-    probeMinR = min(probeMinR, minMassR);
-    probeMaxPhi = max(probeMaxPhi, k1.phi);
-    let stepTidalK = select(0.0, m1 / pow(max(k1.r1, 0.35), 3.0), m1 > 0.0)
-                   + select(0.0, m2 / pow(max(k1.r2, 0.35), 3.0), m2 > 0.0);
-    probeMaxTidalK = max(probeMaxTidalK, stepTidalK);
+    if (isProbePixel) {
+      probeMinR = min(probeMinR, minMassR);
+      probeMaxPhi = max(probeMaxPhi, k1.phi);
+      let invR1C = 1.0 / max(k1.r1, 0.35);
+      let invR2C = 1.0 / max(k1.r2, 0.35);
+      let stepTidalK = select(0.0, m1 * (invR1C * invR1C * invR1C), m1 > 0.0)
+                     + select(0.0, m2 * (invR2C * invR2C * invR2C), m2 > 0.0);
+      probeMaxTidalK = max(probeMaxTidalK, stepTidalK);
+    }
     let minH = max(0.0012, 0.055 * minMassR) * qualScale;
-    let farOut = outbound && rCom > max(rOuter * 1.15, d * 2.5) && k1.phi < 0.02;
-    var h = clamp(select(0.15, 0.36, farOut) * max(minClear, 0.005) * qualScale, minH, select(5.2, 13.0, farOut));
+    let farOut = outbound && rCom > rFarBound && k1.phi < 0.02;
+    var h = clamp(select(0.15, 0.38, farOut) * max(minClear, 0.005) * qualScale, minH, select(5.2, 14.0, farOut));
 
-    if (hasGw && rCom > gwc.r0) {
-      let gwLim = gwBaseStep * (1.0 + 0.022 * max(rCom - 2.4 * d, 0.0));
+    // Inbound far-field acceleration outside rFarBound
+    if (!outbound && rCom > rFarBound && k1.phi < 0.02) {
+      let margin = rCom - rFarBound;
+      let inboundH = min(0.32 * max(minClear, 0.005) * qualScale, 0.65 * margin);
+      h = max(h, clamp(inboundH, minH, 12.0));
+    }
+
+    // Cap GW step limiting to active GW amplitude radius (avoids forcing 30+ tiny steps on far sky rays)
+    if (hasGw && rCom > gwc.r0 && rCom < gwActiveR) {
+      let gwLim = gwBaseStep * (1.0 + 0.065 * max(rCom - 2.4 * d, 0.0));
       h = min(h, gwLim);
     }
 
+    var cachedStepH : f32 = -1.0;
     if (hasDisk && rCom < rOuter * 1.15 && abs(pos.y) < maxDiskSlabY * 1.15) {
       let localH = diskScaleHeight(
         rCom,
@@ -672,6 +733,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         rCav,
         rOuter
       );
+      cachedStepH = localH;
       let absY = abs(pos.y);
       if (absY < localH * 2.90) {
         var skipCavRefine = false;
@@ -717,33 +779,33 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let veryWeak = (k1.phi < 0.016) && !strongField;
     if (strongField) {
       let p2 = pos + (0.5 * h) * dir;
-      let v2 = normalize(dir + (0.5 * h) * k1.dv);
+      let v2 = dir + (0.5 * h) * k1.dv;
       let a2 = evalGeodesicAccel(p2, v2);
 
       let p3 = pos + (0.5 * h) * v2;
-      let v3 = normalize(dir + (0.5 * h) * a2);
+      let v3 = dir + (0.5 * h) * a2;
       let a3 = evalGeodesicAccel(p3, v3);
 
       let p4 = pos + h * v3;
-      let v4 = normalize(dir + h * a3);
+      let v4 = dir + h * a3;
       let a4 = evalGeodesicAccel(p4, v4);
 
       posNext = pos + (h / 6.0) * (dir + 2.0 * v2 + 2.0 * v3 + v4);
       dirNext = normalize(dir + (h / 6.0) * (k1.dv + 2.0 * a2 + 2.0 * a3 + a4));
     } else if (veryWeak) {
       let p2 = pos + (0.5 * h) * dir;
-      let v2 = normalize(dir + (0.5 * h) * k1.dv);
+      let v2 = dir + (0.5 * h) * k1.dv;
       let a2 = evalGeodesicAccel(p2, v2);
 
       posNext = pos + h * v2;
       dirNext = normalize(dir + h * a2);
     } else {
       let p2 = pos + (0.5 * h) * dir;
-      let v2 = normalize(dir + (0.5 * h) * k1.dv);
+      let v2 = dir + (0.5 * h) * k1.dv;
       let a2 = evalGeodesicAccel(p2, v2);
 
       let p3 = pos + (0.75 * h) * v2;
-      let v3 = normalize(dir + (0.75 * h) * a2);
+      let v3 = dir + (0.75 * h) * a2;
       let a3 = evalGeodesicAccel(p3, v3);
 
       posNext = pos + (h / 9.0) * (2.0 * dir + 3.0 * v2 + 4.0 * v3);
@@ -753,7 +815,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     var iswMid : f32 = 0.0;
     if (hasGw) {
       let midPosGw = 0.5 * (pos + posNext);
-      if (dot(midPosGw, midPosGw) > gwc.r0Sq) {
+      let midR2Gw = dot(midPosGw, midPosGw);
+      if (midR2Gw > gwc.r0Sq && midR2Gw < gwActiveRSq) {
         let midDirGw = normalize(dir + dirNext);
         let gwKick = evalGwKick(midPosGw, midDirGw, gwc);
         posNext += (0.5 * h * h) * gwKick.xyz;
@@ -777,12 +840,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         let midPos = 0.5 * (pos + posNext);
         let rMidCom = length(midPos.xz);
         if (rMidCom < rOuter * 1.12) {
-          let hMid = diskScaleHeight(
-            rMidCom,
-            length(midPos.xz - u.binaryC1_omega.xz),
-            length(midPos.xz - u.binaryC2_gwOmega.xz),
-            rCav,
-            rOuter
+          let hMid = select(
+            diskScaleHeight(
+              rMidCom,
+              length(midPos.xz - u.binaryC1_omega.xz),
+              length(midPos.xz - u.binaryC2_gwOmega.xz),
+              rCav,
+              rOuter
+            ),
+            cachedStepH,
+            cachedStepH > 0.0 && abs(rMidCom - rCom) < 0.05 * max(rCom, 1.0)
           );
 
           if (crossesPlane || abs(midPos.y) < hMid * 2.65 || abs(pos.y) < hMid * 2.65 || abs(posNext.y) < hMid * 2.65) {
@@ -840,20 +907,17 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
                 let sPos = mix(pos, posNext, frac);
                 let sRotXZ = mix(p0Rot, p1Rot, frac);
                 let sDir = normalize(mix(dir, dirNext, frac));
-                var sr1 : f32;
-                var sr2 : f32;
-                if (nSub == 1) {
-                  sr1 = length(midPos - u.binaryC1_omega.xyz);
-                  sr2 = length(midPos - u.binaryC2_gwOmega.xyz);
-                } else {
-                  sr1 = length(sPos - u.binaryC1_omega.xyz);
-                  sr2 = length(sPos - u.binaryC2_gwOmega.xyz);
+                var sPhi : f32 = k1.phi;
+                if (nSub != 1) {
+                  let sr1 = length(sPos - u.binaryC1_omega.xyz);
+                  let sr2 = length(sPos - u.binaryC2_gwOmega.xyz);
+                  sPhi = select(0.0, 0.5 * m1 / max(sr1, 1e-4), m1 > 0.0)
+                       + select(0.0, 0.5 * m2 / max(sr2, 1e-4), m2 > 0.0);
                 }
-                var sPhi : f32 = 0.0;
-                if (m1 > 0.0) { sPhi += 0.5 * m1 / max(sr1, 1e-4); }
-                if (m2 > 0.0) { sPhi += 0.5 * m2 / max(sr2, 1e-4); }
 
-                let ds = evalDiskVolume(sPos.y, sRotXZ, sDir, sPhi, cosOrb, sinOrb, camDistFade, lowDet);
+                let passH = select(-1.0, hMid, nSub == 1);
+                let passRCom = select(-1.0, rMidCom, nSub == 1);
+                let ds = evalDiskVolume(sPos.y, sRotXZ, sDir, sPhi, cosOrb, sinOrb, camDistFade, lowDet, passH, passRCom);
                 if (ds.extinction > 1e-6 || dot(ds.emission, ds.emission) > 1e-10) {
                   let tau = ds.extinction * dsSub;
                   let stepT = exp(-tau);
@@ -863,11 +927,21 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
                   } else {
                     stepRad = ds.emission * dsSub;
                   }
-                  radiance += transmittance * stepRad;
+                  let contrib = transmittance * stepRad;
+                  radiance += contrib;
                   transmittance *= stepT;
-                  probeBestTau += tau;
-                  probeBestPos = sPos;
-                  probeHitDisk = true;
+                  if (isProbePixel) {
+                    let lumStep = dot(contrib, vec3f(0.2126, 0.7152, 0.0722));
+                    probeBestTau += tau;
+                    if (!probeHitDisk) {
+                      probeBestPos = sPos;
+                      probeHitDisk = true;
+                    }
+                    if (lumStep > 1e-7) {
+                      probeDiskWeight += lumStep;
+                      probeDiskPos += lumStep * sPos;
+                    }
+                  }
                   if (transmittance < 0.008) { break; }
                 }
               }
@@ -911,19 +985,19 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     radiance += transmittance * skyColor;
   }
 
-  if (uProbeReq.z > 0.5 &&
-      abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
-      abs(floor(in.pos.y) - uProbeReq.y) < 0.5) {
+  if (isProbePixel) {
     let rSafeMin = select(rOuter, probeMinR, probeMinR < 1e5);
     let phiPeak = max(probeMaxPhi, 0.5 * (m1 + m2) / max(rOuter, 1.0));
     let gApprox = sqrt(max((1.0 - min(phiPeak * 0.85, 0.96)) / (1.0 + min(phiPeak * 0.85, 0.96)), 0.02));
-    let tidalK = max(probeMaxTidalK, (m1 + m2) / pow(max(rOuter, 1.0), 3.0));
+    let invROut = 1.0 / max(rOuter, 1.0);
+    let tidalK = max(probeMaxTidalK, (m1 + m2) * (invROut * invROut * invROut));
     let deflDeg = degrees(acos(clamp(dot(normalize(camBasis * localRay), safeSkyDir), -1.0, 1.0)));
     let flux = dot(radiance, vec3f(0.2126, 0.7152, 0.0722));
     let hitCode = select(select(0.0, 1.0, probeHitDisk), 2.0, captured);
+    let hitPos = select(probeBestPos, probeDiskPos / probeDiskWeight, probeDiskWeight > 1e-6);
     uProbeOut.metrics0 = vec4f(select(gApprox, 0.0, captured), rSafeMin, tidalK, flux);
     uProbeOut.metrics1 = vec4f(d, deflDeg, probeBestTau, u.jitter_fov_phase.w);
-    uProbeOut.world_hit = vec4f(probeBestPos, hitCode);
+    uProbeOut.world_hit = vec4f(hitPos, hitCode);
     uProbeOut.probe_meta = vec4f(floor(in.pos.x), floor(in.pos.y), 1.0, uProbeReq.w);
   }
 

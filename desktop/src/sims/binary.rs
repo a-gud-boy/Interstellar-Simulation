@@ -1030,7 +1030,9 @@ impl BinaryBhSim {
             assets.build_standard_bind_group("binary-bg-1", &ubo, Some(&tidal_views[1])),
         ];
 
-        let mut sim = Self {
+        // Defer initial tidal warmup until first encoded frame so non-default presets
+        // do not pay for a discarded 29-pass startup burst.
+        Self {
             active_preset: Some(0),
             mass_ratio: p.mass_ratio,
             separation: p.separation,
@@ -1080,20 +1082,7 @@ impl BinaryBhSim {
             pipeline,
             ubo,
             bin_bgs,
-        };
-
-        // Seed initial tidal field immediately on startup
-        let mut enc = assets
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("init-tidal"),
-            });
-        let bin = sim.active_binary_state();
-        let half_sz = (sim.disk_outer_radius * 1.15).max(bin.d as f32 * 3.8);
-        sim.dispatch_tidal(assets, &mut enc, &bin, half_sz, 0.0, true);
-        assets.queue.submit([enc.finish()]);
-
-        sim
+        }
     }
 
     pub fn active_binary_state(&self) -> BinaryState {
@@ -1117,7 +1106,7 @@ impl BinaryBhSim {
         force_reset: bool,
     ) {
         let substep_dt = if force_reset {
-            0.028_f32
+            0.024_f32
         } else {
             dt_sec.clamp(0.004, 0.033) * 0.5
         };
@@ -1143,40 +1132,30 @@ impl BinaryBhSim {
 
         let wg = TIDAL_SIZE.div_ceil(8);
         if force_reset {
-            {
-                let mut init_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("tidal-init-pass"),
-                    timestamp_writes: None,
-                });
-                init_pass.set_pipeline(&self.tidal_init_pipeline);
-                init_pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
-                init_pass.dispatch_workgroups(wg, wg, 1);
-            }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tidal-reset-burst"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.tidal_init_pipeline);
+            pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
+            pass.dispatch_workgroups(wg, wg, 1);
             std::mem::swap(&mut self.tidal_read_idx, &mut self.tidal_write_idx);
 
-            for _ in 0..28 {
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("tidal-warmup-pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.tidal_pipeline);
-                    pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
-                    pass.dispatch_workgroups(wg, wg, 1);
-                }
+            pass.set_pipeline(&self.tidal_pipeline);
+            for _ in 0..24 {
+                pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
+                pass.dispatch_workgroups(wg, wg, 1);
                 std::mem::swap(&mut self.tidal_read_idx, &mut self.tidal_write_idx);
             }
         } else {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tidal-compute-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.tidal_pipeline);
             for _ in 0..2 {
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("tidal-compute-pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.tidal_pipeline);
-                    pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
-                    pass.dispatch_workgroups(wg, wg, 1);
-                }
+                pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
+                pass.dispatch_workgroups(wg, wg, 1);
                 std::mem::swap(&mut self.tidal_read_idx, &mut self.tidal_write_idx);
             }
         }
@@ -1186,7 +1165,7 @@ impl BinaryBhSim {
             self.disk_density,
             self.bridge_intensity,
             self.disk_outer_radius,
-            bin.d as f32,
+            field_half_size,
         ]);
     }
 
@@ -1209,7 +1188,8 @@ impl BinaryBhSim {
             (0.054 + 0.033 * r_outer * 1.30) * self.disk_thickness.max(0.15) * 2.75;
 
         let flow_cycle = 15.0_f32;
-        let t_norm0 = self.sim_time / flow_cycle;
+        let flow_time = self.sim_time * self.time_warp;
+        let t_norm0 = flow_time / flow_cycle;
         let phase0 = t_norm0 - t_norm0.floor();
         let t_norm1 = t_norm0 + 0.5;
         let phase1 = t_norm1 - t_norm1.floor();
@@ -1269,7 +1249,7 @@ impl BinaryBhSim {
                 0.5 - 0.5 * (TAU * phase0).cos(),
                 (phase0 - 0.5) * flow_cycle,
                 (phase1 - 0.5) * flow_cycle,
-                self.sim_time * 0.038,
+                flow_time * 0.038,
             ],
             rot_trig_sky_trig: [
                 (bin.phase_rad as f32).cos(),
@@ -1642,14 +1622,8 @@ impl Simulation for BinaryBhSim {
             "lensingStrength" => self.lensing = val,
             "relativisticMode" => self.rel_mode = val,
             "diskTemp" => self.disk_temp = val,
-            "diskDensity" => {
-                self.disk_density = val;
-                self.tidal_reset = true;
-            }
-            "bridgeIntensity" => {
-                self.bridge_intensity = val;
-                self.tidal_reset = true;
-            }
+            "diskDensity" => self.disk_density = val,
+            "bridgeIntensity" => self.bridge_intensity = val,
             "diskThickness" => self.disk_thickness = val,
             "diskOuterRadius" => {
                 self.disk_outer_radius = val;
@@ -1874,10 +1848,8 @@ impl Simulation for BinaryBhSim {
             let mut need_reset = self.tidal_reset || self.last_tidal_sig.is_none();
             if let Some(prev) = self.last_tidal_sig
                 && ((bin.q as f32 - prev[0]).abs() > 1e-4
-                    || (self.disk_density - prev[1]).abs() > 1e-3
-                    || (self.bridge_intensity - prev[2]).abs() > 1e-3
-                    || (self.disk_outer_radius - prev[3]).abs() > 0.1
-                    || (bin.d as f32 - prev[4]).abs() > 1.25)
+                    || (self.disk_outer_radius - prev[3]).abs() > 0.25
+                    || (field_half_size - prev[4]).abs() > prev[4].max(1.0) * 0.18)
             {
                 need_reset = true;
             }

@@ -956,6 +956,17 @@ impl WormholeSim {
         let wg_x = render_width.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
         let wg_y = render_height.max(1).div_ceil(ADAPTIVE_TILE_SIZE);
 
+        let is_progressive = self.paused && !self.camera.moved;
+        if !is_progressive {
+            if self.quality >= 2 {
+                self.adaptive_tiles
+                    .set_thresholds(&assets.queue, 0.42, 0.64, 0.28);
+            } else {
+                self.adaptive_tiles
+                    .set_thresholds(&assets.queue, 0.72, 0.84, 0.50);
+            }
+        }
+
         {
             let ts = profiler
                 .as_deref_mut()
@@ -971,24 +982,26 @@ impl WormholeSim {
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        let ts_classify = profiler
-            .as_deref_mut()
-            .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
-        self.adaptive_tiles
-            .encode_classify(&assets.device, encoder, scene_view, ts_classify);
+        if !is_progressive {
+            let ts_classify = profiler
+                .as_deref_mut()
+                .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+            self.adaptive_tiles
+                .encode_classify(&assets.device, encoder, scene_view, ts_classify);
 
-        {
-            let ts_refine =
-                profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wormhole-refine"),
-                timestamp_writes: ts_refine,
-            });
-            pass.set_pipeline(&self.pipelines.refine);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, output_bg, &[]);
-            pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
-            pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
+            {
+                let ts_refine =
+                    profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wormhole-refine"),
+                    timestamp_writes: ts_refine,
+                });
+                pass.set_pipeline(&self.pipelines.refine);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_bind_group(1, output_bg, &[]);
+                pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+                pass.dispatch_workgroups_indirect(self.adaptive_tiles.dispatch_args_buffer(), 0);
+            }
         }
     }
 
@@ -1011,8 +1024,9 @@ impl WormholeSim {
             throat_len as f64,
             lensing_w as f64,
         ) as f32;
-        let escape_l =
-            (self.camera.l.abs() * 3.0 + 40.0).max(throat_len + 4.0 * lensing_w.max(0.35) + 80.0);
+        let escape_l = (self.camera.l.abs() + 18.0)
+            .max(throat_len + 16.0 * lensing_w.max(0.35) + 12.0)
+            .max(6.0 * rho);
         let b = self.camera.basis;
         let n0 = self.camera.n0;
 

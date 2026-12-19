@@ -8,7 +8,6 @@
  *  - Pass 5: Troy Sobotka AgX Filmic Tone Mapping + subtle CA, vignette, film grain & sRGB composite
  */
 
-import { NOISE_BAKE_COMPUTE_WGSL } from '../../../../shared/shaders/common.wgsl.js';
 import { BLACKHOLE_WGSL } from '../shaders/blackhole.wgsl.js';
 import { BLACKHOLE_DISK_SIM_WGSL } from '../shaders/blackhole_disk_sim.wgsl.js';
 import { writeBlackholeFrameConstants, computeKerrHorizon, computeKerrISCO } from './Physics.js';
@@ -378,6 +377,8 @@ export class Renderer extends BaseWebGPURenderer {
 
   _stepMriDiskIfNeeded(encoder, state, simTime, options = {}) {
     if (!this.diskInitPipe || !this.diskStepPipe || !this.diskSimBgs || options?.disableMriStep) return;
+    const diskDensity = Number(state?.diskDensity ?? 1.15);
+    if (diskDensity <= 0.001) return;
     const spin = Number(state?.spin ?? 0.998);
     const rOuter = Number(state?.diskOuterRadius ?? 19.5);
     const paramChanged =
@@ -389,7 +390,7 @@ export class Renderer extends BaseWebGPURenderer {
     const rawDt = Number(options?.dt);
     const frameDt = Number.isFinite(rawDt) ? Math.min(0.05, Math.max(0.001, rawDt)) : 0.016;
     if (paramChanged) {
-      this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, state?.diskDensity, frameDt, simTime, true);
+      this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, diskDensity, frameDt, simTime, true);
       const tsMri = this.profiler?.computeTimestampWritesFor?.('raymarch');
       const pass = encoder.beginComputePass({
         label: 'bh-mri-reinit',
@@ -407,7 +408,7 @@ export class Renderer extends BaseWebGPURenderer {
     }
 
     if (!state?.paused) {
-      this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, state?.diskDensity, frameDt, simTime, false);
+      this._writeMriSimUniforms(spin, rOuter, state?.turbulence, state?.orbitSpeed, diskDensity, frameDt, simTime, false);
       const tsMri = this.profiler?.computeTimestampWritesFor?.('raymarch');
       const pass = encoder.beginComputePass({
         label: 'bh-mri-step',
@@ -434,14 +435,16 @@ export class Renderer extends BaseWebGPURenderer {
     const sceneView = this.post?.getSceneView();
     const g2Bg = this.bhGroup2BindGroups?.[this.mriReadIdx];
     if (this.bhPrimaryPipe && this.bhRefinePipe && this.bhBindGroup && g2Bg && sceneView) {
-      // Real-time TAA already supersamples smooth regions; focus 4x RGSS tile refinement tightly
-      // on razor-thin photon-ring / shadow silhouette edges (~3-6% of tiles), and expand to full
-      // high-sensitivity coverage when paused (128x cinema still) or on Cinema quality.
-      const fullRefine = Boolean(options?.isProgressive) || (state?.quality | 0) >= 2;
-      if (fullRefine) {
-        this.adaptiveTiles?.setThresholds(0.14, 0.30, 0.075);
-      } else {
-        this.adaptiveTiles?.setThresholds(0.72, 0.84, 0.50);
+      // During 128-sample paused progressive accumulation, Halton(2,3) temporal supersampling
+      // already antialiases every pixel, so skip redundant 4x cs_refine spatial supersampling.
+      // In live mode, keep 4x RGSS tightly focused on razor-thin photon-ring / shadow edges.
+      const runRefine = !options?.isProgressive && !options?.probeOnly;
+      if (runRefine) {
+        if ((state?.quality | 0) >= 2) {
+          this.adaptiveTiles?.setThresholds(0.42, 0.64, 0.28);
+        } else {
+          this.adaptiveTiles?.setThresholds(0.72, 0.84, 0.50);
+        }
       }
 
       const wgX = Math.max(1, Math.ceil(this.width / ADAPTIVE_TILE_SIZE));
@@ -459,21 +462,23 @@ export class Renderer extends BaseWebGPURenderer {
       primPass.dispatchWorkgroups(wgX, wgY, 1);
       primPass.end();
 
-      const tsClassify = this.profiler?.computeTimestampWritesFor?.('raymarch');
-      this.adaptiveTiles?.encodeClassify(encoder, tsClassify ? { timestampWrites: tsClassify } : {});
+      if (runRefine) {
+        const tsClassify = this.profiler?.computeTimestampWritesFor?.('raymarch');
+        this.adaptiveTiles?.encodeClassify(encoder, tsClassify ? { timestampWrites: tsClassify } : {});
 
-      if (this.adaptiveTiles?.dispatchArgsBuffer) {
-        const tsRef = this.profiler?.computeTimestampWritesFor?.('raymarch');
-        const refPass = encoder.beginComputePass({
-          label: 'blackhole-refine',
-          ...(tsRef ? { timestampWrites: tsRef } : {}),
-        });
-        refPass.setPipeline(this.bhRefinePipe);
-        refPass.setBindGroup(0, this.bhBindGroup);
-        refPass.setBindGroup(1, this.cursorProbe.bindGroup);
-        refPass.setBindGroup(2, g2Bg);
-        refPass.dispatchWorkgroupsIndirect(this.adaptiveTiles.dispatchArgsBuffer, 0);
-        refPass.end();
+        if (this.adaptiveTiles?.dispatchArgsBuffer) {
+          const tsRef = this.profiler?.computeTimestampWritesFor?.('raymarch');
+          const refPass = encoder.beginComputePass({
+            label: 'blackhole-refine',
+            ...(tsRef ? { timestampWrites: tsRef } : {}),
+          });
+          refPass.setPipeline(this.bhRefinePipe);
+          refPass.setBindGroup(0, this.bhBindGroup);
+          refPass.setBindGroup(1, this.cursorProbe.bindGroup);
+          refPass.setBindGroup(2, g2Bg);
+          refPass.dispatchWorkgroupsIndirect(this.adaptiveTiles.dispatchArgsBuffer, 0);
+          refPass.end();
+        }
       }
     }
   }
@@ -500,7 +505,10 @@ export class Renderer extends BaseWebGPURenderer {
       encodeSceneAndTaa: (encoder, jx, jy, blend, isProg) =>
         this._encodeBlackholeAndTaa(encoder, state, camData, simTime, jx, jy, blend, isProg, options),
       encodeProbeOnly: (encoder) => {
-        this._encodeBlackholePassOnly(encoder, state, camData, simTime, 0.0, 0.0);
+        this._encodeBlackholePassOnly(encoder, state, camData, simTime, 0.0, 0.0, {
+          probeOnly: true,
+          disableMriStep: true,
+        });
         return true;
       },
     });

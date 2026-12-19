@@ -35,13 +35,40 @@ struct CursorProbeData {
 @group(2) @binding(0) var<uniform> uProbeReq             : vec4f;
 @group(2) @binding(1) var<storage, read_write> uProbeOut : CursorProbeData;
 
-var<workgroup> sQuadDirA : array<vec4f, 64>; // xyz = dirA, w = sideFlag
-var<workgroup> sQuadDirB : array<vec4f, 64>; // xyz = dirB, w = escapedFlag
+var<workgroup> sQuadDir : array<vec4f, 64>; // xyz = active skyDir, w = sideFlag
+var<workgroup> sQuadUv  : array<vec2f, 64>; // xy = equirectUv(active skyDir)
 
 const PI      : f32 = 3.14159265359;
 const TAU     : f32 = 6.28318530718;
 const INV_PI  : f32 = 0.31830988618;
 const INV_TAU : f32 = 0.15915494309;
+
+// Pre-normalized landmark & throat-swirl direction constants
+const SWIRL_AXIS      : vec3f = vec3f(0.18017124, 0.96091330, 0.21019978);
+const SATURN_DIR      : vec3f = vec3f(-0.18012938, 0.22015813, -0.95868859);
+const SUN_DIR         : vec3f = vec3f(-0.61999225, 0.29999625, -0.72499094);
+const RING_NORMAL     : vec3f = vec3f(0.28037877, 0.90121747, 0.33044640);
+const BEACON_DIR      : vec3f = vec3f(-0.72017250, 0.08001917, -0.68916507);
+const BEACON_RIGHT    : vec3f = vec3f(-0.61322224, 0.39120252, 0.68623543);
+const BEACON_ORTHO_UP : vec3f = vec3f(0.32451510, 0.91681924, -0.23266377);
+
+// 8-point Gauss-Legendre nodes/weights on [0, 1] + pre-mapped tan^2(phi) tail constants
+const GL8_T = array<f32, 8>(
+  0.0198550717, 0.1016667613, 0.2372337950, 0.4082826788,
+  0.5917173212, 0.7627662050, 0.8983332387, 0.9801449282
+);
+const GL8_W = array<f32, 8>(
+  0.0506142681, 0.1111905172, 0.1568533229, 0.1813418917,
+  0.1813418917, 0.1568533229, 0.1111905172, 0.0506142681
+);
+const GL8_TAN2 = array<f32, 8>(
+  0.000973339543, 0.0259433452, 0.152810882, 0.557428715,
+  1.79395136, 6.54403658, 38.5455303, 1027.39071
+);
+const GL8_TAIL_W = array<f32, 8>(
+  0.00496566627, 0.0577236772, 0.222064330, 0.662446578,
+  2.13192630, 9.50977499, 85.7634099, 5241.41797
+);
 
 fn isBadFloat(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
@@ -120,6 +147,91 @@ fn evalGeodesicRHS(l: f32, pl: f32, b: f32, b2: f32, metricType: i32, rho: f32, 
   return d;
 }
 
+// Exact Carlson symmetric elliptic integral R_F(x, y, z) for pure Ellis wormhole geodesics
+fn carlsonRF(xIn: f32, yIn: f32, zIn: f32) -> f32 {
+  var x = max(xIn, 0.0);
+  var y = max(yIn, 0.0);
+  var z = max(zIn, 0.0);
+  var mu = max((x + y + z) * (1.0 / 3.0), 1e-12);
+  for (var iter: i32 = 0; iter < 10; iter++) {
+    let sx = sqrt(x);
+    let sy = sqrt(y);
+    let sz = sqrt(z);
+    let lam = sx * (sy + sz) + sy * sz;
+    x = 0.25 * (x + lam);
+    y = 0.25 * (y + lam);
+    z = 0.25 * (z + lam);
+    mu = max((x + y + z) * (1.0 / 3.0), 1e-12);
+    let invMu = 1.0 / mu;
+    let dx = abs(1.0 - x * invMu);
+    let dy = abs(1.0 - y * invMu);
+    let dz = abs(1.0 - z * invMu);
+    if (max(dx, max(dy, dz)) < 0.04) {
+      break;
+    }
+  }
+  let invMu = 1.0 / mu;
+  let X = 1.0 - x * invMu;
+  let Y = 1.0 - y * invMu;
+  let Z = -X - Y;
+  let E2 = X * Y - Z * Z;
+  let E3 = X * Y * Z;
+  return (1.0 - E2 * 0.1 + E3 * (1.0 / 14.0) + E2 * E2 * (1.0 / 24.0) - E2 * E3 * (3.0 / 44.0)) * inverseSqrt(mu);
+}
+
+// Exact 8-pt Gauss-Legendre integral of b / (r * sqrt(r^2 - b^2)) dl on [L1, +inf) for James-Thorne Dneg
+fn integrateDnegTail(L1: f32, r1: f32, b: f32, b2: f32, rho: f32, a: f32, M: f32) -> f32 {
+  if (b <= 1e-7) {
+    return 0.0;
+  }
+  let sigma = max(r1, rho);
+  var sum : f32 = 0.0;
+  for (var i: i32 = 0; i < 8; i++) {
+    let l = L1 + sigma * GL8_TAN2[i];
+    let r = evalMetricR(l, 0, rho, a, M);
+    let denom = r * sqrt(max(r * r - b2, 1e-12));
+    sum += GL8_TAIL_W[i] / denom;
+  }
+  return sum * (b * sigma);
+}
+
+// Exact 8-pt Gauss-Legendre integral of b / (r * sqrt(r^2 - b^2)) dl on finite [La, Lb] for Dneg inbound jump
+fn integrateDnegSegment(La: f32, Lb: f32, rLa: f32, b: f32, b2: f32, rho: f32, a: f32, M: f32) -> f32 {
+  if (b <= 1e-7 || Lb <= La + 1e-6) {
+    return 0.0;
+  }
+  let sigma = max(rLa, rho);
+  let phiMax = atan(sqrt(max(Lb - La, 0.0) / sigma));
+  var sum : f32 = 0.0;
+  for (var i: i32 = 0; i < 8; i++) {
+    let phi = GL8_T[i] * phiMax;
+    let s = sin(phi);
+    let c = cos(phi);
+    let t = s / c;
+    let l = La + sigma * t * t;
+    let r = evalMetricR(l, 0, rho, a, M);
+    let denom = r * sqrt(max(r * r - b2, 1e-12));
+    let jac = s / (c * c * c);
+    sum += GL8_W[i] * (jac / denom);
+  }
+  return sum * (2.0 * phiMax * sigma * b);
+}
+
+fn findDnegTurningL(b: f32, rho: f32, a: f32, M: f32) -> f32 {
+  let safeM = max(M, 1e-4);
+  let dr = max(b - rho, 1e-5);
+  var L = a + select(dr + safeM * log(1.0 + dr / safeM), sqrt(dr * PI * safeM), dr < safeM * 0.5);
+  for (var iter: i32 = 0; iter < 6; iter++) {
+    let mv = evalMetric(L, 0, rho, a, safeM);
+    let err = mv.r - b;
+    if (abs(err) < 1e-5) {
+      break;
+    }
+    L = max(a + 1e-5, L - err / max(mv.drdl, 1e-4));
+  }
+  return L;
+}
+
 // ============================================================================
 // 2. VOLUMETRIC THROAT CAUSTIC HALO & SWIRLING DUST FILAMENTS
 // ============================================================================
@@ -169,9 +281,8 @@ fn evalThroatMatter(
   let throatGlow = u.matter_skyParams.x;
   let dustDensity = u.matter_skyParams.y;
 
-  let swirlAxis = normalize(vec3f(0.18, 0.96, 0.21));
   let swirlAngle = simTime * swirlSpeed * 0.36 + l * 0.24;
-  let rotN = rotateAroundAxis(nVec, swirlAxis, swirlAngle);
+  let rotN = rotateAroundAxis(nVec, SWIRL_AXIS, swirlAngle);
 
   let flowT = simTime * swirlSpeed * 0.028;
   let uvw1 = rotN * 0.78 + vec3f(l * 0.11 - flowT * 0.45, flowT, -l * 0.08);
@@ -180,9 +291,11 @@ fn evalThroatMatter(
   let uvw2 = rotN * 1.85 + vec3f(n1.r * 0.18, l * 0.22 + flowT * 1.4, n1.g * 0.18);
   let n2 = textureSampleLevel(uVolumeNoise, sVolume, uvw2, 0.0);
 
-  let ridgedFil = pow(clamp(n1.g * 0.58 + n2.a * 0.52, 0.0, 1.0), 1.65);
+  let rfRaw = clamp(n1.g * 0.58 + n2.a * 0.52, 0.0, 1.0);
+  let ridgedFil = rfRaw * sqrt(rfRaw);
   let billow = smoothstep(0.20, 0.85, n1.r * 0.65 + n1.b * 0.35);
-  let grazing = pow(clamp(1.0 - abs(pl), 0.0, 1.0), 1.45);
+  let grRaw = clamp(1.0 - abs(pl), 0.0, 1.0);
+  let grazing = grRaw * sqrt(grRaw);
 
   let sideBlend = smoothstep(-0.8, 0.8, l);
   let tintA = vec3f(0.42, 0.76, 1.00);
@@ -195,7 +308,8 @@ fn evalThroatMatter(
   }
 
   if (dustDensity > 0.001) {
-    let dustMask = pow(clamp(billow * 0.55 + ridgedFil * 0.55, 0.0, 1.0), 1.45);
+    let dmRaw = clamp(billow * 0.55 + ridgedFil * 0.55, 0.0, 1.0);
+    let dustMask = dmRaw * sqrt(dmRaw);
     let dustCol = mix(vec3f(0.88, 0.52, 0.22), vec3f(0.45, 0.62, 0.86), sideBlend);
     outM.emission += dustCol * (dustDensity * env * dustMask * (0.045 + 0.055 * grazing));
     outM.extinction = dustDensity * env * (0.045 + 0.24 * dustMask) * (1.0 - 0.35 * exp(-lipDist));
@@ -256,7 +370,7 @@ fn evalMicroStarLayer(dir: vec3f, scale: f32, densityThresh: f32, boost: f32, pi
 
   let magU = clamp((rnd.x - densityThresh) / max(1.0 - densityThresh, 1e-4), 0.0, 1.0);
   let mag2 = magU * magU;
-  let mag = mag2 * mag2 * pow(magU, 0.4);
+  let mag = mag2 * mag2 * sqrt(magU);
 
   let fw = clamp(pixelFw * scale, 0.018, 0.14);
   let starRad = mix(0.032, 0.095, mag) + fw * 0.42;
@@ -266,7 +380,8 @@ fn evalMicroStarLayer(dir: vec3f, scale: f32, densityThresh: f32, boost: f32, pi
   }
 
   let energyComp = 1.0 / (1.0 + fw * 6.0);
-  let col = stellarTint(pow(max(rnd.y, 0.0), 1.35), alienPalette);
+  let ry = max(rnd.y, 0.0);
+  let col = stellarTint(ry * sqrt(ry), alienPalette);
   let lum = (0.09 + 3.4 * mag) * boost * energyComp;
   return col * (core * lum);
 }
@@ -277,9 +392,9 @@ struct LandmarkResult {
 };
 
 fn evalUniverseALandmarks(dir: vec3f, dirFw: f32) -> LandmarkResult {
-  let saturnDir  = normalize(vec3f(-0.18, 0.22, -0.958));
-  let sunDir     = normalize(vec3f(-0.62, 0.30, -0.725));
-  let ringNormal = normalize(vec3f(0.28, 0.90, 0.33));
+  let saturnDir  = SATURN_DIR;
+  let sunDir     = SUN_DIR;
+  let ringNormal = RING_NORMAL;
 
   let saturnCos = dot(dir, saturnDir);
   var saturnTotal = vec3f(0.0);
@@ -379,8 +494,8 @@ fn evalUniverseALandmarks(dir: vec3f, dirFw: f32) -> LandmarkResult {
 
   let sunCos = dot(dir, sunDir);
   var sunCol = vec3f(0.0);
-  if (sunCos > 0.75) {
-    let sunAng = atan2(length(cross(dir, sunDir)), sunCos);
+  if (sunCos > 0.96) {
+    let sunAng = acos(clamp(sunCos, -1.0, 1.0));
     let sunFw = min(dirFw, 0.009);
     let sunEnergy = min(1.0, 0.012 / max(dirFw * 1.5, 1e-4));
     let sunDisc = (1.0 - smoothstep(0.0085, 0.0115 + sunFw, sunAng)) * sunEnergy;
@@ -395,16 +510,11 @@ fn evalUniverseALandmarks(dir: vec3f, dirFw: f32) -> LandmarkResult {
 }
 
 fn evalUniverseBLandmark(dir: vec3f, dirFw: f32) -> vec3f {
-  let beaconDir = normalize(vec3f(-0.72, 0.08, -0.689));
-  let bUp = normalize(vec3f(0.24, 0.92, -0.31));
-  let bRight = normalize(cross(bUp, beaconDir));
-  let bOrthoUp = cross(beaconDir, bRight);
-
-  let rel = vec2f(dot(dir, bRight), dot(dir, bOrthoUp));
-  let front = smoothstep(-0.1, 0.3, dot(dir, beaconDir));
+  let front = smoothstep(-0.1, 0.3, dot(dir, BEACON_DIR));
   if (front <= 0.001) {
     return vec3f(0.0);
   }
+  let rel = vec2f(dot(dir, BEACON_RIGHT), dot(dir, BEACON_ORTHO_UP));
 
   let angDist = length(rel);
   if (angDist > 0.30) {
@@ -438,8 +548,7 @@ fn evalUniverseBLandmark(dir: vec3f, dirFw: f32) -> vec3f {
 struct RayTraceResult {
   radiance      : vec3f,
   transmittance : f32,
-  dirA          : vec3f,
-  dirB          : vec3f,
+  skyDir        : vec3f,
   onSideA       : bool,
   escaped       : bool,
   curvHint      : f32,
@@ -491,13 +600,6 @@ fn traceWormholeGeodesic(
   let b = r0 * sinAlpha;
   let b2 = b * b;
 
-  let bnRaw = textureLoad(uBlueNoise, bnCoord, 0);
-  let fIdx = f32(u.modes.x & 1023);
-  let bn = fract(
-    bnRaw +
-    (fIdx + sampleSalt) * vec4f(0.75487766, 0.56984029, 0.43015971, 0.61803399)
-  );
-
   let quality = u.modes.z;
   var maxSteps : i32 = 220;
   var qualScale : f32 = 0.92;
@@ -509,167 +611,297 @@ fn traceWormholeGeodesic(
     qualScale = 0.68;
   }
 
+  let absCamL = abs(camL);
   let escapeL = max(
     u.rotBy_camR_escapeL_pad.z,
-    max(abs(camL) * 3.0 + 40.0, a + 4.0 * max(M, 0.35) + 80.0)
+    max(absCamL + 18.0, max(a + 16.0 * max(M, 0.35) + 12.0, 6.0 * rho))
   );
   let matterBound = a + 2.8 * max(M, 0.35);
   let hasMatter = (u.matter_skyParams.x > 0.001 || u.matter_skyParams.y > 0.001);
+  let rMatter = evalMetricR(matterBound, metricType, rho, a, M);
 
   var l = camL;
   var psi : f32 = 0.0;
+  var psiFinal : f32 = 0.0;
   var radiance = vec3f(0.0);
   var transmittance : f32 = 1.0;
   var escaped = false;
-  var minAbsL = abs(camL);
-  var k1 = evalGeodesicRHS(l, pl, b, b2, metricType, rho, a, M);
+  var onSideA = (camL >= 0.0);
+  var minAbsL = absCamL;
+  var analyticDone = false;
 
-  for (var step: i32 = 0; step < 320; step++) {
-    if (step >= maxSteps) { break; }
-
-    let r = k1.r;
-    let absL = abs(l);
-    minAbsL = min(minAbsL, absL);
-
-    if (absL >= escapeL - 1e-3 && (l * pl) > 0.0) {
+  // Fast exact analytic paths for vacuum / exterior rays (Carlson R_F for Ellis, 8-pt GL for Dneg)
+  let outerVacuumRay = !hasMatter || (absCamL >= matterBound && ((camL * pl >= 0.0) || b >= rMatter * 1.002));
+  if (metricType == 1) {
+    if (outerVacuumRay && abs(b - rho) > 1e-4 * rho) {
+      let r0sq = rho * rho + absCamL * absCamL;
+      let tail0 = select(0.0, b * carlsonRF(absCamL * absCamL, r0sq, max(r0sq - b2, 0.0)), b > 1e-7);
+      if (camL * pl > 0.0 || absCamL <= 1e-5) {
+        psiFinal = tail0;
+        onSideA = select(camL >= 0.0, pl >= 0.0, absCamL <= 1e-5);
+        minAbsL = absCamL;
+      } else if (b < rho) {
+        let half = select(0.0, b * carlsonRF(0.0, rho * rho, max(rho * rho - b2, 0.0)), b > 1e-7);
+        psiFinal = max(2.0 * half - tail0, 0.0);
+        onSideA = (camL < 0.0);
+        minAbsL = 0.0;
+      } else {
+        let half = b * carlsonRF(max(b2 - rho * rho, 0.0), b2, 0.0);
+        psiFinal = max(2.0 * half - tail0, 0.0);
+        onSideA = (camL >= 0.0);
+        minAbsL = sqrt(max(b2 - rho * rho, 0.0));
+      }
+      psi = psiFinal;
       escaped = true;
-      break;
+      analyticDone = true;
+    } else if (hasMatter && absCamL > matterBound && camL * pl < 0.0 && b < rMatter * 0.999) {
+      // Analytic jump straight to ±matterBound before volumetric throat marching
+      let r0sq = rho * rho + absCamL * absCamL;
+      let rMsq = rho * rho + matterBound * matterBound;
+      let tail0 = select(0.0, b * carlsonRF(absCamL * absCamL, r0sq, max(r0sq - b2, 0.0)), b > 1e-7);
+      let tailM = select(0.0, b * carlsonRF(matterBound * matterBound, rMsq, max(rMsq - b2, 0.0)), b > 1e-7);
+      psi = max(tailM - tail0, 0.0);
+      l = select(-matterBound, matterBound, camL >= 0.0);
+      pl = select(-1.0, 1.0, pl >= 0.0) * sqrt(max(1.0 - b2 / rMsq, 0.0));
+      minAbsL = matterBound;
     }
-
-    let distEdge = absL - a;
-    let curvScale = select(rho, max(M, 0.35), metricType == 0);
-    var h: f32;
-
-    let inCylThroat = (metricType == 0 && absL <= a);
-    if (inCylThroat) {
-      let wallDist = select(l + a, a - l, pl > 0.0);
-      h = max(0.08, min(0.50 * rho * qualScale, wallDist + 0.05));
-      if (abs(pl) < 0.08) {
-        h = min(h, 0.42 * rho);
-      }
-    } else {
-      h = (0.14 * r + 0.08 * curvScale) * qualScale;
-      if (distEdge < 2.5 * curvScale) {
-        h = min(h, (0.06 * rho + 0.09 * max(distEdge, 0.0) + 0.04 * curvScale) * qualScale);
-      }
-      if ((l * pl) > 0.0 && r > 2.5 * rho && distEdge > 2.5 * curvScale) {
-        h = max(h, 0.30 * r * qualScale);
-      }
-      h = clamp(h, 0.03 * qualScale, 18.0);
-      if ((l * pl) > 0.0 && abs(pl) > 1e-4) {
-        let remL = escapeL - absL;
-        if (remL > 0.0 && abs(pl) * h > remL) {
-          h = remL / abs(pl);
+  } else {
+    let dnegOuter = (absCamL >= matterBound && ((camL * pl >= 0.0) || b >= rMatter * 1.002));
+    let dnegVacuumAll = (!hasMatter && abs(b - rho) > 0.02 * rho);
+    if (dnegOuter || dnegVacuumAll) {
+      if (absCamL <= a && abs(pl) > 1e-4 && b < rho * 0.999) {
+        let wallDist = select(camL + a, a - camL, pl > 0.0);
+        let cylRem = (wallDist * b) / (rho * sqrt(max(rho * rho - b2, 1e-12)));
+        psiFinal = cylRem + integrateDnegTail(a, rho, b, b2, rho, a, M);
+        onSideA = (pl >= 0.0);
+        minAbsL = select(absCamL, 0.0, (camL * pl) < 0.0);
+        psi = psiFinal;
+        escaped = true;
+        analyticDone = true;
+      } else if (absCamL > a) {
+        let tail0 = integrateDnegTail(absCamL, r0, b, b2, rho, a, M);
+        if (camL * pl >= 0.0) {
+          psiFinal = tail0;
+          onSideA = (camL >= 0.0);
+          minAbsL = absCamL;
+          psi = psiFinal;
+          escaped = true;
+          analyticDone = true;
+        } else if (b > rho * 1.002) {
+          let Lmin = findDnegTurningL(b, rho, a, M);
+          let half = integrateDnegTail(Lmin, b, b, b2, rho, a, M);
+          psiFinal = max(2.0 * half - tail0, 0.0);
+          onSideA = (camL >= 0.0);
+          minAbsL = Lmin;
+          psi = psiFinal;
+          escaped = true;
+          analyticDone = true;
+        } else if (b < rho * 0.98) {
+          let half = integrateDnegTail(a, rho, b, b2, rho, a, M);
+          let cyl = (2.0 * a * b) / (rho * sqrt(max(rho * rho - b2, 1e-12)));
+          psiFinal = cyl + max(2.0 * half - tail0, 0.0);
+          onSideA = (camL < 0.0);
+          minAbsL = 0.0;
+          psi = psiFinal;
+          escaped = true;
+          analyticDone = true;
         }
       }
+    } else if (hasMatter && absCamL > matterBound && camL * pl < 0.0 && b < rMatter * 0.998) {
+      // Analytic jump straight to ±matterBound before volumetric throat marching
+      psi = integrateDnegSegment(matterBound, absCamL, rMatter, b, b2, rho, a, M);
+      l = select(-matterBound, matterBound, camL >= 0.0);
+      pl = select(-1.0, 1.0, pl >= 0.0) * sqrt(max(1.0 - b2 / (rMatter * rMatter), 0.0));
+      minAbsL = matterBound;
     }
+  }
 
-    if (step == 0 && hasMatter && absL < matterBound) {
-      h *= (0.55 + 0.45 * bn.x);
-    }
+  if (!analyticDone) {
+    let bnRaw = textureLoad(uBlueNoise, bnCoord, 0);
+    let fIdx = f32(u.modes.x & 1023);
+    let bn = fract(
+      bnRaw +
+      (fIdx + sampleSalt) * vec4f(0.75487766, 0.56984029, 0.43015971, 0.61803399)
+    );
 
-    var lNext : f32;
-    var plNext : f32;
-    var psiNext : f32;
-    var kNext : GeodesicDeriv;
-    if (inCylThroat && abs(l + h * pl) <= a) {
-      lNext   = l + h * pl;
-      plNext  = pl;
-      psiNext = psi + h * k1.dpsi;
-      kNext   = k1;
-    } else if (!inCylThroat && r > 3.0 * rho && distEdge > 2.5 * curvScale) {
-      let k2 = evalGeodesicRHS(l + 0.5 * h * k1.dl, pl + 0.5 * h * k1.dpl, b, b2, metricType, rho, a, M);
-      lNext   = l   + h * k2.dl;
-      plNext  = pl  + h * k2.dpl;
-      psiNext = psi + h * k2.dpsi;
-      kNext   = evalGeodesicRHS(lNext, plNext, b, b2, metricType, rho, a, M);
-    } else {
-      let k2 = evalGeodesicRHS(l + 0.5 * h * k1.dl, pl + 0.5 * h * k1.dpl, b, b2, metricType, rho, a, M);
-      let k3 = evalGeodesicRHS(l + 0.5 * h * k2.dl, pl + 0.5 * h * k2.dpl, b, b2, metricType, rho, a, M);
-      let k4 = evalGeodesicRHS(l + h * k3.dl,       pl + h * k3.dpl,       b, b2, metricType, rho, a, M);
+    var k1 = evalGeodesicRHS(l, pl, b, b2, metricType, rho, a, M);
+    var analyticExit = false;
 
-      lNext   = l   + (h / 6.0) * (k1.dl   + 2.0 * k2.dl   + 2.0 * k3.dl   + k4.dl);
-      plNext  = pl  + (h / 6.0) * (k1.dpl  + 2.0 * k2.dpl  + 2.0 * k3.dpl  + k4.dpl);
-      psiNext = psi + (h / 6.0) * (k1.dpsi + 2.0 * k2.dpsi + 2.0 * k3.dpsi + k4.dpsi);
-      kNext   = evalGeodesicRHS(lNext, plNext, b, b2, metricType, rho, a, M);
-    }
+    for (var step: i32 = 0; step < 320; step++) {
+      if (step >= maxSteps) { break; }
 
-    if (hasMatter && transmittance > 0.004) {
-      let segMinL = min(l, lNext);
-      let segMaxL = max(l, lNext);
-      if (segMinL < matterBound && segMaxL > -matterBound) {
-        let nSub : i32 = select(1, 2, h > 0.45);
-        let rMidSeg = max(0.5 * (r + kNext.r), rho);
-        let totalDs = length(vec2f(lNext - l, rMidSeg * (psiNext - psi)));
-        let dsSub = totalDs / f32(nSub);
-        let jitBase = fract(bn.y + f32(step) * 0.61803399);
+      let r = k1.r;
+      let absL = abs(l);
+      minAbsL = min(minAbsL, absL);
 
-        for (var s: i32 = 0; s < 2; s++) {
-          if (s >= nSub) { break; }
-          let frac = (f32(s) + jitBase) / f32(nSub);
-          let lSub = mix(l, lNext, frac);
-          let plSub = mix(pl, plNext, frac);
-          let psiSub = mix(psi, psiNext, frac);
-          let nSubVec = normalize(cos(psiSub) * n0 + sin(psiSub) * tHat);
+      // Analytic exit to infinity once outbound past matterBound (eliminates marching out to escapeL)
+      if ((l * pl) > 0.0 && absL >= matterBound && b < r * 0.9999) {
+        if (metricType == 1) {
+          let rSq = rho * rho + absL * absL;
+          psiFinal = psi + select(0.0, b * carlsonRF(absL * absL, rSq, max(rSq - b2, 0.0)), b > 1e-7);
+        } else {
+          psiFinal = psi + integrateDnegTail(absL, r, b, b2, rho, a, M);
+        }
+        psi = psiFinal;
+        escaped = true;
+        analyticExit = true;
+        break;
+      }
 
-          let ms = evalThroatMatter(lSub, plSub, nSubVec, a, M, matterBound);
-          if (ms.extinction > 1e-6 || dot(ms.emission, ms.emission) > 1e-10) {
-            let tau = ms.extinction * dsSub;
-            let stepT = exp(-tau);
-            var stepRad = ms.emission * dsSub;
-            if (tau > 1e-4) {
-              stepRad = ms.emission * ((1.0 - stepT) / max(ms.extinction, 1e-5));
-            }
-            radiance += transmittance * stepRad;
-            transmittance *= stepT;
+      if (absL >= escapeL - 1e-3 && (l * pl) > 0.0) {
+        escaped = true;
+        break;
+      }
+
+      let distEdge = absL - a;
+      let curvScale = select(rho, max(M, 0.35), metricType == 0);
+      var h: f32;
+
+      let inCylThroat = (metricType == 0 && absL <= a);
+      if (inCylThroat) {
+        let wallDist = select(l + a, a - l, pl > 0.0);
+        if (!hasMatter && abs(pl) > 1e-4) {
+          // 1-step exact analytic jump across the cylindrical throat when vacuum
+          let hJump = wallDist / abs(pl);
+          let lExit = select(-a - 1e-4, a + 1e-4, pl > 0.0);
+          if ((l * lExit) <= 0.0) {
+            minAbsL = 0.0;
+          }
+          psi += hJump * k1.dpsi;
+          l = lExit;
+          k1 = evalGeodesicRHS(l, pl, b, b2, metricType, rho, a, M);
+          continue;
+        }
+        h = max(0.08, min(0.50 * rho * qualScale, wallDist + 0.05));
+        if (abs(pl) < 0.08) {
+          h = min(h, 0.42 * rho);
+        }
+      } else {
+        h = (0.14 * r + 0.08 * curvScale) * qualScale;
+        if (distEdge < 2.5 * curvScale) {
+          h = min(h, (0.06 * rho + 0.09 * max(distEdge, 0.0) + 0.04 * curvScale) * qualScale);
+        }
+        if ((l * pl) > 0.0 && r > 2.5 * rho && distEdge > 2.5 * curvScale) {
+          h = max(h, 0.30 * r * qualScale);
+        }
+        h = clamp(h, 0.03 * qualScale, 18.0);
+        if ((l * pl) > 0.0 && abs(pl) > 1e-4) {
+          let remL = escapeL - absL;
+          if (remL > 0.0 && abs(pl) * h > remL) {
+            h = remL / abs(pl);
           }
         }
       }
+
+      if (step == 0 && hasMatter && absL < matterBound) {
+        h *= (0.55 + 0.45 * bn.x);
+      }
+
+      var lNext : f32;
+      var plNext : f32;
+      var psiNext : f32;
+      var kNext : GeodesicDeriv;
+      if (inCylThroat && abs(l + h * pl) <= a) {
+        lNext   = l + h * pl;
+        plNext  = pl;
+        psiNext = psi + h * k1.dpsi;
+        kNext   = k1;
+      } else if (!inCylThroat && r > 3.0 * rho && distEdge > 2.5 * curvScale) {
+        let k2 = evalGeodesicRHS(l + 0.5 * h * k1.dl, pl + 0.5 * h * k1.dpl, b, b2, metricType, rho, a, M);
+        lNext   = l   + h * k2.dl;
+        plNext  = pl  + h * k2.dpl;
+        psiNext = psi + h * k2.dpsi;
+        kNext   = evalGeodesicRHS(lNext, plNext, b, b2, metricType, rho, a, M);
+      } else {
+        let k2 = evalGeodesicRHS(l + 0.5 * h * k1.dl, pl + 0.5 * h * k1.dpl, b, b2, metricType, rho, a, M);
+        let k3 = evalGeodesicRHS(l + 0.5 * h * k2.dl, pl + 0.5 * h * k2.dpl, b, b2, metricType, rho, a, M);
+        let k4 = evalGeodesicRHS(l + h * k3.dl,       pl + h * k3.dpl,       b, b2, metricType, rho, a, M);
+
+        lNext   = l   + (h / 6.0) * (k1.dl   + 2.0 * k2.dl   + 2.0 * k3.dl   + k4.dl);
+        plNext  = pl  + (h / 6.0) * (k1.dpl  + 2.0 * k2.dpl  + 2.0 * k3.dpl  + k4.dpl);
+        psiNext = psi + (h / 6.0) * (k1.dpsi + 2.0 * k2.dpsi + 2.0 * k3.dpsi + k4.dpsi);
+        kNext   = evalGeodesicRHS(lNext, plNext, b, b2, metricType, rho, a, M);
+      }
+
+      if (hasMatter && transmittance > 0.004) {
+        let segMinL = min(l, lNext);
+        let segMaxL = max(l, lNext);
+        if (segMinL < matterBound && segMaxL > -matterBound) {
+          let nSub : i32 = select(1, 2, h > 0.45);
+          let rMidSeg = max(0.5 * (r + kNext.r), rho);
+          let totalDs = length(vec2f(lNext - l, rMidSeg * (psiNext - psi)));
+          let dsSub = totalDs / f32(nSub);
+          let jitBase = fract(bn.y + f32(step) * 0.61803399);
+
+          for (var s: i32 = 0; s < 2; s++) {
+            if (s >= nSub) { break; }
+            let frac = (f32(s) + jitBase) / f32(nSub);
+            let lSub = mix(l, lNext, frac);
+            let plSub = mix(pl, plNext, frac);
+            let psiSub = mix(psi, psiNext, frac);
+            let nSubVec = cos(psiSub) * n0 + sin(psiSub) * tHat;
+
+            let ms = evalThroatMatter(lSub, plSub, nSubVec, a, M, matterBound);
+            if (ms.extinction > 1e-6 || dot(ms.emission, ms.emission) > 1e-10) {
+              let tau = ms.extinction * dsSub;
+              let stepT = exp(-tau);
+              var stepRad = ms.emission * dsSub;
+              if (tau > 1e-4) {
+                stepRad = ms.emission * ((1.0 - stepT) / max(ms.extinction, 1e-5));
+              }
+              radiance += transmittance * stepRad;
+              transmittance *= stepT;
+            }
+          }
+        }
+      }
+
+      l = lNext;
+      pl = plNext;
+      psi = psiNext;
+      k1 = kNext;
+
+      if (transmittance < 0.004) {
+        break;
+      }
     }
 
-    l = lNext;
-    pl = plNext;
-    psi = psiNext;
-    k1 = kNext;
+    minAbsL = min(minAbsL, abs(l));
+    if (!escaped && abs(l) >= escapeL - 1e-2 && (l * pl) > 0.0) {
+      escaped = true;
+    }
 
-    if (transmittance < 0.004) {
-      break;
+    let usePropSign = abs(l) <= a && abs(pl) > 1e-4;
+    let finalSideSign = select(
+      select(-1.0, 1.0, l >= 0.0),
+      select(-1.0, 1.0, pl >= 0.0),
+      usePropSign
+    );
+    onSideA = (finalSideSign > 0.0);
+
+    if (!analyticExit) {
+      psiFinal = psi;
+      if ((l * pl) > 0.0) {
+        let rEnd = k1.r;
+        psiFinal += atan2(b / max(rEnd, 1e-5), abs(pl));
+      }
     }
   }
 
-  minAbsL = min(minAbsL, abs(l));
-  if (!escaped && abs(l) >= escapeL - 1e-2 && (l * pl) > 0.0) {
-    escaped = true;
-  }
-
-  let usePropSign = abs(l) <= a && abs(pl) > 1e-4;
-  let finalSideSign = select(
-    select(-1.0, 1.0, l >= 0.0),
-    select(-1.0, 1.0, pl >= 0.0),
-    usePropSign
-  );
-  let onSideA = (finalSideSign > 0.0);
-
-  var psiFinal = psi;
-  if ((l * pl) > 0.0) {
-    let rEnd = k1.r;
-    psiFinal += atan2(b / max(rEnd, 1e-5), abs(pl));
-  }
   let nPsi = cos(psiFinal) * n0 + sin(psiFinal) * tHat;
   let dSkyRaw = select(-nPsi, nPsi, onSideA);
   let dSky = normalize(dSkyRaw);
 
-  var trigA = u.skyTrigA;
-  if (dot(trigA, trigA) <= 0.5) {
-    trigA = vec4f(cos(u.skyB_rotA_rotBx.y), sin(u.skyB_rotA_rotBx.y), cos(u.skyB_rotA_rotBx.z), sin(u.skyB_rotA_rotBx.z));
+  // Branch on active universe before rotating sky direction
+  var trig = select(u.skyTrigB, u.skyTrigA, onSideA);
+  if (dot(trig, trig) <= 0.5) {
+    if (onSideA) {
+      trig = vec4f(cos(u.skyB_rotA_rotBx.y), sin(u.skyB_rotA_rotBx.y), cos(u.skyB_rotA_rotBx.z), sin(u.skyB_rotA_rotBx.z));
+    } else {
+      trig = vec4f(cos(u.skyB_rotA_rotBx.w), sin(u.skyB_rotA_rotBx.w), cos(u.rotBy_camR_escapeL_pad.x), sin(u.rotBy_camR_escapeL_pad.x));
+    }
   }
-  var trigB = u.skyTrigB;
-  if (dot(trigB, trigB) <= 0.5) {
-    trigB = vec4f(cos(u.skyB_rotA_rotBx.w), sin(u.skyB_rotA_rotBx.w), cos(u.rotBy_camR_escapeL_pad.x), sin(u.rotBy_camR_escapeL_pad.x));
-  }
-
-  let dirA = normalize(rotateSkyDirTrig(dSky, trigA));
-  let dirB = normalize(rotateSkyDirTrig(dSky, trigB));
+  let skyDir = normalize(rotateSkyDirTrig(dSky, trig));
 
   let bRel = abs(b - rho) / max(rho, 0.25);
   let photonRingHint = exp(-bRel * bRel * 18.0);
@@ -686,8 +918,7 @@ fn traceWormholeGeodesic(
   var resOut: RayTraceResult;
   resOut.radiance = radiance;
   resOut.transmittance = transmittance;
-  resOut.dirA = dirA;
-  resOut.dirB = dirB;
+  resOut.skyDir = skyDir;
   resOut.onSideA = onSideA;
   resOut.escaped = escaped;
   resOut.curvHint = curvHint;
@@ -704,9 +935,7 @@ fn equirectUv(dir: vec3f) -> vec2f {
   );
 }
 
-fn equirectDiff(d1: vec3f, d0: vec3f) -> vec2f {
-  let uv1 = equirectUv(d1);
-  let uv0 = equirectUv(d0);
+fn uvDiffWrap(uv1: vec2f, uv0: vec2f) -> vec2f {
   var du = uv1.x - uv0.x;
   if (du > 0.5) {
     du -= 1.0;
@@ -718,84 +947,70 @@ fn equirectDiff(d1: vec3f, d0: vec3f) -> vec2f {
 
 fn shadeWormholeSky(
   tr: RayTraceResult,
-  dirAx0: vec3f,
-  dirAx1: vec3f,
-  dirAy0: vec3f,
-  dirAy1: vec3f,
-  dirBx0: vec3f,
-  dirBx1: vec3f,
-  dirBy0: vec3f,
-  dirBy1: vec3f,
+  uvSelf: vec2f,
+  uvX0: vec2f,
+  uvX1: vec2f,
+  uvY0: vec2f,
+  uvY1: vec2f,
+  dirX0: vec3f,
+  dirX1: vec3f,
+  dirY0: vec3f,
+  dirY1: vec3f,
   sideEdge: f32,
   gradScale: f32
 ) -> vec3f {
-  var dUVdxA = equirectDiff(dirAx1, dirAx0) * gradScale;
-  var dUVdyA = equirectDiff(dirAy1, dirAy0) * gradScale;
-  var dUVdxB = equirectDiff(dirBx1, dirBx0) * gradScale;
-  var dUVdyB = equirectDiff(dirBy1, dirBy0) * gradScale;
+  var dUVdx = uvDiffWrap(uvX1, uvX0) * gradScale;
+  var dUVdy = uvDiffWrap(uvY1, uvY0) * gradScale;
 
   let edgeMask = sideEdge + select(1.0, 0.0, tr.escaped);
   let ringFootprint = clamp(0.002 + 0.012 * max(tr.winding - 0.30, 0.0), 0.002, 0.065) * gradScale;
-  var dirFwA = length(abs(dirAx1 - dirAx0) + abs(dirAy1 - dirAy0)) * gradScale;
-  var dirFwB = length(abs(dirBx1 - dirBx0) + abs(dirBy1 - dirBy0)) * gradScale;
+  var dirFw = length(abs(dirX1 - dirX0) + abs(dirY1 - dirY0)) * gradScale;
 
   if (edgeMask > 0.01) {
     let fFoot = max(0.004 * gradScale, ringFootprint);
-    dUVdxA = vec2f(fFoot, 0.0);
-    dUVdyA = vec2f(0.0, fFoot);
-    dUVdxB = vec2f(fFoot, 0.0);
-    dUVdyB = vec2f(0.0, fFoot);
-    dirFwA = max(0.025 * gradScale, ringFootprint * 5.0);
-    dirFwB = dirFwA;
+    dUVdx = vec2f(fFoot, 0.0);
+    dUVdy = vec2f(0.0, fFoot);
+    dirFw = max(0.025 * gradScale, ringFootprint * 5.0);
   } else {
     if (tr.winding > 0.30) {
       let minUv = vec2f(ringFootprint);
-      dUVdxA = select(dUVdxA, sign(dUVdxA + vec2f(1e-6)) * ringFootprint, abs(dUVdxA) < minUv);
-      dUVdyA = select(dUVdyA, sign(dUVdyA + vec2f(1e-6)) * ringFootprint, abs(dUVdyA) < minUv);
-      dUVdxB = select(dUVdxB, sign(dUVdxB + vec2f(1e-6)) * ringFootprint, abs(dUVdxB) < minUv);
-      dUVdyB = select(dUVdyB, sign(dUVdyB + vec2f(1e-6)) * ringFootprint, abs(dUVdyB) < minUv);
-      dirFwA = max(dirFwA, ringFootprint * 4.0);
-      dirFwB = max(dirFwB, ringFootprint * 4.0);
+      dUVdx = select(dUVdx, sign(dUVdx + vec2f(1e-6)) * ringFootprint, abs(dUVdx) < minUv);
+      dUVdy = select(dUVdy, sign(dUVdy + vec2f(1e-6)) * ringFootprint, abs(dUVdy) < minUv);
+      dirFw = max(dirFw, ringFootprint * 4.0);
     }
-    dUVdxA = clamp(dUVdxA, vec2f(-0.065), vec2f(0.065));
-    dUVdyA = clamp(dUVdyA, vec2f(-0.065), vec2f(0.065));
-    dUVdxB = clamp(dUVdxB, vec2f(-0.065), vec2f(0.065));
-    dUVdyB = clamp(dUVdyB, vec2f(-0.065), vec2f(0.065));
+    dUVdx = clamp(dUVdx, vec2f(-0.065), vec2f(0.065));
+    dUVdy = clamp(dUVdy, vec2f(-0.065), vec2f(0.065));
   }
 
-  let uvA = equirectUv(tr.dirA);
-  let uvB = equirectUv(tr.dirB);
-  let sampleUvA = vec2f(uvA.x, clamp(uvA.y, 0.005, 0.995));
-  let sampleUvB = vec2f(uvB.x, clamp(uvB.y, 0.005, 0.995));
-
+  let sampleUv = vec2f(uvSelf.x, clamp(uvSelf.y, 0.005, 0.995));
   let planetVisible = (u.modes.w == 1);
   var skyColor = vec3f(0.0);
 
   if (tr.onSideA) {
-    let srgbA = textureSampleGrad(uSkyMapA, sSky, sampleUvA, dUVdxA, dUVdyA).rgb;
+    let srgbA = textureSampleGrad(uSkyMapA, sSky, sampleUv, dUVdx, dUVdy).rgb;
     var skyLinA = pow(max(srgbA, vec3f(0.0)), vec3f(2.2));
     let coresA = max(skyLinA - vec3f(0.32), vec3f(0.0));
     skyLinA += coresA * coresA * 2.4;
-    skyLinA += evalMicroStarLayer(tr.dirA, 110.0, 0.915, 0.55, dirFwA, false)
-             + evalMicroStarLayer(tr.dirA, 230.0, 0.885, 0.26, dirFwA, false);
+    skyLinA += evalMicroStarLayer(tr.skyDir, 110.0, 0.915, 0.55, dirFw, false)
+             + evalMicroStarLayer(tr.skyDir, 230.0, 0.885, 0.26, dirFw, false);
     skyLinA *= max(u.matter_skyParams.w, 0.0);
 
     if (planetVisible) {
-      let lmA = evalUniverseALandmarks(tr.dirA, dirFwA);
+      let lmA = evalUniverseALandmarks(tr.skyDir, dirFw);
       skyLinA = skyLinA * lmA.occ + lmA.color;
     }
     skyColor = skyLinA;
   } else {
-    let texB = textureSampleGrad(uSkyMapB, sSky, sampleUvB, dUVdxB, dUVdyB).rgb;
+    let texB = textureSampleGrad(uSkyMapB, sSky, sampleUv, dUVdx, dUVdy).rgb;
     var skyLinB = pow(max(texB, vec3f(0.0)), vec3f(2.2));
     let coresB = max(skyLinB - vec3f(0.28), vec3f(0.0));
     skyLinB += coresB * coresB * 2.2;
-    skyLinB += evalMicroStarLayer(tr.dirB, 102.0, 0.900, 0.82, dirFwB, true)
-             + evalMicroStarLayer(tr.dirB, 215.0, 0.870, 0.44, dirFwB, true);
+    skyLinB += evalMicroStarLayer(tr.skyDir, 102.0, 0.900, 0.82, dirFw, true)
+             + evalMicroStarLayer(tr.skyDir, 215.0, 0.870, 0.44, dirFw, true);
     skyLinB *= max(u.skyB_rotA_rotBx.x, 0.0);
 
     if (planetVisible) {
-      skyLinB += evalUniverseBLandmark(tr.dirB, dirFwB);
+      skyLinB += evalUniverseBLandmark(tr.skyDir, dirFw);
     }
     skyColor = skyLinB;
   }
@@ -820,27 +1035,30 @@ fn cs_primary(
   let tr = traceWormholeGeodesic(pixelCoord, res, bnCoord, 0.0);
 
   let lIdx = lid.y * 8u + lid.x;
+  let uvSelf = equirectUv(tr.skyDir);
   let sideFlag = select(0.0, 1.0, tr.onSideA);
-  sQuadDirA[lIdx] = vec4f(tr.dirA, sideFlag);
-  sQuadDirB[lIdx] = vec4f(tr.dirB, select(0.0, 1.0, tr.escaped));
+  sQuadDir[lIdx] = vec4f(tr.skyDir, sideFlag);
+  sQuadUv[lIdx] = uvSelf;
   workgroupBarrier();
 
   let qx0 = lid.x & 6u;
   let qy0 = lid.y & 6u;
-  let qAx0 = sQuadDirA[lid.y * 8u + qx0];
-  let qAx1 = sQuadDirA[lid.y * 8u + qx0 + 1u];
-  let qAy0 = sQuadDirA[qy0 * 8u + lid.x];
-  let qAy1 = sQuadDirA[(qy0 + 1u) * 8u + lid.x];
-  let qBx0 = sQuadDirB[lid.y * 8u + qx0];
-  let qBx1 = sQuadDirB[lid.y * 8u + qx0 + 1u];
-  let qBy0 = sQuadDirB[qy0 * 8u + lid.x];
-  let qBy1 = sQuadDirB[(qy0 + 1u) * 8u + lid.x];
-  let sideEdge = abs(qAx1.w - qAx0.w) + abs(qAy1.w - qAy0.w);
+  let iX0 = lid.y * 8u + qx0;
+  let iX1 = iX0 + 1u;
+  let iY0 = qy0 * 8u + lid.x;
+  let iY1 = (qy0 + 1u) * 8u + lid.x;
+
+  let qx0Dir = sQuadDir[iX0];
+  let qx1Dir = sQuadDir[iX1];
+  let qy0Dir = sQuadDir[iY0];
+  let qy1Dir = sQuadDir[iY1];
+  let sideEdge = abs(qx1Dir.w - qx0Dir.w) + abs(qy1Dir.w - qy0Dir.w);
 
   let finalRgb = shadeWormholeSky(
     tr,
-    qAx0.xyz, qAx1.xyz, qAy0.xyz, qAy1.xyz,
-    qBx0.xyz, qBx1.xyz, qBy0.xyz, qBy1.xyz,
+    uvSelf,
+    sQuadUv[iX0], sQuadUv[iX1], sQuadUv[iY0], sQuadUv[iY1],
+    qx0Dir.xyz, qx1Dir.xyz, qy0Dir.xyz, qy1Dir.xyz,
     sideEdge,
     1.0
   );
@@ -849,12 +1067,12 @@ fn cs_primary(
   if (inBounds) {
     textureStore(uSceneOut, vec2i(gid.xy), vec4f(finalRgb, curvOut));
     if (uProbeReq.z > 0.5 &&
-        abs(f32(clamped.x) - uProbeReq.x) < 0.5 &&
-        abs(f32(clamped.y) - uProbeReq.y) < 0.5) {
+        abs(f32(clamped.x) - floor(uProbeReq.x)) < 0.5 &&
+        abs(f32(clamped.y) - floor(uProbeReq.y)) < 0.5) {
       let hitCode = select(select(2.0, 1.0, tr.onSideA), 3.0, tr.winding > 0.45);
       uProbeOut.metrics0 = vec4f(tr.minAbsL, tr.impactB, tr.winding, select(0.0, 1.0, tr.onSideA));
       uProbeOut.metrics1 = vec4f(tr.curvHint, degrees(tr.winding * TAU), u.jitter_fov_camL.w, u.camRight_rho.w);
-      uProbeOut.world_hit = vec4f(select(tr.dirB, tr.dirA, tr.onSideA), hitCode);
+      uProbeOut.world_hit = vec4f(tr.skyDir, hitCode);
       uProbeOut.probe_meta = vec4f(f32(clamped.x), f32(clamped.y), 1.0, uProbeReq.w);
     }
   }
@@ -891,32 +1109,40 @@ fn cs_refine(
   let lIdx = lid.y * 8u + lid.x;
   let qx0 = lid.x & 6u;
   let qy0 = lid.y & 6u;
+  let iX0 = lid.y * 8u + qx0;
+  let iX1 = iX0 + 1u;
+  let iY0 = qy0 * 8u + lid.x;
+  let iY1 = (qy0 + 1u) * 8u + lid.x;
 
   var accumRgb = vec3f(0.0);
   var accumCurv : f32 = 0.0;
 
   for (var s: u32 = 0u; s < 4u; s++) {
     let tr = traceWormholeGeodesic(baseCoord + RGSS_OFFSETS[s], res, bnCoord, f32(s) * 0.25);
+    let uvSelf = equirectUv(tr.skyDir);
 
-    sQuadDirA[lIdx] = vec4f(tr.dirA, select(0.0, 1.0, tr.onSideA));
-    sQuadDirB[lIdx] = vec4f(tr.dirB, select(0.0, 1.0, tr.escaped));
+    sQuadDir[lIdx] = vec4f(tr.skyDir, select(0.0, 1.0, tr.onSideA));
+    sQuadUv[lIdx] = uvSelf;
     workgroupBarrier();
 
-    let qAx0 = sQuadDirA[lid.y * 8u + qx0];
-    let qAx1 = sQuadDirA[lid.y * 8u + qx0 + 1u];
-    let qAy0 = sQuadDirA[qy0 * 8u + lid.x];
-    let qAy1 = sQuadDirA[(qy0 + 1u) * 8u + lid.x];
-    let qBx0 = sQuadDirB[lid.y * 8u + qx0];
-    let qBx1 = sQuadDirB[lid.y * 8u + qx0 + 1u];
-    let qBy0 = sQuadDirB[qy0 * 8u + lid.x];
-    let qBy1 = sQuadDirB[(qy0 + 1u) * 8u + lid.x];
-    workgroupBarrier();
+    let qx0Dir = sQuadDir[iX0];
+    let qx1Dir = sQuadDir[iX1];
+    let qy0Dir = sQuadDir[iY0];
+    let qy1Dir = sQuadDir[iY1];
+    let uvX0 = sQuadUv[iX0];
+    let uvX1 = sQuadUv[iX1];
+    let uvY0 = sQuadUv[iY0];
+    let uvY1 = sQuadUv[iY1];
+    if (s < 3u) {
+      workgroupBarrier();
+    }
 
-    let sideEdge = abs(qAx1.w - qAx0.w) + abs(qAy1.w - qAy0.w);
+    let sideEdge = abs(qx1Dir.w - qx0Dir.w) + abs(qy1Dir.w - qy0Dir.w);
     let sampleRgb = shadeWormholeSky(
       tr,
-      qAx0.xyz, qAx1.xyz, qAy0.xyz, qAy1.xyz,
-      qBx0.xyz, qBx1.xyz, qBy0.xyz, qBy1.xyz,
+      uvSelf,
+      uvX0, uvX1, uvY0, uvY1,
+      qx0Dir.xyz, qx1Dir.xyz, qy0Dir.xyz, qy1Dir.xyz,
       sideEdge,
       0.5
     );
