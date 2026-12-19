@@ -6,8 +6,6 @@
  *    roll in [-90, 90] deg, and deep-cone telephoto zoom fov in [8, 95] deg.
  *  - Pole-free, division-free right-handed orthonormal basis where
  *    cross(right, forward) === up strictly at all angles.
- *  - Critically-damped springs, cubic ease-out preset flights, smooth Forward <-> Aft
- *    flip, mouse/wheel/touch/keyboard navigation, and double-click reset.
  */
 
 import {
@@ -17,8 +15,9 @@ import {
   wrapAngleDelta,
   easeOutCubic,
   stepCriticallyDamped,
-  isEditableElement,
-  applyLocalLookTriad,
+  applyLocalLookTriadInto,
+  normalizeUpdateOptions,
+  bindCameraInput,
   createCanvasRectCache,
 } from '../../../../shared/engine/BaseCamera.js';
 
@@ -36,14 +35,9 @@ const AUTO_PAN_YAW_FREQ = 0.24;
 const AUTO_PAN_PITCH_FREQ = 0.37;
 const INTERACTION_COOLDOWN = 2.4;
 
-/**
- * Applies local lookYaw, lookPitch, and roll around initial bridge triad
- * r0 = [-1, 0, 0], u0 = [0, 1, 0], f0 = [0, 0, 1],
- * preserving exact right-handedness cross(right, forward) === up without divisions.
- */
-function applyLocalLook(lookYaw, lookPitch, roll) {
-  return applyLocalLookTriad([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], lookYaw, lookPitch, roll);
-}
+const BRIDGE_R0 = [-1.0, 0.0, 0.0];
+const BRIDGE_U0 = [0.0, 1.0, 0.0];
+const BRIDGE_F0 = [0.0, 0.0, 1.0];
 
 function normalizeCamPatch(cam = {}) {
   const src = cam && typeof cam.camera === 'object' && cam.camera !== null ? cam.camera : cam;
@@ -86,15 +80,10 @@ export class StarflightCamera {
     const roll0 = clamp(this._initialCam.rollDeg * DEG2RAD, MIN_ROLL, MAX_ROLL);
     const fov0 = clamp(this._initialCam.fovDeg * DEG2RAD, MIN_FOV, MAX_FOV);
 
-    this.lookYaw = yaw0;
-    this.lookPitch = pitch0;
-    this.roll = roll0;
-    this.fov = fov0;
-
-    this.targetLookYaw = yaw0;
-    this.targetLookPitch = pitch0;
-    this.targetRoll = roll0;
-    this.targetFov = fov0;
+    this.lookYaw = this.targetLookYaw = yaw0;
+    this.lookPitch = this.targetLookPitch = pitch0;
+    this.roll = this.targetRoll = roll0;
+    this.fov = this.targetFov = fov0;
 
     this.velLookYaw = 0.0;
     this.velLookPitch = 0.0;
@@ -108,22 +97,42 @@ export class StarflightCamera {
     this._interactionCooldown = 0.0;
 
     this._pos = [0.0, 0.0, 0.0];
-    this._right = [-1.0, 0.0, 0.0];
-    this._up = [0.0, 1.0, 0.0];
-    this._forward = [0.0, 0.0, 1.0];
     this._basis = new Float32Array(9);
     this._moved = true;
     this._hasPrevSignature = false;
     this._prevSignature = new Float64Array(10);
-
-    this._pointers = new Map();
-    this._pinchPrevDist = null;
-    this._dragMode = null;
-    this._keys = new Set();
-    this._windowBound = false;
-    this._canvasBoundTo = null;
-    this._handlersReady = false;
     this._rectCache = createCanvasRectCache(() => this.canvas);
+
+    this._input = bindCameraInput(this, {
+      allowMiddleButton: true,
+      preventMiddleClick: true,
+      getDragMode: (e) => (e.button === 2 ? 'roll' : 'look'),
+      getSingleReleaseMode: () => 'look',
+      onPinch: (ratio) => {
+        this.targetFov = clamp(this.targetFov * ratio, MIN_FOV, MAX_FOV);
+      },
+      onPointerMove: (dx, dy, dragMode, _e, rect) => {
+        const scale = 1.0 / Math.max(Math.min(rect.width, rect.height), 320);
+        if (dragMode === 'roll') {
+          this.targetRoll = clamp(this.targetRoll + dx * scale * 2.2, MIN_ROLL, MAX_ROLL);
+        } else {
+          const fovGain = clamp(this.fov / (55.0 * DEG2RAD), 0.25, 1.4);
+          this.targetLookYaw += dx * scale * 2.4 * fovGain;
+          this.targetLookPitch = clamp(
+            this.targetLookPitch - dy * scale * 2.1 * fovGain,
+            MIN_LOOK_PITCH,
+            MAX_LOOK_PITCH
+          );
+        }
+      },
+      onWheel: (delta) => {
+        this.targetFov = clamp(this.targetFov * Math.exp(delta * 0.00115), MIN_FOV, MAX_FOV);
+      },
+      onDblClick: () => {
+        if (this.onResetRequest) this.onResetRequest();
+        else this.reset(0.9);
+      },
+    });
 
     this._recomputeBasis();
     this.attachEvents(this.canvas);
@@ -149,8 +158,7 @@ export class StarflightCamera {
   }
 
   applyPreset(cam = {}, duration = 1.0) {
-    const patch = normalizeCamPatch(cam);
-    this.flyTo(patch, duration);
+    this.flyTo(normalizeCamPatch(cam), duration);
   }
 
   reset(durationOrCam = 0.9) {
@@ -165,19 +173,16 @@ export class StarflightCamera {
 
   flyTo(camPatch = {}, duration = 1.0) {
     const patch = normalizeCamPatch(camPatch);
-
     const hasYaw = patch.lookYawDeg !== undefined && Number.isFinite(Number(patch.lookYawDeg));
     const destYawRaw = hasYaw ? Number(patch.lookYawDeg) * DEG2RAD : this.lookYaw;
     let deltaYaw = hasYaw ? wrapAngleDelta(destYawRaw - this.lookYaw) : 0.0;
-    // Keep explicit +180 deg targets positive when turning from near 0
     if (hasYaw && Math.abs(Math.abs(deltaYaw) - Math.PI) < 1e-6) {
       deltaYaw = destYawRaw >= this.lookYaw ? Math.PI : -Math.PI;
     }
     const destYaw = hasYaw ? this.lookYaw + deltaYaw : this.lookYaw;
 
     const destPitch = clamp(
-      (patch.lookPitchDeg !== undefined ? Number(patch.lookPitchDeg) : this.lookPitch * RAD2DEG) *
-        DEG2RAD,
+      (patch.lookPitchDeg !== undefined ? Number(patch.lookPitchDeg) : this.lookPitch * RAD2DEG) * DEG2RAD,
       MIN_LOOK_PITCH,
       MAX_LOOK_PITCH
     );
@@ -192,6 +197,12 @@ export class StarflightCamera {
       MAX_FOV
     );
 
+    this.velLookYaw = 0.0;
+    this.velLookPitch = 0.0;
+    this.velRoll = 0.0;
+    this.velFov = 0.0;
+    this._interactionCooldown = 0.0;
+
     if (!duration || duration <= 0.0) {
       this._flight = null;
       const immediateYaw = hasYaw ? destYawRaw : this.lookYaw;
@@ -199,16 +210,9 @@ export class StarflightCamera {
       this.lookPitch = this.targetLookPitch = destPitch;
       this.roll = this.targetRoll = destRoll;
       this.fov = this.targetFov = destFov;
-
-      this.velLookYaw = 0.0;
-      this.velLookPitch = 0.0;
-      this.velRoll = 0.0;
-      this.velFov = 0.0;
-
       this._autoBaseYaw = immediateYaw;
       this._autoBasePitch = destPitch;
       this._autoPanTime = 0.0;
-      this._interactionCooldown = 0.0;
       this._recomputeBasis();
       this._moved = true;
     } else {
@@ -224,19 +228,9 @@ export class StarflightCamera {
         endRoll: destRoll,
         endFov: destFov,
       };
-      this.velLookYaw = 0.0;
-      this.velLookPitch = 0.0;
-      this.velRoll = 0.0;
-      this.velFov = 0.0;
-      this._interactionCooldown = 0.0;
     }
   }
 
-  /**
-   * Smoothly rotates lookYawDeg by 180 deg when near Forward (0 deg) or Aft (180 deg),
-   * or toggles cleanly to Aft (180 deg) vs Forward (0 deg) from side windows.
-   * @param {number} [duration=0.9]
-   */
   flipAftForward(duration = 0.9) {
     const baseYaw = this._flight ? this._flight.endLookYaw : this.lookYaw;
     const wrapped = wrapAngleDelta(baseYaw);
@@ -254,16 +248,20 @@ export class StarflightCamera {
       destYaw = baseYaw + wrapAngleDelta(targetWrapped - wrapped);
     }
 
+    this.velLookYaw = 0.0;
+    this._interactionCooldown = 0.0;
+
     if (!duration || duration <= 0.0) {
       this._flight = null;
       this.lookYaw = this.targetLookYaw = destYaw;
-      this.velLookYaw = 0.0;
       this._autoBaseYaw = destYaw;
       this._autoPanTime = 0.0;
-      this._interactionCooldown = 0.0;
       this._recomputeBasis();
       this._moved = true;
     } else {
+      this.velLookPitch = 0.0;
+      this.velRoll = 0.0;
+      this.velFov = 0.0;
       this._flight = {
         elapsed: 0.0,
         duration,
@@ -276,11 +274,6 @@ export class StarflightCamera {
         endRoll: this.targetRoll,
         endFov: this.targetFov,
       };
-      this.velLookYaw = 0.0;
-      this.velLookPitch = 0.0;
-      this.velRoll = 0.0;
-      this.velFov = 0.0;
-      this._interactionCooldown = 0.0;
     }
 
     return this.getState();
@@ -302,261 +295,39 @@ export class StarflightCamera {
     this._autoBaseYaw = this.targetLookYaw;
     this._autoBasePitch = this.targetLookPitch;
     this._autoPanTime = 0.0;
-    if (this.onUserInteract) {
-      this.onUserInteract();
-    }
-  }
-
-  _ensureHandlers() {
-    if (this._handlersReady) return;
-    this._handlersReady = true;
-
-    this._onContextMenu = (e) => {
-      e.preventDefault();
-    };
-
-    this._onAuxClick = (e) => {
-      if (e.button === 1) {
-        e.preventDefault();
-      }
-    };
-
-    this._onPointerDown = (e) => {
-      if (e.button !== 0 && e.button !== 1 && e.button !== 2 && e.pointerType === 'mouse') {
-        return;
-      }
-      if (e.button === 1) {
-        e.preventDefault();
-      }
-      this.canvas?.setPointerCapture?.(e.pointerId);
-      this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
-
-      if (this._pointers.size === 1) {
-        this._dragMode = e.button === 2 ? 'roll' : 'look';
-      } else if (this._pointers.size === 2) {
-        this._dragMode = 'pinch';
-        this._pinchPrevDist = this._getPinchDistance();
-      }
-      this._markUserInteraction();
-    };
-
-    this._onPointerMove = (e) => {
-      const prev = this._pointers.get(e.pointerId);
-      if (!prev) return;
-
-      const dx = e.clientX - prev.x;
-      const dy = e.clientY - prev.y;
-      prev.x = e.clientX;
-      prev.y = e.clientY;
-
-      if (this._pointers.size >= 2) {
-        const dist = this._getPinchDistance();
-        if (this._pinchPrevDist && dist > 1) {
-          const ratio = this._pinchPrevDist / dist;
-          this.targetFov = clamp(this.targetFov * ratio, MIN_FOV, MAX_FOV);
-          this._markUserInteraction();
-        }
-        this._pinchPrevDist = dist;
-        return;
-      }
-
-      const rect = this._rectCache.getRect();
-      const scale = 1.0 / Math.max(Math.min(rect.width, rect.height), 320);
-
-      if (this._dragMode === 'roll') {
-        this.targetRoll = clamp(this.targetRoll + dx * scale * 2.2, MIN_ROLL, MAX_ROLL);
-      } else {
-        const fovGain = clamp(this.fov / (55.0 * DEG2RAD), 0.25, 1.4);
-        this.targetLookYaw += dx * scale * 2.4 * fovGain;
-        this.targetLookPitch = clamp(
-          this.targetLookPitch - dy * scale * 2.1 * fovGain,
-          MIN_LOOK_PITCH,
-          MAX_LOOK_PITCH
-        );
-      }
-      this._markUserInteraction();
-    };
-
-    this._onPointerUp = (e) => {
-      this._pointers.delete(e.pointerId);
-      try {
-        this.canvas?.releasePointerCapture?.(e.pointerId);
-      } catch {
-        // Ignore if capture was already released
-      }
-      if (this._pointers.size === 0) {
-        this._dragMode = null;
-        this._pinchPrevDist = null;
-      } else if (this._pointers.size === 1) {
-        this._dragMode = 'look';
-        this._pinchPrevDist = null;
-      }
-    };
-
-    this._onWheel = (e) => {
-      e.preventDefault();
-      const modeScale = e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? 120 : 1;
-      const delta = clamp(e.deltaY * modeScale, -240, 240);
-      const factor = Math.exp(delta * 0.00115);
-      this.targetFov = clamp(this.targetFov * factor, MIN_FOV, MAX_FOV);
-      this._markUserInteraction();
-    };
-
-    this._onDblClick = (e) => {
-      e.preventDefault();
-      if (this.onResetRequest) {
-        this.onResetRequest();
-      } else {
-        this.reset(0.9);
-      }
-    };
-
-    this._onKeyDown = (e) => {
-      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      if (e.ctrlKey || e.metaKey || e.altKey || isEditableElement(activeEl)) return;
-      const code = e.code;
-      if (
-        code === 'KeyW' ||
-        code === 'KeyA' ||
-        code === 'KeyS' ||
-        code === 'KeyD' ||
-        code === 'KeyQ' ||
-        code === 'KeyE' ||
-        code === 'ArrowUp' ||
-        code === 'ArrowDown' ||
-        code === 'ArrowLeft' ||
-        code === 'ArrowRight'
-      ) {
-        this._keys.add(code);
-        this._markUserInteraction();
-      }
-    };
-
-    this._onKeyUp = (e) => {
-      this._keys.delete(e.code);
-    };
-
-    this._onBlur = () => {
-      this._keys.clear();
-      this._pointers.clear();
-      this._dragMode = null;
-      this._pinchPrevDist = null;
-    };
-  }
-
-  _bindCanvasEvents(targetCanvas) {
-    if (!targetCanvas || this._canvasBoundTo === targetCanvas) return;
-    targetCanvas.addEventListener('contextmenu', this._onContextMenu);
-    targetCanvas.addEventListener('auxclick', this._onAuxClick);
-    targetCanvas.addEventListener('pointerdown', this._onPointerDown);
-    targetCanvas.addEventListener('wheel', this._onWheel, { passive: false });
-    targetCanvas.addEventListener('dblclick', this._onDblClick);
-    this._canvasBoundTo = targetCanvas;
-  }
-
-  _unbindCanvasEvents(targetCanvas) {
-    if (!targetCanvas || this._canvasBoundTo !== targetCanvas) return;
-    targetCanvas.removeEventListener('contextmenu', this._onContextMenu);
-    targetCanvas.removeEventListener('auxclick', this._onAuxClick);
-    targetCanvas.removeEventListener('pointerdown', this._onPointerDown);
-    targetCanvas.removeEventListener('wheel', this._onWheel);
-    targetCanvas.removeEventListener('dblclick', this._onDblClick);
-    this._canvasBoundTo = null;
+    if (this.onUserInteract) this.onUserInteract();
   }
 
   attachEvents(targetCanvas = this.canvas) {
-    this._ensureHandlers();
-
-    if (!this._windowBound && typeof window !== 'undefined') {
-      window.addEventListener('pointermove', this._onPointerMove);
-      window.addEventListener('pointerup', this._onPointerUp);
-      window.addEventListener('pointercancel', this._onPointerUp);
-      window.addEventListener('keydown', this._onKeyDown);
-      window.addEventListener('keyup', this._onKeyUp);
-      window.addEventListener('blur', this._onBlur);
-      this._windowBound = true;
-    }
-
-    if (targetCanvas) {
-      if (this._canvasBoundTo && this._canvasBoundTo !== targetCanvas) {
-        this._unbindCanvasEvents(this._canvasBoundTo);
-      }
-      this.canvas = targetCanvas;
-      this._bindCanvasEvents(targetCanvas);
-    }
+    this._input.attach(targetCanvas);
   }
 
   detachEvents() {
-    if (this._canvasBoundTo) {
-      this._unbindCanvasEvents(this._canvasBoundTo);
-    }
-    if (this._windowBound && typeof window !== 'undefined') {
-      window.removeEventListener('pointermove', this._onPointerMove);
-      window.removeEventListener('pointerup', this._onPointerUp);
-      window.removeEventListener('pointercancel', this._onPointerUp);
-      window.removeEventListener('keydown', this._onKeyDown);
-      window.removeEventListener('keyup', this._onKeyUp);
-      window.removeEventListener('blur', this._onBlur);
-      this._windowBound = false;
-    }
-    this._keys.clear();
-    this._pointers.clear();
-    this._dragMode = null;
-    this._pinchPrevDist = null;
+    this._input.detach();
   }
 
   setCanvas(newCanvas) {
-    if (this._canvasBoundTo && this._canvasBoundTo !== newCanvas) {
-      this._unbindCanvasEvents(this._canvasBoundTo);
-    }
-    this._pointers.clear();
-    this._dragMode = null;
-    this._pinchPrevDist = null;
-    this.canvas = newCanvas || null;
-    if (this.canvas) {
-      this.attachEvents(this.canvas);
-    }
-    this._rectCache?.invalidate();
-    this._moved = true;
-  }
-
-  _getPinchDistance() {
-    const pts = Array.from(this._pointers.values());
-    if (pts.length < 2) return null;
-    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    this._input.setCanvas(newCanvas);
   }
 
   hasMotion() {
     if (this._moved || this._flight !== null || this._pointers.size > 0 || this._keys.size > 0) {
       return true;
     }
-    const maxVel = Math.max(
-      Math.abs(this.velLookYaw),
-      Math.abs(this.velLookPitch),
-      Math.abs(this.velRoll),
-      Math.abs(this.velFov)
+    return (
+      Math.max(
+        Math.abs(this.velLookYaw),
+        Math.abs(this.velLookPitch),
+        Math.abs(this.velRoll),
+        Math.abs(this.velFov)
+      ) > 1e-5
     );
-    return maxVel > 1e-5;
   }
 
-  /**
-   * Advances critically-damped springs, preset flights, and optional panoramic auto-pan.
-   * Accepts `update(dt, autoPan)` or `update(dt, { paused, autoOrbit, autoPan })`.
-   */
   update(dt, autoPanOrOpts = false) {
-    const clampedDt = clamp(Number.isFinite(dt) ? dt : 0.0, 0.0, 0.05);
-    let autoPan = false;
-    let paused = false;
-    if (typeof autoPanOrOpts === 'object' && autoPanOrOpts !== null) {
-      paused = Boolean(autoPanOrOpts.paused);
-      if (autoPanOrOpts.autoPan !== undefined) {
-        autoPan = Boolean(autoPanOrOpts.autoPan);
-      } else if (autoPanOrOpts.autoOrbit !== undefined) {
-        autoPan = Boolean(autoPanOrOpts.autoOrbit);
-      }
-    } else if (typeof autoPanOrOpts === 'boolean') {
-      autoPan = autoPanOrOpts;
-    }
+    const { clampedDt, autoOrbit: autoPan, paused } = normalizeUpdateOptions(dt, autoPanOrOpts, {
+      defaultAuto: false,
+    });
 
     if (this._keys.size > 0) {
       const fovGain = clamp(this.fov / (55.0 * DEG2RAD), 0.25, 1.4);
@@ -564,30 +335,18 @@ export class StarflightCamera {
       const rollRate = 0.75 * clampedDt;
       const zoomFactor = Math.exp(0.75 * clampedDt);
 
-      if (this._keys.has('KeyA') || this._keys.has('ArrowLeft')) {
-        this.targetLookYaw -= lookRate;
-      }
-      if (this._keys.has('KeyD') || this._keys.has('ArrowRight')) {
-        this.targetLookYaw += lookRate;
-      }
+      if (this._keys.has('KeyA') || this._keys.has('ArrowLeft')) this.targetLookYaw -= lookRate;
+      if (this._keys.has('KeyD') || this._keys.has('ArrowRight')) this.targetLookYaw += lookRate;
       if (this._keys.has('ArrowUp')) {
         this.targetLookPitch = clamp(this.targetLookPitch + lookRate, MIN_LOOK_PITCH, MAX_LOOK_PITCH);
       }
       if (this._keys.has('ArrowDown')) {
         this.targetLookPitch = clamp(this.targetLookPitch - lookRate, MIN_LOOK_PITCH, MAX_LOOK_PITCH);
       }
-      if (this._keys.has('KeyW')) {
-        this.targetFov = clamp(this.targetFov / zoomFactor, MIN_FOV, MAX_FOV);
-      }
-      if (this._keys.has('KeyS')) {
-        this.targetFov = clamp(this.targetFov * zoomFactor, MIN_FOV, MAX_FOV);
-      }
-      if (this._keys.has('KeyQ')) {
-        this.targetRoll = clamp(this.targetRoll - rollRate, MIN_ROLL, MAX_ROLL);
-      }
-      if (this._keys.has('KeyE')) {
-        this.targetRoll = clamp(this.targetRoll + rollRate, MIN_ROLL, MAX_ROLL);
-      }
+      if (this._keys.has('KeyW')) this.targetFov = clamp(this.targetFov / zoomFactor, MIN_FOV, MAX_FOV);
+      if (this._keys.has('KeyS')) this.targetFov = clamp(this.targetFov * zoomFactor, MIN_FOV, MAX_FOV);
+      if (this._keys.has('KeyQ')) this.targetRoll = clamp(this.targetRoll - rollRate, MIN_ROLL, MAX_ROLL);
+      if (this._keys.has('KeyE')) this.targetRoll = clamp(this.targetRoll + rollRate, MIN_ROLL, MAX_ROLL);
 
       this._interactionCooldown = INTERACTION_COOLDOWN;
       this._autoBaseYaw = this.targetLookYaw;
@@ -600,19 +359,14 @@ export class StarflightCamera {
       const t = clamp(f.elapsed / f.duration, 0.0, 1.0);
       const e = easeOutCubic(t);
 
-      this.lookYaw = f.startLookYaw + (f.endLookYaw - f.startLookYaw) * e;
-      this.lookPitch = clamp(
+      this.lookYaw = this.targetLookYaw = f.startLookYaw + (f.endLookYaw - f.startLookYaw) * e;
+      this.lookPitch = this.targetLookPitch = clamp(
         f.startLookPitch + (f.endLookPitch - f.startLookPitch) * e,
         MIN_LOOK_PITCH,
         MAX_LOOK_PITCH
       );
-      this.roll = clamp(f.startRoll + (f.endRoll - f.startRoll) * e, MIN_ROLL, MAX_ROLL);
-      this.fov = clamp(f.startFov + (f.endFov - f.startFov) * e, MIN_FOV, MAX_FOV);
-
-      this.targetLookYaw = this.lookYaw;
-      this.targetLookPitch = this.lookPitch;
-      this.targetRoll = this.roll;
-      this.targetFov = this.fov;
+      this.roll = this.targetRoll = clamp(f.startRoll + (f.endRoll - f.startRoll) * e, MIN_ROLL, MAX_ROLL);
+      this.fov = this.targetFov = clamp(f.startFov + (f.endFov - f.startFov) * e, MIN_FOV, MAX_FOV);
 
       if (t >= 1.0) {
         this._autoBaseYaw = this.lookYaw;
@@ -640,38 +394,12 @@ export class StarflightCamera {
       }
 
       if (clampedDt > 0.0) {
-        [this.lookYaw, this.velLookYaw] = stepCriticallyDamped(
-          this.lookYaw,
-          this.velLookYaw,
-          this.targetLookYaw,
-          SPRING_OMEGA,
-          clampedDt
-        );
-        [this.lookPitch, this.velLookPitch] = stepCriticallyDamped(
-          this.lookPitch,
-          this.velLookPitch,
-          this.targetLookPitch,
-          SPRING_OMEGA,
-          clampedDt
-        );
+        [this.lookYaw, this.velLookYaw] = stepCriticallyDamped(this.lookYaw, this.velLookYaw, this.targetLookYaw, SPRING_OMEGA, clampedDt);
+        [this.lookPitch, this.velLookPitch] = stepCriticallyDamped(this.lookPitch, this.velLookPitch, this.targetLookPitch, SPRING_OMEGA, clampedDt);
         this.lookPitch = clamp(this.lookPitch, MIN_LOOK_PITCH, MAX_LOOK_PITCH);
-
-        [this.roll, this.velRoll] = stepCriticallyDamped(
-          this.roll,
-          this.velRoll,
-          this.targetRoll,
-          SPRING_OMEGA,
-          clampedDt
-        );
+        [this.roll, this.velRoll] = stepCriticallyDamped(this.roll, this.velRoll, this.targetRoll, SPRING_OMEGA, clampedDt);
         this.roll = clamp(this.roll, MIN_ROLL, MAX_ROLL);
-
-        [this.fov, this.velFov] = stepCriticallyDamped(
-          this.fov,
-          this.velFov,
-          this.targetFov,
-          SPRING_OMEGA,
-          clampedDt
-        );
+        [this.fov, this.velFov] = stepCriticallyDamped(this.fov, this.velFov, this.targetFov, SPRING_OMEGA, clampedDt);
         this.fov = clamp(this.fov, MIN_FOV, MAX_FOV);
       }
     }
@@ -680,73 +408,34 @@ export class StarflightCamera {
   }
 
   _recomputeBasis() {
-    const pose = applyLocalLook(this.lookYaw, this.lookPitch, this.roll);
-
-    this._pos[0] = 0.0;
-    this._pos[1] = 0.0;
-    this._pos[2] = 0.0;
-
-    this._right[0] = pose.right[0];
-    this._right[1] = pose.right[1];
-    this._right[2] = pose.right[2];
-
-    this._up[0] = pose.up[0];
-    this._up[1] = pose.up[1];
-    this._up[2] = pose.up[2];
-
-    this._forward[0] = pose.forward[0];
-    this._forward[1] = pose.forward[1];
-    this._forward[2] = pose.forward[2];
-
     const b = this._basis;
-    b[0] = pose.right[0];
-    b[1] = pose.right[1];
-    b[2] = pose.right[2];
-    b[3] = pose.up[0];
-    b[4] = pose.up[1];
-    b[5] = pose.up[2];
-    b[6] = pose.forward[0];
-    b[7] = pose.forward[1];
-    b[8] = pose.forward[2];
+    applyLocalLookTriadInto(b, BRIDGE_R0, BRIDGE_U0, BRIDGE_F0, this.lookYaw, this.lookPitch, this.roll);
 
     const prev = this._prevSignature;
-    if (!this._hasPrevSignature) {
-      this._moved = true;
-      this._hasPrevSignature = true;
-      prev[0] = this._right[0]; prev[1] = this._right[1]; prev[2] = this._right[2];
-      prev[3] = this._up[0]; prev[4] = this._up[1]; prev[5] = this._up[2];
-      prev[6] = this._forward[0]; prev[7] = this._forward[1]; prev[8] = this._forward[2];
+    const moved =
+      !this._hasPrevSignature ||
+      Math.abs(b[0] - prev[0]) > 1e-6 || Math.abs(b[1] - prev[1]) > 1e-6 || Math.abs(b[2] - prev[2]) > 1e-6 ||
+      Math.abs(b[3] - prev[3]) > 1e-6 || Math.abs(b[4] - prev[4]) > 1e-6 || Math.abs(b[5] - prev[5]) > 1e-6 ||
+      Math.abs(b[6] - prev[6]) > 1e-6 || Math.abs(b[7] - prev[7]) > 1e-6 || Math.abs(b[8] - prev[8]) > 1e-6 ||
+      Math.abs(this.fov - prev[9]) > 1e-6;
+    this._hasPrevSignature = true;
+    this._moved = moved;
+    if (moved) {
+      prev[0] = b[0]; prev[1] = b[1]; prev[2] = b[2];
+      prev[3] = b[3]; prev[4] = b[4]; prev[5] = b[5];
+      prev[6] = b[6]; prev[7] = b[7]; prev[8] = b[8];
       prev[9] = this.fov;
-    } else {
-      const maxDiff = Math.max(
-        Math.abs(this._right[0] - prev[0]),
-        Math.abs(this._right[1] - prev[1]),
-        Math.abs(this._right[2] - prev[2]),
-        Math.abs(this._up[0] - prev[3]),
-        Math.abs(this._up[1] - prev[4]),
-        Math.abs(this._up[2] - prev[5]),
-        Math.abs(this._forward[0] - prev[6]),
-        Math.abs(this._forward[1] - prev[7]),
-        Math.abs(this._forward[2] - prev[8]),
-        Math.abs(this.fov - prev[9])
-      );
-      this._moved = maxDiff > 1e-6;
-      if (this._moved) {
-        prev[0] = this._right[0]; prev[1] = this._right[1]; prev[2] = this._right[2];
-        prev[3] = this._up[0]; prev[4] = this._up[1]; prev[5] = this._up[2];
-        prev[6] = this._forward[0]; prev[7] = this._forward[1]; prev[8] = this._forward[2];
-        prev[9] = this.fov;
-      }
     }
   }
 
   getMatrices() {
+    const b = this._basis;
     return {
       pos: [0.0, 0.0, 0.0],
-      right: [this._right[0], this._right[1], this._right[2]],
-      up: [this._up[0], this._up[1], this._up[2]],
-      forward: [this._forward[0], this._forward[1], this._forward[2]],
-      basis: this._basis,
+      right: [b[0], b[1], b[2]],
+      up: [b[3], b[4], b[5]],
+      forward: [b[6], b[7], b[8]],
+      basis: b,
       fovY: this.fov,
       moved: this._moved,
     };
@@ -757,8 +446,7 @@ export class StarflightCamera {
   }
 
   dispose() {
-    this._rectCache?.dispose();
-    this.detachEvents();
+    this._input.dispose();
   }
 }
 

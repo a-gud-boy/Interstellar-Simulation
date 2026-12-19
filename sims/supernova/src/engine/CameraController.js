@@ -6,7 +6,6 @@
  *  - Linear distance in [0, 32] + 3D pivot in [-24, 24]: holding W/S zooms down to r = 0,
  *    passes smoothly straight through the central pulsar cavity (0, 0, 0), and exits out
  *    the far filament shell without clipping or gimbal flip.
- *  - Strictly delta-time (dt) driven springs, flights, auto-orbit, and keyboard flight.
  */
 
 import {
@@ -16,8 +15,10 @@ import {
   wrapAngleDelta,
   easeOutCubic,
   stepCriticallyDamped,
-  isEditableElement,
-  applyLocalLookTriad as applyLocalLook,
+  applyLocalLookTriad,
+  normalizeUpdateOptions,
+  packBasisToF32,
+  bindCameraInput,
   createCanvasRectCache,
 } from '../../../../shared/engine/BaseCamera.js';
 
@@ -71,23 +72,15 @@ export class SupernovaCamera {
     const yaw0 = (initialCam.lookYawDeg ?? 0.0) * DEG2RAD;
     const pitch0 = clamp((initialCam.lookPitchDeg ?? 0.0) * DEG2RAD, MIN_LOOK_PITCH, MAX_LOOK_PITCH);
 
-    this.distance = d0;
+    this.distance = this.targetDistance = d0;
     this.pivot = [...p0];
-    this.elevation = el0;
-    this.azimuth = az0;
-    this.roll = roll0;
-    this.fov = fov0;
-    this.lookYaw = yaw0;
-    this.lookPitch = pitch0;
-
-    this.targetDistance = d0;
     this.targetPivot = [...p0];
-    this.targetElevation = el0;
-    this.targetAzimuth = az0;
-    this.targetRoll = roll0;
-    this.targetFov = fov0;
-    this.targetLookYaw = yaw0;
-    this.targetLookPitch = pitch0;
+    this.elevation = this.targetElevation = el0;
+    this.azimuth = this.targetAzimuth = az0;
+    this.roll = this.targetRoll = roll0;
+    this.fov = this.targetFov = fov0;
+    this.lookYaw = this.targetLookYaw = yaw0;
+    this.lookPitch = this.targetLookPitch = pitch0;
 
     this.velDistance = 0;
     this.velPivot = [0, 0, 0];
@@ -104,24 +97,48 @@ export class SupernovaCamera {
     this._interactionCooldown = 0;
 
     this._pos = [0, 0, d0];
-    this._right = [1, 0, 0];
-    this._up = [0, 1, 0];
-    this._forward = [0, 0, -1];
     this._basis = new Float32Array(9);
     this._moved = true;
     this._hasPrevSignature = false;
     this._prevSignature = new Float64Array(13);
-
-    this._pointers = new Map();
-    this._pinchPrevDist = null;
-    this._dragMode = null;
-    this._keys = new Set();
-    this._windowBound = false;
-    this._canvasBoundTo = null;
     this._rectCache = createCanvasRectCache(() => this.canvas);
 
+    this._input = bindCameraInput(this, {
+      allowMiddleButton: true,
+      preventMiddleClick: true,
+      getDragMode: (e) =>
+        e.button === 2 ? 'roll' : e.button === 1 || e.shiftKey || this.distance < 0.35 ? 'look' : 'orbit',
+      getSingleReleaseMode: () => (this.distance < 0.35 ? 'look' : 'orbit'),
+      onPinch: (_ratio, deltaPx) => {
+        this.flyStep(-deltaPx * 0.024);
+      },
+      onPointerMove: (dx, dy, dragMode, e, rect) => {
+        const scale = 1.0 / Math.max(Math.min(rect.width, rect.height), 320);
+        if (dragMode === 'roll') {
+          this.targetRoll = clamp(this.targetRoll + dx * scale * 2.2, MIN_ROLL, MAX_ROLL);
+        } else if (dragMode === 'look' || e.shiftKey) {
+          this.targetLookYaw += dx * scale * 2.5;
+          this.targetLookPitch = clamp(
+            this.targetLookPitch - dy * scale * 2.1,
+            MIN_LOOK_PITCH,
+            MAX_LOOK_PITCH
+          );
+        } else {
+          this.targetAzimuth += dx * scale * 3.0;
+          this.targetElevation = clamp(
+            this.targetElevation + dy * scale * 2.3,
+            MIN_ELEVATION,
+            MAX_ELEVATION
+          );
+        }
+      },
+      onWheel: (delta) => {
+        this.flyStep(-delta * 0.0042 * (0.45 + 0.14 * this.targetDistance));
+      },
+    });
+
     this._recomputeBasis();
-    this._bindEvents();
+    this._input.attach(this.canvas);
   }
 
   get radius() {
@@ -143,10 +160,6 @@ export class SupernovaCamera {
     };
   }
 
-  /**
-   * Advances fly-through position smoothly along the camera's forward ray (can pass through r = 0).
-   * @param {number} stepDist Positive moves forward (W), negative moves backward (S)
-   */
   flyStep(stepDist) {
     if (!Number.isFinite(stepDist) || Math.abs(stepDist) < 1e-9) return;
     const pose = this._computePoseFrom(
@@ -159,10 +172,10 @@ export class SupernovaCamera {
       this.targetLookPitch
     );
     const fwd = pose.forward;
+    const straightAhead = Math.hypot(this.targetLookYaw, this.targetLookPitch) < 0.05;
 
     if (stepDist > 0) {
       let rem = stepDist;
-      const straightAhead = Math.hypot(this.targetLookYaw, this.targetLookPitch) < 0.05;
       if (straightAhead && this.targetDistance > 0.0) {
         const pull = Math.min(this.targetDistance, rem);
         this.targetDistance -= pull;
@@ -177,7 +190,6 @@ export class SupernovaCamera {
       }
     } else {
       const back = -stepDist;
-      const straightAhead = Math.hypot(this.targetLookYaw, this.targetLookPitch) < 0.05;
       if (straightAhead && this.targetDistance > 0.05) {
         this.targetDistance = clamp(this.targetDistance + back, MIN_DISTANCE, MAX_DISTANCE);
       } else {
@@ -202,30 +214,24 @@ export class SupernovaCamera {
       ? 0.0
       : clamp(patch.distance ?? patch.radius ?? this.distance, MIN_DISTANCE, MAX_DISTANCE);
 
-    const destEl = clamp(
-      (patch.elevationDeg ?? this.elevation * RAD2DEG) * DEG2RAD,
-      MIN_ELEVATION,
-      MAX_ELEVATION
-    );
+    const destEl = clamp((patch.elevationDeg ?? this.elevation * RAD2DEG) * DEG2RAD, MIN_ELEVATION, MAX_ELEVATION);
     const destAzRaw = (patch.azimuthDeg ?? this.azimuth * RAD2DEG) * DEG2RAD;
     const destAz = this.azimuth + wrapAngleDelta(destAzRaw - this.azimuth);
-    const destRoll = clamp(
-      (patch.rollDeg ?? this.roll * RAD2DEG) * DEG2RAD,
-      MIN_ROLL,
-      MAX_ROLL
-    );
-    const destFov = clamp(
-      (patch.fovDeg ?? this.fov * RAD2DEG) * DEG2RAD,
-      MIN_FOV,
-      MAX_FOV
-    );
+    const destRoll = clamp((patch.rollDeg ?? this.roll * RAD2DEG) * DEG2RAD, MIN_ROLL, MAX_ROLL);
+    const destFov = clamp((patch.fovDeg ?? this.fov * RAD2DEG) * DEG2RAD, MIN_FOV, MAX_FOV);
     const destYawRaw = (patch.lookYawDeg ?? this.lookYaw * RAD2DEG) * DEG2RAD;
     const destYaw = this.lookYaw + wrapAngleDelta(destYawRaw - this.lookYaw);
-    const destPitch = clamp(
-      (patch.lookPitchDeg ?? this.lookPitch * RAD2DEG) * DEG2RAD,
-      MIN_LOOK_PITCH,
-      MAX_LOOK_PITCH
-    );
+    const destPitch = clamp((patch.lookPitchDeg ?? this.lookPitch * RAD2DEG) * DEG2RAD, MIN_LOOK_PITCH, MAX_LOOK_PITCH);
+
+    this.velDistance = 0;
+    this.velPivot = [0, 0, 0];
+    this.velElevation = 0;
+    this.velAzimuth = 0;
+    this.velRoll = 0;
+    this.velFov = 0;
+    this.velLookYaw = 0;
+    this.velLookPitch = 0;
+    this._interactionCooldown = 0;
 
     if (!duration || duration <= 0) {
       this._flight = null;
@@ -238,19 +244,8 @@ export class SupernovaCamera {
       this.fov = this.targetFov = destFov;
       this.lookYaw = this.targetLookYaw = destYawRaw;
       this.lookPitch = this.targetLookPitch = destPitch;
-
-      this.velDistance = 0;
-      this.velPivot = [0, 0, 0];
-      this.velElevation = 0;
-      this.velAzimuth = 0;
-      this.velRoll = 0;
-      this.velFov = 0;
-      this.velLookYaw = 0;
-      this.velLookPitch = 0;
-
       this._autoBaseElevation = destEl;
       this._autoOrbitTime = 0;
-      this._interactionCooldown = 0;
       this._recomputeBasis();
       this._moved = true;
     } else {
@@ -274,15 +269,6 @@ export class SupernovaCamera {
         endLookYaw: destYaw,
         endLookPitch: destPitch,
       };
-      this.velDistance = 0;
-      this.velPivot = [0, 0, 0];
-      this.velElevation = 0;
-      this.velAzimuth = 0;
-      this.velRoll = 0;
-      this.velFov = 0;
-      this.velLookYaw = 0;
-      this.velLookPitch = 0;
-      this._interactionCooldown = 0;
     }
   }
 
@@ -309,223 +295,17 @@ export class SupernovaCamera {
     this._interactionCooldown = INTERACTION_COOLDOWN;
     this._autoBaseElevation = this.targetElevation;
     this._autoOrbitTime = 0;
-    if (this.onUserInteract) {
-      this.onUserInteract();
-    }
-  }
-
-  _bindEvents() {
-    this._onContextMenu = (e) => {
-      e.preventDefault();
-    };
-
-    this._onAuxClick = (e) => {
-      if (e.button === 1) {
-        e.preventDefault();
-      }
-    };
-
-    this._onPointerDown = (e) => {
-      if (e.button !== 0 && e.button !== 1 && e.button !== 2 && e.pointerType === 'mouse') {
-        return;
-      }
-      if (e.button === 1) {
-        e.preventDefault();
-      }
-      this.canvas?.setPointerCapture?.(e.pointerId);
-      this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
-
-      if (this._pointers.size === 1) {
-        if (e.button === 2) {
-          this._dragMode = 'roll';
-        } else if (e.button === 1 || e.shiftKey || this.distance < 0.35) {
-          this._dragMode = 'look';
-        } else {
-          this._dragMode = 'orbit';
-        }
-      } else if (this._pointers.size === 2) {
-        this._dragMode = 'pinch';
-        this._pinchPrevDist = this._getPinchDistance();
-      }
-      this._markUserInteraction();
-    };
-
-    this._onPointerMove = (e) => {
-      const prev = this._pointers.get(e.pointerId);
-      if (!prev) return;
-
-      const dx = e.clientX - prev.x;
-      const dy = e.clientY - prev.y;
-      prev.x = e.clientX;
-      prev.y = e.clientY;
-
-      if (this._pointers.size >= 2) {
-        const dist = this._getPinchDistance();
-        if (this._pinchPrevDist && dist > 1) {
-          const deltaPx = this._pinchPrevDist - dist;
-          this.flyStep(-deltaPx * 0.024);
-          this._markUserInteraction();
-        }
-        this._pinchPrevDist = dist;
-        return;
-      }
-
-      const rect = this._rectCache.getRect();
-      const scale = 1.0 / Math.max(Math.min(rect.width, rect.height), 320);
-
-      if (this._dragMode === 'roll') {
-        this.targetRoll = clamp(this.targetRoll + dx * scale * 2.2, MIN_ROLL, MAX_ROLL);
-      } else if (this._dragMode === 'look' || e.shiftKey) {
-        this.targetLookYaw += dx * scale * 2.5;
-        this.targetLookPitch = clamp(
-          this.targetLookPitch - dy * scale * 2.1,
-          MIN_LOOK_PITCH,
-          MAX_LOOK_PITCH
-        );
-      } else {
-        this.targetAzimuth += dx * scale * 3.0;
-        this.targetElevation = clamp(
-          this.targetElevation + dy * scale * 2.3,
-          MIN_ELEVATION,
-          MAX_ELEVATION
-        );
-      }
-      this._markUserInteraction();
-    };
-
-    this._onPointerUp = (e) => {
-      this._pointers.delete(e.pointerId);
-      try {
-        this.canvas?.releasePointerCapture?.(e.pointerId);
-      } catch {
-        // Ignore if already released
-      }
-      if (this._pointers.size === 0) {
-        this._dragMode = null;
-        this._pinchPrevDist = null;
-      } else if (this._pointers.size === 1) {
-        this._dragMode = this.distance < 0.35 ? 'look' : 'orbit';
-        this._pinchPrevDist = null;
-      }
-    };
-
-    this._onWheel = (e) => {
-      e.preventDefault();
-      const modeScale = e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? 120 : 1;
-      const delta = clamp(e.deltaY * modeScale, -240, 240);
-      const step = -delta * 0.0042 * (0.45 + 0.14 * this.targetDistance);
-      this.flyStep(step);
-      this._markUserInteraction();
-    };
-
-    this._onDblClick = (e) => {
-      e.preventDefault();
-      if (this.onResetRequest) {
-        this.onResetRequest();
-      }
-    };
-
-    this._onKeyDown = (e) => {
-      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      if (e.ctrlKey || e.metaKey || e.altKey || isEditableElement(activeEl)) return;
-      const code = e.code;
-      if (
-        code === 'KeyW' ||
-        code === 'KeyA' ||
-        code === 'KeyS' ||
-        code === 'KeyD' ||
-        code === 'KeyQ' ||
-        code === 'KeyE' ||
-        code === 'ArrowUp' ||
-        code === 'ArrowDown' ||
-        code === 'ArrowLeft' ||
-        code === 'ArrowRight'
-      ) {
-        this._keys.add(code);
-        this._markUserInteraction();
-      }
-    };
-
-    this._onKeyUp = (e) => {
-      this._keys.delete(e.code);
-    };
-
-    this._onBlur = () => {
-      this._keys.clear();
-      this._pointers.clear();
-      this._dragMode = null;
-      this._pinchPrevDist = null;
-    };
-
-    if (!this._windowBound && typeof window !== 'undefined') {
-      window.addEventListener('pointermove', this._onPointerMove);
-      window.addEventListener('pointerup', this._onPointerUp);
-      window.addEventListener('pointercancel', this._onPointerUp);
-      window.addEventListener('keydown', this._onKeyDown);
-      window.addEventListener('keyup', this._onKeyUp);
-      window.addEventListener('blur', this._onBlur);
-      this._windowBound = true;
-    }
-
-    if (this.canvas) {
-      this._bindCanvasEvents(this.canvas);
-    }
-  }
-
-  _bindCanvasEvents(targetCanvas) {
-    if (!targetCanvas || this._canvasBoundTo === targetCanvas) return;
-    targetCanvas.addEventListener('contextmenu', this._onContextMenu);
-    targetCanvas.addEventListener('auxclick', this._onAuxClick);
-    targetCanvas.addEventListener('pointerdown', this._onPointerDown);
-    targetCanvas.addEventListener('wheel', this._onWheel, { passive: false });
-    targetCanvas.addEventListener('dblclick', this._onDblClick);
-    this._canvasBoundTo = targetCanvas;
-  }
-
-  _unbindCanvasEvents(targetCanvas) {
-    if (!targetCanvas || this._canvasBoundTo !== targetCanvas) return;
-    targetCanvas.removeEventListener('contextmenu', this._onContextMenu);
-    targetCanvas.removeEventListener('auxclick', this._onAuxClick);
-    targetCanvas.removeEventListener('pointerdown', this._onPointerDown);
-    targetCanvas.removeEventListener('wheel', this._onWheel);
-    targetCanvas.removeEventListener('dblclick', this._onDblClick);
-    this._canvasBoundTo = null;
+    if (this.onUserInteract) this.onUserInteract();
   }
 
   setCanvas(newCanvas) {
-    if (this.canvas && this.canvas !== newCanvas) {
-      this._unbindCanvasEvents(this.canvas);
-    }
-    this._pointers.clear();
-    this._dragMode = null;
-    this._pinchPrevDist = null;
-    this.canvas = newCanvas || null;
-    if (this.canvas) {
-      this._bindCanvasEvents(this.canvas);
-    }
-    this._rectCache?.invalidate();
-    this._moved = true;
+    this._input.setCanvas(newCanvas);
   }
 
-  _getPinchDistance() {
-    const pts = Array.from(this._pointers.values());
-    if (pts.length < 2) return null;
-    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-  }
-
-  /**
-   * Advances critically-damped camera springs, preset flights, keyboard fly-through, and auto-orbit.
-   */
   update(dt, autoOrbitOrOpts = true) {
-    const clampedDt = clamp(Number.isFinite(dt) ? dt : 0, 0, 0.05);
-    let autoOrbit = true;
-    let paused = false;
-    if (typeof autoOrbitOrOpts === 'object' && autoOrbitOrOpts !== null) {
-      paused = Boolean(autoOrbitOrOpts.paused);
-      autoOrbit = autoOrbitOrOpts.autoOrbit !== undefined ? Boolean(autoOrbitOrOpts.autoOrbit) : true;
-    } else if (typeof autoOrbitOrOpts === 'boolean') {
-      autoOrbit = autoOrbitOrOpts;
-    }
+    const { clampedDt, autoOrbit, paused } = normalizeUpdateOptions(dt, autoOrbitOrOpts, {
+      defaultAuto: true,
+    });
 
     if (this._keys.size > 0) {
       const orbitRate = 0.85 * clampedDt;
@@ -533,30 +313,14 @@ export class SupernovaCamera {
       const rollRate = 0.75 * clampedDt;
       const flySpeed = (2.8 + 0.35 * this.distance) * clampedDt;
 
-      if (this._keys.has('KeyA') || this._keys.has('ArrowLeft')) {
-        this.targetAzimuth += orbitRate;
-      }
-      if (this._keys.has('KeyD') || this._keys.has('ArrowRight')) {
-        this.targetAzimuth -= orbitRate;
-      }
-      if (this._keys.has('ArrowUp')) {
-        this.targetElevation = clamp(this.targetElevation + elevRate, MIN_ELEVATION, MAX_ELEVATION);
-      }
-      if (this._keys.has('ArrowDown')) {
-        this.targetElevation = clamp(this.targetElevation - elevRate, MIN_ELEVATION, MAX_ELEVATION);
-      }
-      if (this._keys.has('KeyW')) {
-        this.flyStep(flySpeed);
-      }
-      if (this._keys.has('KeyS')) {
-        this.flyStep(-flySpeed);
-      }
-      if (this._keys.has('KeyQ')) {
-        this.targetRoll = clamp(this.targetRoll - rollRate, MIN_ROLL, MAX_ROLL);
-      }
-      if (this._keys.has('KeyE')) {
-        this.targetRoll = clamp(this.targetRoll + rollRate, MIN_ROLL, MAX_ROLL);
-      }
+      if (this._keys.has('KeyA') || this._keys.has('ArrowLeft')) this.targetAzimuth += orbitRate;
+      if (this._keys.has('KeyD') || this._keys.has('ArrowRight')) this.targetAzimuth -= orbitRate;
+      if (this._keys.has('ArrowUp')) this.targetElevation = clamp(this.targetElevation + elevRate, MIN_ELEVATION, MAX_ELEVATION);
+      if (this._keys.has('ArrowDown')) this.targetElevation = clamp(this.targetElevation - elevRate, MIN_ELEVATION, MAX_ELEVATION);
+      if (this._keys.has('KeyW')) this.flyStep(flySpeed);
+      if (this._keys.has('KeyS')) this.flyStep(-flySpeed);
+      if (this._keys.has('KeyQ')) this.targetRoll = clamp(this.targetRoll - rollRate, MIN_ROLL, MAX_ROLL);
+      if (this._keys.has('KeyE')) this.targetRoll = clamp(this.targetRoll + rollRate, MIN_ROLL, MAX_ROLL);
 
       this._interactionCooldown = INTERACTION_COOLDOWN;
       this._autoBaseElevation = this.targetElevation;
@@ -568,27 +332,19 @@ export class SupernovaCamera {
       const t = clamp(f.elapsed / f.duration, 0, 1);
       const e = easeOutCubic(t);
 
-      this.distance = f.startDistance + (f.endDistance - f.startDistance) * e;
+      this.distance = this.targetDistance = f.startDistance + (f.endDistance - f.startDistance) * e;
       this.pivot = [
         f.startPivot[0] + (f.endPivot[0] - f.startPivot[0]) * e,
         f.startPivot[1] + (f.endPivot[1] - f.startPivot[1]) * e,
         f.startPivot[2] + (f.endPivot[2] - f.startPivot[2]) * e,
       ];
-      this.elevation = f.startElevation + (f.endElevation - f.startElevation) * e;
-      this.azimuth = f.startAzimuth + (f.endAzimuth - f.startAzimuth) * e;
-      this.roll = f.startRoll + (f.endRoll - f.startRoll) * e;
-      this.fov = f.startFov + (f.endFov - f.startFov) * e;
-      this.lookYaw = f.startLookYaw + (f.endLookYaw - f.startLookYaw) * e;
-      this.lookPitch = f.startLookPitch + (f.endLookPitch - f.startLookPitch) * e;
-
-      this.targetDistance = this.distance;
       this.targetPivot = [...this.pivot];
-      this.targetElevation = this.elevation;
-      this.targetAzimuth = this.azimuth;
-      this.targetRoll = this.roll;
-      this.targetFov = this.fov;
-      this.targetLookYaw = this.lookYaw;
-      this.targetLookPitch = this.lookPitch;
+      this.elevation = this.targetElevation = f.startElevation + (f.endElevation - f.startElevation) * e;
+      this.azimuth = this.targetAzimuth = f.startAzimuth + (f.endAzimuth - f.startAzimuth) * e;
+      this.roll = this.targetRoll = f.startRoll + (f.endRoll - f.startRoll) * e;
+      this.fov = this.targetFov = f.startFov + (f.endFov - f.startFov) * e;
+      this.lookYaw = this.targetLookYaw = f.startLookYaw + (f.endLookYaw - f.startLookYaw) * e;
+      this.lookPitch = this.targetLookPitch = f.startLookPitch + (f.endLookPitch - f.startLookPitch) * e;
 
       if (t >= 1) {
         this._autoBaseElevation = this.elevation;
@@ -606,72 +362,23 @@ export class SupernovaCamera {
         const ramp = clamp(this._autoOrbitTime / 1.5, 0, 1);
         this.targetAzimuth += AUTO_ORBIT_SPEED * ramp * clampedDt;
         this.targetElevation = clamp(
-          this._autoBaseElevation +
-            Math.sin(this._autoOrbitTime * AUTO_BREATH_FREQ) * AUTO_BREATH_AMP * ramp,
+          this._autoBaseElevation + Math.sin(this._autoOrbitTime * AUTO_BREATH_FREQ) * AUTO_BREATH_AMP * ramp,
           MIN_ELEVATION,
           MAX_ELEVATION
         );
       }
 
       if (clampedDt > 0) {
-        [this.distance, this.velDistance] = stepCriticallyDamped(
-          this.distance,
-          this.velDistance,
-          this.targetDistance,
-          SPRING_OMEGA,
-          clampedDt
-        );
+        [this.distance, this.velDistance] = stepCriticallyDamped(this.distance, this.velDistance, this.targetDistance, SPRING_OMEGA, clampedDt);
         for (let i = 0; i < 3; i++) {
-          [this.pivot[i], this.velPivot[i]] = stepCriticallyDamped(
-            this.pivot[i],
-            this.velPivot[i],
-            this.targetPivot[i],
-            SPRING_OMEGA,
-            clampedDt
-          );
+          [this.pivot[i], this.velPivot[i]] = stepCriticallyDamped(this.pivot[i], this.velPivot[i], this.targetPivot[i], SPRING_OMEGA, clampedDt);
         }
-        [this.elevation, this.velElevation] = stepCriticallyDamped(
-          this.elevation,
-          this.velElevation,
-          this.targetElevation,
-          SPRING_OMEGA,
-          clampedDt
-        );
-        [this.azimuth, this.velAzimuth] = stepCriticallyDamped(
-          this.azimuth,
-          this.velAzimuth,
-          this.targetAzimuth,
-          SPRING_OMEGA,
-          clampedDt
-        );
-        [this.roll, this.velRoll] = stepCriticallyDamped(
-          this.roll,
-          this.velRoll,
-          this.targetRoll,
-          SPRING_OMEGA,
-          clampedDt
-        );
-        [this.fov, this.velFov] = stepCriticallyDamped(
-          this.fov,
-          this.velFov,
-          this.targetFov,
-          SPRING_OMEGA,
-          clampedDt
-        );
-        [this.lookYaw, this.velLookYaw] = stepCriticallyDamped(
-          this.lookYaw,
-          this.velLookYaw,
-          this.targetLookYaw,
-          SPRING_OMEGA,
-          clampedDt
-        );
-        [this.lookPitch, this.velLookPitch] = stepCriticallyDamped(
-          this.lookPitch,
-          this.velLookPitch,
-          this.targetLookPitch,
-          SPRING_OMEGA,
-          clampedDt
-        );
+        [this.elevation, this.velElevation] = stepCriticallyDamped(this.elevation, this.velElevation, this.targetElevation, SPRING_OMEGA, clampedDt);
+        [this.azimuth, this.velAzimuth] = stepCriticallyDamped(this.azimuth, this.velAzimuth, this.targetAzimuth, SPRING_OMEGA, clampedDt);
+        [this.roll, this.velRoll] = stepCriticallyDamped(this.roll, this.velRoll, this.targetRoll, SPRING_OMEGA, clampedDt);
+        [this.fov, this.velFov] = stepCriticallyDamped(this.fov, this.velFov, this.targetFov, SPRING_OMEGA, clampedDt);
+        [this.lookYaw, this.velLookYaw] = stepCriticallyDamped(this.lookYaw, this.velLookYaw, this.targetLookYaw, SPRING_OMEGA, clampedDt);
+        [this.lookPitch, this.velLookPitch] = stepCriticallyDamped(this.lookPitch, this.velLookPitch, this.targetLookPitch, SPRING_OMEGA, clampedDt);
       }
     }
 
@@ -683,123 +390,54 @@ export class SupernovaCamera {
     const sinEl = Math.sin(elevation);
     const cosAz = Math.cos(azimuth);
     const sinAz = Math.sin(azimuth);
-
-    // Pole-free, division-free right-handed orbital basis (cross(r0, f0) === u0)
     const f0 = [cosEl * sinAz, -sinEl, -cosEl * cosAz];
     const r0 = [cosAz, 0.0, sinAz];
     const u0 = [sinEl * sinAz, cosEl, -sinEl * cosAz];
-
-    const pos = [
-      pivot[0] - f0[0] * distance,
-      pivot[1] - f0[1] * distance,
-      pivot[2] - f0[2] * distance,
-    ];
-
-    const basis = applyLocalLook(r0, u0, f0, lookYaw, lookPitch, roll);
-    return { pos, ...basis };
+    const pos = [pivot[0] - f0[0] * distance, pivot[1] - f0[1] * distance, pivot[2] - f0[2] * distance];
+    return { pos, ...applyLocalLookTriad(r0, u0, f0, lookYaw, lookPitch, roll) };
   }
 
   _recomputeBasis() {
     const pose = this._computePoseFrom(
-      this.distance,
-      this.pivot,
-      this.azimuth,
-      this.elevation,
-      this.roll,
-      this.lookYaw,
-      this.lookPitch
+      this.distance, this.pivot, this.azimuth, this.elevation, this.roll, this.lookYaw, this.lookPitch
     );
-
-    this._pos[0] = pose.pos[0];
-    this._pos[1] = pose.pos[1];
-    this._pos[2] = pose.pos[2];
-
-    this._right[0] = pose.right[0];
-    this._right[1] = pose.right[1];
-    this._right[2] = pose.right[2];
-
-    this._up[0] = pose.up[0];
-    this._up[1] = pose.up[1];
-    this._up[2] = pose.up[2];
-
-    this._forward[0] = pose.forward[0];
-    this._forward[1] = pose.forward[1];
-    this._forward[2] = pose.forward[2];
-
-    const b = this._basis;
-    b[0] = pose.right[0];
-    b[1] = pose.right[1];
-    b[2] = pose.right[2];
-    b[3] = pose.up[0];
-    b[4] = pose.up[1];
-    b[5] = pose.up[2];
-    b[6] = pose.forward[0];
-    b[7] = pose.forward[1];
-    b[8] = pose.forward[2];
+    const p = this._pos;
+    p[0] = pose.pos[0]; p[1] = pose.pos[1]; p[2] = pose.pos[2];
+    const b = packBasisToF32(this._basis, pose.right, pose.up, pose.forward);
 
     const prev = this._prevSignature;
-    if (!this._hasPrevSignature) {
-      this._moved = true;
-      this._hasPrevSignature = true;
-      prev[0] = this._pos[0]; prev[1] = this._pos[1]; prev[2] = this._pos[2];
-      prev[3] = this._right[0]; prev[4] = this._right[1]; prev[5] = this._right[2];
-      prev[6] = this._up[0]; prev[7] = this._up[1]; prev[8] = this._up[2];
-      prev[9] = this._forward[0]; prev[10] = this._forward[1]; prev[11] = this._forward[2];
+    const moved =
+      !this._hasPrevSignature ||
+      Math.abs(p[0] - prev[0]) > 1e-6 || Math.abs(p[1] - prev[1]) > 1e-6 || Math.abs(p[2] - prev[2]) > 1e-6 ||
+      Math.abs(b[0] - prev[3]) > 1e-6 || Math.abs(b[1] - prev[4]) > 1e-6 || Math.abs(b[2] - prev[5]) > 1e-6 ||
+      Math.abs(b[3] - prev[6]) > 1e-6 || Math.abs(b[4] - prev[7]) > 1e-6 || Math.abs(b[5] - prev[8]) > 1e-6 ||
+      Math.abs(b[6] - prev[9]) > 1e-6 || Math.abs(b[7] - prev[10]) > 1e-6 || Math.abs(b[8] - prev[11]) > 1e-6 ||
+      Math.abs(this.fov - prev[12]) > 1e-6;
+    this._hasPrevSignature = true;
+    this._moved = moved;
+    if (moved) {
+      prev[0] = p[0]; prev[1] = p[1]; prev[2] = p[2];
+      prev[3] = b[0]; prev[4] = b[1]; prev[5] = b[2];
+      prev[6] = b[3]; prev[7] = b[4]; prev[8] = b[5];
+      prev[9] = b[6]; prev[10] = b[7]; prev[11] = b[8];
       prev[12] = this.fov;
-    } else {
-      const maxDiff = Math.max(
-        Math.abs(this._pos[0] - prev[0]),
-        Math.abs(this._pos[1] - prev[1]),
-        Math.abs(this._pos[2] - prev[2]),
-        Math.abs(this._right[0] - prev[3]),
-        Math.abs(this._right[1] - prev[4]),
-        Math.abs(this._right[2] - prev[5]),
-        Math.abs(this._up[0] - prev[6]),
-        Math.abs(this._up[1] - prev[7]),
-        Math.abs(this._up[2] - prev[8]),
-        Math.abs(this._forward[0] - prev[9]),
-        Math.abs(this._forward[1] - prev[10]),
-        Math.abs(this._forward[2] - prev[11]),
-        Math.abs(this.fov - prev[12])
-      );
-      this._moved = maxDiff > 1e-6;
-      if (this._moved) {
-        prev[0] = this._pos[0]; prev[1] = this._pos[1]; prev[2] = this._pos[2];
-        prev[3] = this._right[0]; prev[4] = this._right[1]; prev[5] = this._right[2];
-        prev[6] = this._up[0]; prev[7] = this._up[1]; prev[8] = this._up[2];
-        prev[9] = this._forward[0]; prev[10] = this._forward[1]; prev[11] = this._forward[2];
-        prev[12] = this.fov;
-      }
     }
   }
 
   getCameraMatrices() {
+    const b = this._basis;
     return {
       pos: [this._pos[0], this._pos[1], this._pos[2]],
-      right: [this._right[0], this._right[1], this._right[2]],
-      up: [this._up[0], this._up[1], this._up[2]],
-      forward: [this._forward[0], this._forward[1], this._forward[2]],
-      basis: this._basis,
+      right: [b[0], b[1], b[2]],
+      up: [b[3], b[4], b[5]],
+      forward: [b[6], b[7], b[8]],
+      basis: b,
       fovY: this.fov,
       moved: this._moved,
     };
   }
 
   dispose() {
-    this._rectCache?.dispose();
-    if (this.canvas) {
-      this._unbindCanvasEvents(this.canvas);
-    }
-    if (this._windowBound && typeof window !== 'undefined') {
-      window.removeEventListener('pointermove', this._onPointerMove);
-      window.removeEventListener('pointerup', this._onPointerUp);
-      window.removeEventListener('pointercancel', this._onPointerUp);
-      window.removeEventListener('keydown', this._onKeyDown);
-      window.removeEventListener('keyup', this._onKeyUp);
-      window.removeEventListener('blur', this._onBlur);
-      this._windowBound = false;
-    }
+    this._input.dispose();
   }
 }
-
-export { SupernovaCamera as CameraController };
