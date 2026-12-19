@@ -3343,16 +3343,17 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
+    const SLICE_DEPTH: u32 = 3;
     let row_bytes = GX * 8;
     let padded = row_bytes.div_ceil(256) * 256;
     let slice_stage = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tde-vox-stage"),
-        size: (padded * GY) as u64,
+        size: (padded * GY * SLICE_DEPTH) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     enc.copy_buffer_to_buffer(&p_buf, 0, &p_stage, 0, 128 * 48);
-    // Copy midplane Z = GZ / 2 (y in 0..GY, x in 0..GX)
+    // Copy 3-slice midplane band around Z = GZ / 2 (1-tap voxel deposit has no 2x2x2 scatter bleed)
     enc.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &dt_tex,
@@ -3360,7 +3361,7 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
             origin: wgpu::Origin3d {
                 x: 0,
                 y: 0,
-                z: GZ / 2,
+                z: GZ / 2 - 1,
             },
             aspect: wgpu::TextureAspect::All,
         },
@@ -3375,7 +3376,7 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
         wgpu::Extent3d {
             width: GX,
             height: GY,
-            depth_or_array_layers: 1,
+            depth_or_array_layers: SLICE_DEPTH,
         },
     );
     queue.submit([enc.finish()]);
@@ -3405,20 +3406,22 @@ fn validate_tde_kerr_particles_and_voxel_splat() {
     let mut shock_vox = 0usize;
     {
         let vv = s_v.get_mapped_range().expect("map vox slice");
-        for y in 0..GY as usize {
-            let start = y * padded as usize;
-            let words: &[u16] = bytemuck::cast_slice(&vv[start..start + row_bytes as usize]);
-            for c in words.as_chunks::<4>().0 {
-                let d = f16_to_f32(c[0]);
-                let t = f16_to_f32(c[1]);
-                let sh = f16_to_f32(c[2]);
-                let tf = f16_to_f32(c[3]);
-                assert!(d.is_finite() && t.is_finite() && sh.is_finite() && tf.is_finite());
-                if d > 0.01 {
-                    populated_vox += 1;
-                }
-                if sh > 0.02 {
-                    shock_vox += 1;
+        for z in 0..SLICE_DEPTH as usize {
+            for y in 0..GY as usize {
+                let start = (z * GY as usize + y) * padded as usize;
+                let words: &[u16] = bytemuck::cast_slice(&vv[start..start + row_bytes as usize]);
+                for c in words.as_chunks::<4>().0 {
+                    let d = f16_to_f32(c[0]);
+                    let t = f16_to_f32(c[1]);
+                    let sh = f16_to_f32(c[2]);
+                    let tf = f16_to_f32(c[3]);
+                    assert!(d.is_finite() && t.is_finite() && sh.is_finite() && tf.is_finite());
+                    if d > 0.01 {
+                        populated_vox += 1;
+                    }
+                    if sh > 0.02 {
+                        shock_vox += 1;
+                    }
                 }
             }
         }

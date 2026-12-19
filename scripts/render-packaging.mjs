@@ -164,7 +164,7 @@ function renderHomebrewCask(version, releaseTag, dmgSha256 = null) {
   binary "#{appdir}/Interstellar.app/Contents/MacOS/interstellar-desktop"
 
   zap trash: [
-    "~/Library/Application Support/interstellar-desktop",
+    "~/Library/Application Support/InterstellarObservatory",
     "~/Library/Preferences/io.github.agudboy.interstellar-desktop.plist",
   ]
 end
