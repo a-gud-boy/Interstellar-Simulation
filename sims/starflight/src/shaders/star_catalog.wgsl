@@ -78,17 +78,8 @@ fn evalPlanckBeam(tBase: f32, dBeam: f32, beamingGain: f32) -> f32 {
   return pow(max(baseRatio, 1e-5), clamp(beamingGain, 0.0, 2.0));
 }
 
-// Convert ICRS (J2000 equatorial) parsecs -> sky equirectangular orientation:
-//   gx = cos(b) cos(l), gy = cos(b) sin(l), gz = sin(b)
-//   starflight sky frame has +X at (l=0,b=0), +Y at North Galactic Pole (b=+90), +Z at l=-90.
-fn icrsToSkyFrame(pIcrs: vec3f) -> vec3f {
-  let gx = -0.0548755604 * pIcrs.x - 0.8734370902 * pIcrs.y - 0.4838350155 * pIcrs.z;
-  let gy =  0.4941094279 * pIcrs.x - 0.4448296300 * pIcrs.y + 0.7469822445 * pIcrs.z;
-  let gz = -0.8676661490 * pIcrs.x - 0.1980763734 * pIcrs.y + 0.4559837762 * pIcrs.z;
-  return vec3f(gx, gz, -gy);
-}
-
 // Exact inverse of rotateSkyDir(rdRest, skyRot) in starflight.wgsl
+// Note: star.pos_pc is pre-baked in starflight sky frame (+X at l=0,b=0; +Y at NGP; +Z at l=-90) in star_catalog.bin.
 fn invRotateSkyPos(pSky: vec3f, rot: vec2f) -> vec3f {
   let cp = cos(rot.y);
   let sp = sin(rot.y);
@@ -146,11 +137,17 @@ fn cs_transform_cull(
     let beamingGain = max(u.extraParams.x, 0.0);
     let shipPosPc = u.extraParams.w;
 
-    // Transform ICRS position into ship's rest frame and apply true 3D stellar parallax offset
-    let skyPos = icrsToSkyFrame(star.pos_pc);
-    let restPos = invRotateSkyPos(skyPos, skyRot);
+    // Pre-baked sky-frame position -> ship rest frame + smooth symmetric toroidal 3D parallax wrap
+    // Commensurate wrap tiers (600 / 3000 / 12000 pc, LCM = 12000 pc) preserve exact positions at
+    // shipPosPc = 0 while eliminating global modulo jumps and boundary popping during long flights.
+    let restPos = invRotateSkyPos(star.pos_pc, skyRot);
     let s = select(-1.0, 1.0, flightDir >= 0.0);
-    let relPos = restPos - vec3f(0.0, 0.0, shipPosPc * s);
+    let absRestZ = abs(restPos.z);
+    let wrapSpan = select(select(12000.0, 3000.0, absRestZ < 1200.0), 600.0, absRestZ < 240.0);
+    let halfWrap = 0.5 * wrapSpan;
+    var relPos = restPos - vec3f(0.0, 0.0, shipPosPc * s);
+    relPos.z -= round(relPos.z / wrapSpan) * wrapSpan;
+    let wrapFade = smoothstep(halfWrap, halfWrap * 0.85, abs(relPos.z));
     let distPc = max(length(relPos), 0.05);
     let rdRest = relPos / distPc;
 
@@ -183,7 +180,7 @@ fn cs_transform_cull(
 
     // Camera frustum projection & culling (ship frame)
     let zCam = dot(rdShip, u.camFwd_oneMinusBeta.xyz);
-    if (zCam > 0.05) {
+    if (zCam > 0.05 && wrapFade > 1e-4) {
       let ndcX = dot(rdShip, u.camRight_beta.xyz) / (zCam * aspect * tanHalfFov);
       let ndcY = dot(rdShip, u.camUp_gamma.xyz) / (zCam * tanHalfFov);
       if (abs(ndcX) <= 1.06 && abs(ndcY) <= 1.06) {
@@ -255,7 +252,7 @@ fn cs_transform_cull(
 
         if (maySurvive) {
           let effFlux = exp(-0.921034 * (effRelMag - 1.5)) * 0.68;
-          let totalLum = effFlux * skyGain * bandpassGain * beamFactor * wienCut;
+          let totalLum = effFlux * skyGain * bandpassGain * beamFactor * wienCut * wrapFade;
           if (totalLum >= 0.0025) {
             var col = sampleBlackbody(tObs);
             if (tObs < 820.0) {

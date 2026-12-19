@@ -298,6 +298,11 @@ console.log('\n=== 6. WGSL 320-Byte Uniform Block & Uniformity Check ===');
       !forbiddenGlsl.test(splatRaw),
     'tde_particles.wgsl + tde_splat.wgsl + @group(1) 3D voxel sampling synced cleanly with zero GLSL-isms'
   );
+  const rendererSrc = fs.readFileSync(path.join(ROOT, 'src/engine/Renderer.js'), 'utf8');
+  assert(
+    partRaw.includes('u.flags_pad.x') && rendererSrc.includes('f[20] = tel.precessRadVis'),
+    'tde_particles.wgsl and Renderer.js share physical tel.precessRadVis in TdeParticleUniforms.flags_pad.x'
+  );
 }
 
 console.log(`\nSUMMARY: ${passed} passed, ${failed} failed`);

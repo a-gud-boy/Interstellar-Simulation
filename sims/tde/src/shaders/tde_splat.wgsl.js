@@ -7,7 +7,7 @@ struct TdeParticleUniforms {
   core_pos_rad    : vec4f, // (coreWorldPos.xyz, coreRadiusVis)
   shock_pos_temp  : vec4f, // (shockWorldPos.xyz, diskTemp)
   vol_bounds_n    : vec4f, // (volHalfXZ, volHalfY, f32(particleCount), beta)
-  flags_pad       : vec4f, // (swallowedDirect, streamDensity, shockIntensity, simTime)
+  flags_pad       : vec4f, // (precessRadVis, streamDensity, shockIntensity, simTime)
 };
 
 struct TdeParticle {

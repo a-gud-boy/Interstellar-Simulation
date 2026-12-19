@@ -355,7 +355,7 @@ export class Renderer extends BaseWebGPURenderer {
     f[18] = TDE_PARTICLE_COUNT;
     f[19] = tel.beta;
 
-    f[20] = tel.swallowedDirect ? 1.0 : 0.0;
+    f[20] = tel.precessRadVis;
     f[21] = Number.isFinite(Number(state?.streamDensity)) ? Number(state.streamDensity) : 1.35;
     f[22] = Number.isFinite(Number(state?.shockIntensity)) ? Number(state.shockIntensity) : 1.45;
     f[23] = simTime;

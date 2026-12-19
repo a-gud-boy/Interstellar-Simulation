@@ -7,11 +7,13 @@ pub use presets::*;
 use bytemuck::{Pod, Zeroable};
 
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{SharedGpuAssets, TdePipelines};
 use crate::sims::blackhole::format_thousands;
 use crate::sims::{
     ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation, SpecialActionUi,
-    StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped, wrap_angle_delta,
+    StepOutcome, TelemetryCell, control_keys, ease_out_cubic, step_critically_damped,
+    wrap_angle_delta,
 };
 
 #[repr(C)]
@@ -646,7 +648,7 @@ impl TdeSim {
             sim.tde_phase as f64,
             sim.spin as f64,
         );
-        sim.dispatch_particles_and_splat(assets, &mut init_enc, 0.016, &tel);
+        sim.dispatch_particles_and_splat(assets, &mut init_enc, 0.016, &tel, None);
         assets.queue.submit([init_enc.finish()]);
         sim
     }
@@ -678,7 +680,7 @@ impl TdeSim {
             ],
             vol_bounds_n: [34.0, 10.0, TDE_PARTICLE_COUNT as f32, self.beta],
             flags_pad: [
-                if tel.swallowed_direct { 1.0 } else { 0.0 },
+                tel.precess_rad_vis as f32,
                 self.stream_density,
                 self.shock_intensity,
                 self.sim_time,
@@ -689,22 +691,30 @@ impl TdeSim {
             .write_buffer(&self.particle_ubo, 0, bytemuck::bytes_of(&ubo));
     }
 
-    fn encode_splat_sequence(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_splat_sequence(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mut profiler: Option<&mut GpuPassProfiler>,
+    ) {
         let wg_part = TDE_PARTICLE_COUNT.div_ceil(128);
         encoder.clear_buffer(&self.splat_accum_buf, 0, None);
         {
+            let ts = profiler
+                .as_deref_mut()
+                .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("tde-splat-deposit"),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             pass.set_pipeline(&self.pipes.splat_deposit_pipeline);
             pass.set_bind_group(0, &self.splat_deposit_bg, &[]);
             pass.dispatch_workgroups(wg_part, 1, 1);
         }
         {
+            let ts = profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("tde-splat-resolve"),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             pass.set_pipeline(&self.pipes.splat_resolve_pipeline);
             pass.set_bind_group(0, &self.splat_resolve_bg, &[]);
@@ -718,6 +728,7 @@ impl TdeSim {
         encoder: &mut wgpu::CommandEncoder,
         dt_sec: f32,
         tel: &TdeTelemetry,
+        mut profiler: Option<&mut GpuPassProfiler>,
     ) {
         let mut need_reset = self.particles_reset || self.last_particle_sig.is_none();
         if let Some(prev) = self.last_particle_sig {
@@ -741,19 +752,25 @@ impl TdeSim {
         if need_reset {
             self.write_particle_uniforms(assets, 0.055, tel);
             {
+                let ts = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut init_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("tde-particles-init"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 init_pass.set_pipeline(&self.pipes.particles_init_pipeline);
                 init_pass.set_bind_group(0, &self.particles_bg, &[]);
                 init_pass.dispatch_workgroups(wg_part, 1, 1);
             }
-            self.encode_splat_sequence(encoder);
+            self.encode_splat_sequence(encoder, profiler.as_deref_mut());
             {
+                let ts = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("tde-particles-warmup"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
                 step_pass.set_bind_group(0, &self.particles_bg, &[]);
@@ -761,7 +778,7 @@ impl TdeSim {
                     step_pass.dispatch_workgroups(wg_part, 1, 1);
                 }
             }
-            self.encode_splat_sequence(encoder);
+            self.encode_splat_sequence(encoder, profiler);
             self.particles_reset = false;
             self.last_particle_sig = Some([
                 self.spin,
@@ -778,16 +795,19 @@ impl TdeSim {
             let dt_sub = dt_sec.clamp(0.004, 0.033) * 0.45 * 0.5;
             self.write_particle_uniforms(assets, dt_sub, tel);
             {
+                let ts = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut step_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("tde-particles-step"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 step_pass.set_pipeline(&self.pipes.particles_step_pipeline);
                 step_pass.set_bind_group(0, &self.particles_bg, &[]);
                 step_pass.dispatch_workgroups(wg_part, 1, 1);
                 step_pass.dispatch_workgroups(wg_part, 1, 1);
             }
-            self.encode_splat_sequence(encoder);
+            self.encode_splat_sequence(encoder, profiler);
         }
     }
 
@@ -1052,10 +1072,10 @@ impl Simulation for TdeSim {
             "diskTemp" => self.disk_temp,
             "jetIntensity" => self.jet_intensity,
             "flowSpeed" => self.flow_speed,
-            "exposure" => self.exposure,
-            "bloomIntensity" => self.bloom_intensity,
-            "anamorphicIntensity" => self.anamorphic_intensity,
-            "skyIntensity" => self.sky_intensity,
+            control_keys::EXPOSURE => self.exposure,
+            control_keys::BLOOM_INTENSITY => self.bloom_intensity,
+            control_keys::ANAMORPHIC_INTENSITY => self.anamorphic_intensity,
+            control_keys::SKY_INTENSITY => self.sky_intensity,
             _ => 0.0,
         }
     }
@@ -1077,19 +1097,19 @@ impl Simulation for TdeSim {
             "diskTemp" => self.disk_temp = val.clamp(4000.0, 24000.0),
             "jetIntensity" => self.jet_intensity = val.clamp(0.0, 1.8),
             "flowSpeed" => self.flow_speed = val.clamp(0.0, 2.5),
-            "exposure" => {
+            control_keys::EXPOSURE => {
                 self.exposure = val;
                 reset_primary = false;
             }
-            "bloomIntensity" => {
+            control_keys::BLOOM_INTENSITY => {
                 self.bloom_intensity = val;
                 reset_primary = false;
             }
-            "anamorphicIntensity" => {
+            control_keys::ANAMORPHIC_INTENSITY => {
                 self.anamorphic_intensity = val;
                 reset_primary = false;
             }
-            "skyIntensity" => self.sky_intensity = val,
+            control_keys::SKY_INTENSITY => self.sky_intensity = val,
             _ => {}
         }
         if reset_primary {
@@ -1100,18 +1120,20 @@ impl Simulation for TdeSim {
 
     fn get_i32(&self, key: &str) -> i32 {
         match key {
-            "skyMode" => self.sky_mode,
-            "quality" => self.quality,
-            "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
+            control_keys::SKY_MODE => self.sky_mode,
+            control_keys::QUALITY => self.quality,
+            control_keys::RESOLUTION_SCALE => (self.resolution_scale * 100.0).round() as i32,
             _ => 0,
         }
     }
 
     fn set_i32(&mut self, key: &str, val: i32) -> bool {
         match key {
-            "skyMode" => self.sky_mode = val,
-            "quality" => self.quality = val,
-            "resolutionScale" => self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0),
+            control_keys::SKY_MODE => self.sky_mode = val,
+            control_keys::QUALITY => self.quality = val,
+            control_keys::RESOLUTION_SCALE => {
+                self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0)
+            }
             _ => {}
         }
         true
@@ -1133,10 +1155,10 @@ impl Simulation for TdeSim {
             "diskTemp" => format!("{} K", format_thousands(self.disk_temp.round() as i32)),
             "jetIntensity" => format!("{:.2}", self.jet_intensity),
             "flowSpeed" => format!("{:.2}×", self.flow_speed),
-            "exposure" => format!("{:.2}", self.exposure),
-            "bloomIntensity" => format!("{:.2}", self.bloom_intensity),
-            "anamorphicIntensity" => format!("{:.2}", self.anamorphic_intensity),
-            "skyIntensity" => format!("{:.2}", self.sky_intensity),
+            control_keys::EXPOSURE => format!("{:.2}", self.exposure),
+            control_keys::BLOOM_INTENSITY => format!("{:.2}", self.bloom_intensity),
+            control_keys::ANAMORPHIC_INTENSITY => format!("{:.2}", self.anamorphic_intensity),
+            control_keys::SKY_INTENSITY => format!("{:.2}", self.sky_intensity),
             _ => String::new(),
         }
     }
@@ -1281,6 +1303,33 @@ impl Simulation for TdeSim {
         true
     }
 
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        dt: f32,
+        _hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            dt,
+            profiler,
+            None,
+        );
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1294,6 +1343,36 @@ impl Simulation for TdeSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            dt,
+            None,
+            timestamp_writes,
+        );
+    }
+}
+
+impl TdeSim {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_inner(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        dt: f32,
+        mut profiler: Option<&mut GpuPassProfiler>,
+        fallback_render_ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let tel = compute_tde_telemetry(
             self.bh_mass_m6 as f64,
             self.star_mass_solar as f64,
@@ -1301,11 +1380,14 @@ impl Simulation for TdeSim {
             self.tde_phase as f64,
             self.spin as f64,
         );
-        self.dispatch_particles_and_splat(assets, encoder, dt, &tel);
+        self.dispatch_particles_and_splat(assets, encoder, dt, &tel, profiler.as_deref_mut());
         let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter, &tel);
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
+        let render_ts = profiler
+            .and_then(|p| p.timestamp_writes_for(PassCategory::Raymarch))
+            .or(fallback_render_ts);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tde-raytrace"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1318,7 +1400,7 @@ impl Simulation for TdeSim {
                 depth_slice: None,
             })],
             depth_stencil_attachment: None,
-            timestamp_writes,
+            timestamp_writes: render_ts,
             occlusion_query_set: None,
             multiview_mask: None,
         });

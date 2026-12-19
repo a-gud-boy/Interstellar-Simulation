@@ -205,7 +205,8 @@ fn evalGwKick(pos: vec3f, dir: vec3f, gwc: GwConsts) -> vec4f {
   let c = cos(twoPhiRet);
   let s = sin(twoPhiRet);
 
-  let vPerp = dir - dot(dir, nHat) * nHat;
+  let vn = dot(dir, nHat);
+  let vPerp = dir - vn * nHat;
   let vp2 = dot(vPerp, vPerp);
   let qv = vPerp.x * vPerp.x - vPerp.z * vPerp.z;
   let uv = 2.0 * vPerp.x * vPerp.z;
@@ -218,7 +219,13 @@ fn evalGwKick(pos: vec3f, dir: vec3f, gwc: GwConsts) -> vec4f {
   let dSdPhi = s * C1 + c * C2;
 
   let radialCoeff = 0.5 * (gwc.twoGwOmega * A * dSdPhi + dAdR * S);
-  let aGw = radialCoeff * (nHat - dot(nHat, dir) * dir);
+  let hv = vec3f(c * vPerp.x - s * vPerp.z, 0.0, -s * vPerp.x - c * vPerp.z);
+  let hn = vec3f(c * nHat.x - s * nHat.z, 0.0, -s * nHat.x - c * nHat.z);
+  let sn = c * qn - s * un;
+  let gn = -(2.0 * dot(hv, nHat) + vn * sn) * dir - (2.0 * vn) * hv + vp2 * hn;
+  let gradPerp = (0.5 * A * invR) * (gn - dot(gn, nHat) * nHat);
+  let gradGw = radialCoeff * nHat + gradPerp;
+  let aGw = gradGw - dot(gradGw, dir) * dir;
   let iswTerm = 0.9 * gwc.twoGwOmega * A * (-dSdPhi);
   return vec4f(aGw, iswTerm);
 }
@@ -310,6 +317,7 @@ fn sampleDiskNoise(posRotXZ: vec2f, rCom: f32, phiRot: f32, logR: f32, yNorm: f3
 struct DiskSample {
   emission   : vec3f,
   extinction : f32,
+  gShift     : f32,
 };
 
 fn evalDiskVolume(
@@ -327,6 +335,7 @@ fn evalDiskVolume(
   var outDisk: DiskSample;
   outDisk.emission = vec3f(0.0);
   outDisk.extinction = 0.0;
+  outDisk.gShift = 1.0;
 
   if (phiPot >= 0.88) {
     return outDisk;
@@ -419,6 +428,7 @@ fn evalDiskVolume(
   let gammaEmit = inverseSqrt(max(1.0 - v2, 0.25));
   let alphaEmit = clamp((1.0 - phiPot) / max(1.0 + phiPot, 1.0), 0.06, 1.0);
   let gShift = clamp(alphaEmit / max(gammaEmit * (1.0 + dot(vEmit, dir)), 0.12), 0.08, 3.4);
+  outDisk.gShift = gShift;
 
   let rel = clamp(u.camPos_relMode.w, 0.0, 1.0);
   let gColor  = mix(mix(1.0, gShift, 0.28), gShift, rel);
@@ -667,6 +677,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var probeMaxTidalK : f32 = 0.0;
   var probeBestTau : f32 = 0.0;
   var probeDiskWeight : f32 = 0.0;
+  var probeDiskG : f32 = 0.0;
   var probeDiskPos : vec3f = vec3f(0.0);
   var probeBestPos : vec3f = pos;
   var probeHitDisk = false;
@@ -939,6 +950,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
                     }
                     if (lumStep > 1e-7) {
                       probeDiskWeight += lumStep;
+                      probeDiskG += lumStep * ds.gShift;
                       probeDiskPos += lumStep * sPos;
                     }
                   }
@@ -988,7 +1000,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   if (isProbePixel) {
     let rSafeMin = select(rOuter, probeMinR, probeMinR < 1e5);
     let phiPeak = max(probeMaxPhi, 0.5 * (m1 + m2) / max(rOuter, 1.0));
-    let gApprox = sqrt(max((1.0 - min(phiPeak * 0.85, 0.96)) / (1.0 + min(phiPeak * 0.85, 0.96)), 0.02));
+    let gGrav = sqrt(max((1.0 - min(phiPeak * 0.85, 0.96)) / (1.0 + min(phiPeak * 0.85, 0.96)), 0.02));
+    let gApprox = select(gGrav, probeDiskG / probeDiskWeight, probeDiskWeight > 1e-6);
     let invROut = 1.0 / max(rOuter, 1.0);
     let tidalK = max(probeMaxTidalK, (m1 + m2) * (invROut * invROut * invROut));
     let deflDeg = degrees(acos(clamp(dot(normalize(camBasis * localRay), safeSkyDir), -1.0, 1.0)));

@@ -1,44 +1,23 @@
-use std::f32::consts::{PI, TAU};
+pub mod physics;
+pub mod presets;
+
+pub use physics::*;
+pub use presets::*;
+
+use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{SharedGpuAssets, SimBglKind};
 use crate::shaders;
 use crate::sims::blackhole::format_thousands;
 use crate::sims::{
-    ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
-    StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped, wrap_angle_delta,
+    ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation, StepOutcome,
+    TelemetryCell, control_keys, ease_out_cubic, step_critically_damped, wrap_angle_delta,
 };
-
-const DEG2RAD: f32 = PI / 180.0;
-const RAD2DEG: f32 = 180.0 / PI;
-
-const MIN_RADIUS: f32 = 5.0;
-const MAX_RADIUS: f32 = 95.0;
-const MIN_ELEVATION: f32 = -85.0 * DEG2RAD;
-const MAX_ELEVATION: f32 = 85.0 * DEG2RAD;
-const MIN_ROLL: f32 = -90.0 * DEG2RAD;
-const MAX_ROLL: f32 = 90.0 * DEG2RAD;
-const MIN_FOV: f32 = 22.0 * DEG2RAD;
-const MAX_FOV: f32 = 85.0 * DEG2RAD;
-
-const SPRING_OMEGA: f32 = 13.5;
-const AUTO_ORBIT_SPEED: f32 = 0.042;
-const AUTO_BREATH_AMP: f32 = 0.009;
-const AUTO_BREATH_FREQ: f32 = 0.22;
-const INTERACTION_COOLDOWN: f32 = 2.4;
-
-const TIDAL_SIZE: u32 = 384;
-
-const CLAMP_MIN_Q: f64 = 0.05;
-const CLAMP_MAX_Q: f64 = 1.0;
-const CLAMP_MIN_SEP: f64 = 1.4;
-const CLAMP_MAX_SEP: f64 = 24.0;
-const FIDUCIAL_TOTAL_MASS_SEC: f64 = 2.9553e-4;
-const RINGDOWN_DURATION_SEC: f64 = 1.8;
-const PLUNGE_SEP_THRESHOLD: f64 = 1.65;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -70,453 +49,6 @@ struct BinaryUniforms {
     flow_consts: [f32; 4],
     rot_trig_sky_trig: [f32; 4],
     sky_y_ringdown: [f32; 4],
-}
-
-#[derive(Clone, Copy)]
-struct BinaryPreset {
-    meta: PresetMeta,
-    mass_ratio: f32,
-    separation: f32,
-    orbital_inclination: f32,
-    gw_amplitude: f32,
-    inspiral_mode: i32,
-    time_warp: f32,
-    lensing: f32,
-    rel_mode: f32,
-    initial_phase_deg: f32,
-    disk_temp: f32,
-    disk_density: f32,
-    bridge_intensity: f32,
-    disk_thickness: f32,
-    disk_outer_radius: f32,
-    turbulence: f32,
-    exposure: f32,
-    bloom: f32,
-    anamorphic: f32,
-    sky_intensity: f32,
-    sky_mode: i32,
-    sky_rot: [f32; 2],
-    radius: f32,
-    elevation_deg: f32,
-    azimuth_deg: f32,
-    roll_deg: f32,
-    fov_deg: f32,
-    auto_orbit: bool,
-}
-
-pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
-    PRESETS
-        .iter()
-        .enumerate()
-        .map(|(index, p)| super::PresetOracleRow {
-            sim: "binary",
-            index,
-            id: p.meta.id,
-            exposure: p.exposure as f64,
-            fov_deg: p.fov_deg as f64,
-            key_name: "massRatio",
-            key_value: p.mass_ratio as f64,
-        })
-        .collect()
-}
-
-const PRESETS: [BinaryPreset; 6] = [
-    BinaryPreset {
-        meta: PresetMeta {
-            id: "equal_mass",
-            full_name: "Equal-Mass Inspiral",
-            short_label: "Equal-Mass",
-            hotkey: "1",
-        },
-        mass_ratio: 1.0,
-        separation: 7.4,
-        orbital_inclination: 74.0,
-        gw_amplitude: 0.75,
-        inspiral_mode: 1,
-        time_warp: 1.0,
-        lensing: 1.0,
-        rel_mode: 0.65,
-        initial_phase_deg: 22.0,
-        disk_temp: 6600.0,
-        disk_density: 1.15,
-        bridge_intensity: 1.25,
-        disk_thickness: 0.90,
-        disk_outer_radius: 28.0,
-        turbulence: 1.10,
-        exposure: 1.05,
-        bloom: 0.55,
-        anamorphic: 0.25,
-        sky_intensity: 0.90,
-        sky_mode: 0,
-        sky_rot: [0.42, 0.22],
-        radius: 36.0,
-        elevation_deg: 16.0,
-        azimuth_deg: 0.0,
-        roll_deg: -4.0,
-        fov_deg: 46.0,
-        auto_orbit: true,
-    },
-    BinaryPreset {
-        meta: PresetMeta {
-            id: "emri",
-            full_name: "Extreme Mass Ratio (10:1)",
-            short_label: "10:1 EMRI",
-            hotkey: "2",
-        },
-        mass_ratio: 0.10,
-        separation: 8.4,
-        orbital_inclination: 70.0,
-        gw_amplitude: 0.65,
-        inspiral_mode: 0,
-        time_warp: 1.0,
-        lensing: 1.0,
-        rel_mode: 0.72,
-        initial_phase_deg: 18.0,
-        disk_temp: 7200.0,
-        disk_density: 1.10,
-        bridge_intensity: 1.45,
-        disk_thickness: 0.85,
-        disk_outer_radius: 28.0,
-        turbulence: 1.15,
-        exposure: 1.05,
-        bloom: 0.52,
-        anamorphic: 0.22,
-        sky_intensity: 0.92,
-        sky_mode: 0,
-        sky_rot: [0.85, 0.18],
-        radius: 32.0,
-        elevation_deg: 20.0,
-        azimuth_deg: 0.0,
-        roll_deg: -3.0,
-        fov_deg: 46.0,
-        auto_orbit: true,
-    },
-    BinaryPreset {
-        meta: PresetMeta {
-            id: "eyebrows",
-            full_name: "Edge-On Eyebrow Shadows",
-            short_label: "Eyebrows",
-            hotkey: "3",
-        },
-        mass_ratio: 1.0,
-        separation: 6.2,
-        orbital_inclination: 88.2,
-        gw_amplitude: 0.40,
-        inspiral_mode: 0,
-        time_warp: 0.55,
-        lensing: 1.0,
-        rel_mode: 0.55,
-        initial_phase_deg: 74.0,
-        disk_temp: 6200.0,
-        disk_density: 0.42,
-        bridge_intensity: 0.75,
-        disk_thickness: 0.72,
-        disk_outer_radius: 26.0,
-        turbulence: 0.95,
-        exposure: 1.08,
-        bloom: 0.48,
-        anamorphic: 0.18,
-        sky_intensity: 1.35,
-        sky_mode: 0,
-        sky_rot: [0.28, 0.14],
-        radius: 26.0,
-        elevation_deg: 1.8,
-        azimuth_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 44.0,
-        auto_orbit: false,
-    },
-    BinaryPreset {
-        meta: PresetMeta {
-            id: "tidal_bridges",
-            full_name: "Tidal Gas Bridges",
-            short_label: "Tidal Bridges",
-            hotkey: "4",
-        },
-        mass_ratio: 0.85,
-        separation: 8.8,
-        orbital_inclination: 32.0,
-        gw_amplitude: 0.50,
-        inspiral_mode: 0,
-        time_warp: 1.0,
-        lensing: 1.0,
-        rel_mode: 0.50,
-        initial_phase_deg: 15.0,
-        disk_temp: 6900.0,
-        disk_density: 1.30,
-        bridge_intensity: 1.90,
-        disk_thickness: 0.95,
-        disk_outer_radius: 32.0,
-        turbulence: 1.25,
-        exposure: 1.02,
-        bloom: 0.60,
-        anamorphic: 0.24,
-        sky_intensity: 0.80,
-        sky_mode: 0,
-        sky_rot: [1.45, -0.22],
-        radius: 40.0,
-        elevation_deg: 58.0,
-        azimuth_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 48.0,
-        auto_orbit: true,
-    },
-    BinaryPreset {
-        meta: PresetMeta {
-            id: "pre_merger",
-            full_name: "Pre-Merger Plunge",
-            short_label: "Plunge",
-            hotkey: "5",
-        },
-        mass_ratio: 1.0,
-        separation: 3.4,
-        orbital_inclination: 76.0,
-        gw_amplitude: 2.15,
-        inspiral_mode: 1,
-        time_warp: 1.35,
-        lensing: 1.0,
-        rel_mode: 0.85,
-        initial_phase_deg: 30.0,
-        disk_temp: 8200.0,
-        disk_density: 1.15,
-        bridge_intensity: 1.55,
-        disk_thickness: 0.90,
-        disk_outer_radius: 24.0,
-        turbulence: 1.30,
-        exposure: 0.98,
-        bloom: 0.64,
-        anamorphic: 0.34,
-        sky_intensity: 1.10,
-        sky_mode: 0,
-        sky_rot: [-0.55, 0.28],
-        radius: 24.0,
-        elevation_deg: 14.0,
-        azimuth_deg: 0.0,
-        roll_deg: -6.0,
-        fov_deg: 48.0,
-        auto_orbit: true,
-    },
-    BinaryPreset {
-        meta: PresetMeta {
-            id: "vacuum",
-            full_name: "Pure Vacuum Binary",
-            short_label: "Vacuum GW",
-            hotkey: "6",
-        },
-        mass_ratio: 1.0,
-        separation: 5.8,
-        orbital_inclination: 83.5,
-        gw_amplitude: 2.40,
-        inspiral_mode: 0,
-        time_warp: 1.0,
-        lensing: 1.0,
-        rel_mode: 0.70,
-        initial_phase_deg: 66.0,
-        disk_temp: 6600.0,
-        disk_density: 0.0,
-        bridge_intensity: 0.0,
-        disk_thickness: 0.90,
-        disk_outer_radius: 26.0,
-        turbulence: 1.0,
-        exposure: 1.15,
-        bloom: 0.36,
-        anamorphic: 0.14,
-        sky_intensity: 1.85,
-        sky_mode: 0,
-        sky_rot: [0.18, 0.12],
-        radius: 24.5,
-        elevation_deg: 6.5,
-        azimuth_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 45.0,
-        auto_orbit: false,
-    },
-];
-
-pub fn eggleton_roche_radius(d: f64, m_self: f64, m_other: f64) -> f64 {
-    if m_self <= 0.0 {
-        return 0.0;
-    }
-    if m_other <= 0.0 {
-        return d;
-    }
-    let q = m_self / m_other;
-    let q13 = q.cbrt();
-    let q23 = q13 * q13;
-    d * ((0.49 * q23) / (0.6 * q23 + (1.0 + q13).ln()))
-}
-
-pub fn peters_mathews_rate(d: f64, eta: f64) -> f64 {
-    let safe_d = d.max(1.0);
-    -(64.0 / 5.0) * (eta / (safe_d * safe_d * safe_d))
-}
-
-pub fn peters_mathews_time_to_merger(d: f64, eta: f64) -> f64 {
-    let safe_d = d.max(0.0);
-    let safe_eta = eta.max(1e-8);
-    (5.0 / (256.0 * safe_eta)) * safe_d.powi(4)
-}
-
-#[derive(Clone, Debug)]
-pub struct BinaryState {
-    pub q: f64,
-    pub d: f64,
-    pub m1: f64,
-    pub m2: f64,
-    pub eta: f64,
-    pub chirp_mass: f64,
-    pub omega: f64,
-    pub gw_wave_omega: f64,
-    pub v_orbital_c: f64,
-    pub f_gw_dimless: f64,
-    pub f_gw_hz: f64,
-    pub phase_rad: f64,
-    pub gw_phase_rad: f64,
-    pub c1: [f64; 3],
-    pub c2: [f64; 3],
-    pub v1: [f64; 3],
-    pub v2: [f64; 3],
-    pub r_h1: f64,
-    pub r_h2: f64,
-    pub phi_saddle: f64,
-    pub roche_l1: f64,
-    pub roche_l2: f64,
-    pub r_cavity: f64,
-    pub time_to_merger_m: f64,
-    pub ringdown_factor: f64,
-}
-
-pub fn compute_binary_state(mass_ratio: f64, separation: f64, phase_rad: f64) -> BinaryState {
-    let q = mass_ratio.clamp(CLAMP_MIN_Q, CLAMP_MAX_Q);
-    let d = separation.clamp(CLAMP_MIN_SEP, CLAMP_MAX_SEP);
-
-    let m1 = 1.0 / (1.0 + q);
-    let m2 = q / (1.0 + q);
-    let eta = m1 * m2;
-    let chirp_mass = eta.max(0.0).powf(0.6);
-
-    let sqrt_d = d.sqrt();
-    let omega = 1.0 / (d * sqrt_d + 0.5 * (3.0 - eta) * sqrt_d);
-    let v_orbital_c = omega.cbrt().min(0.99);
-
-    let f_gw_dimless = omega / std::f64::consts::PI;
-    let f_gw_hz = f_gw_dimless / FIDUCIAL_TOTAL_MASS_SEC;
-    let gw_phase_rad = 2.0 * phase_rad;
-    let gw_wave_omega = (omega * 2.8).clamp(0.10, 0.42);
-
-    let r1 = m2 * d;
-    let r2 = m1 * d;
-    let c_phi = phase_rad.cos();
-    let s_phi = phase_rad.sin();
-
-    let c1 = [-r1 * c_phi, 0.0, r1 * s_phi];
-    let c2 = [r2 * c_phi, 0.0, -r2 * s_phi];
-    let v1 = [omega * c1[2], 0.0, -omega * c1[0]];
-    let v2 = [omega * c2[2], 0.0, -omega * c2[0]];
-
-    let r_h1 = 0.5 * m1;
-    let r_h2 = 0.5 * m2;
-    let phi_saddle = (1.0 + 2.0 * eta.max(0.0).sqrt()) / (2.0 * d);
-    let roche_l1 = eggleton_roche_radius(d, m1, m2);
-    let roche_l2 = eggleton_roche_radius(d, m2, m1);
-    let r_cavity = d * (1.65 + 0.55 * (4.0 * eta).max(0.0).sqrt());
-
-    BinaryState {
-        q,
-        d,
-        m1,
-        m2,
-        eta,
-        chirp_mass,
-        omega,
-        gw_wave_omega,
-        v_orbital_c,
-        f_gw_dimless,
-        f_gw_hz,
-        phase_rad,
-        gw_phase_rad,
-        c1,
-        c2,
-        v1,
-        v2,
-        r_h1,
-        r_h2,
-        phi_saddle,
-        roche_l1,
-        roche_l2,
-        r_cavity,
-        time_to_merger_m: peters_mathews_time_to_merger(d, eta.max(1e-4)),
-        ringdown_factor: 0.0,
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct OrbitState {
-    pub current_sep: f64,
-    pub phase: f64,
-    pub in_ringdown: bool,
-    pub ringdown_timer: f64,
-    pub ringdown_factor: f64,
-}
-
-pub fn step_binary_orbit(
-    orbit: &mut OrbitState,
-    mass_ratio: f64,
-    target_separation: f64,
-    inspiral_mode: i32,
-    time_warp: f64,
-    dt_sec: f64,
-) {
-    let tw = time_warp.clamp(0.0, 4.0);
-    let dt = dt_sec.max(0.0);
-    let geo_dt = dt * 15.0 * tw;
-    let target_sep = target_separation.clamp(CLAMP_MIN_SEP, CLAMP_MAX_SEP);
-
-    let q = mass_ratio.clamp(CLAMP_MIN_Q, CLAMP_MAX_Q);
-    let m1 = 1.0 / (1.0 + q);
-    let m2 = q / (1.0 + q);
-    let eta = m1 * m2;
-
-    if inspiral_mode == 1 {
-        if orbit.in_ringdown {
-            orbit.ringdown_timer += dt * tw;
-            let u = (orbit.ringdown_timer / RINGDOWN_DURATION_SEC).clamp(0.0, 1.0);
-            orbit.ringdown_factor = (std::f64::consts::PI * u).sin();
-            let bin = compute_binary_state(q, PLUNGE_SEP_THRESHOLD, orbit.phase);
-            orbit.phase = (orbit.phase + bin.omega * geo_dt) % (2.0 * std::f64::consts::PI);
-            if orbit.ringdown_timer >= RINGDOWN_DURATION_SEC {
-                orbit.in_ringdown = false;
-                orbit.ringdown_timer = 0.0;
-                orbit.ringdown_factor = 0.0;
-                orbit.current_sep = target_sep;
-            }
-        } else {
-            let d0 = orbit.current_sep.clamp(PLUNGE_SEP_THRESHOLD, CLAMP_MAX_SEP);
-            let k1 = peters_mathews_rate(d0, eta) * 0.35;
-            let d_mid = (d0 + 0.5 * geo_dt * k1).max(1.2);
-            let k2 = peters_mathews_rate(d_mid, eta) * 0.35;
-            let d_next = d0 + geo_dt * k2;
-
-            let bin_mid = compute_binary_state(q, d_mid, orbit.phase);
-            orbit.phase = (orbit.phase + bin_mid.omega * geo_dt) % (2.0 * std::f64::consts::PI);
-
-            if d_next < PLUNGE_SEP_THRESHOLD {
-                orbit.current_sep = PLUNGE_SEP_THRESHOLD;
-                orbit.in_ringdown = true;
-                orbit.ringdown_timer = 0.0;
-                orbit.ringdown_factor = 0.0;
-            } else {
-                orbit.current_sep = d_next;
-            }
-        }
-    } else {
-        orbit.in_ringdown = false;
-        orbit.ringdown_timer = 0.0;
-        orbit.ringdown_factor = 0.0;
-        orbit.current_sep = target_sep;
-        let bin = compute_binary_state(q, target_sep, orbit.phase);
-        orbit.phase = (orbit.phase + bin.omega * geo_dt) % (2.0 * std::f64::consts::PI);
-    }
 }
 
 struct CameraFlight {
@@ -1096,6 +628,7 @@ impl BinaryBhSim {
         s
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_tidal(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1104,6 +637,7 @@ impl BinaryBhSim {
         field_half_size: f32,
         dt_sec: f32,
         force_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
     ) {
         let substep_dt = if force_reset {
             0.024_f32
@@ -1131,10 +665,11 @@ impl BinaryBhSim {
             .write_buffer(&self.tidal_ubo, 0, bytemuck::bytes_of(&ubo));
 
         let wg = TIDAL_SIZE.div_ceil(8);
+        let ts = profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
         if force_reset {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("tidal-reset-burst"),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             pass.set_pipeline(&self.tidal_init_pipeline);
             pass.set_bind_group(0, &self.tidal_bgs[self.tidal_read_idx], &[]);
@@ -1150,7 +685,7 @@ impl BinaryBhSim {
         } else {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("tidal-compute-pass"),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             pass.set_pipeline(&self.tidal_pipeline);
             for _ in 0..2 {
@@ -1265,6 +800,85 @@ impl BinaryBhSim {
             ],
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_inner(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        dt: f32,
+        mut profiler: Option<&mut GpuPassProfiler>,
+        fallback_render_ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let bin = self.active_binary_state();
+        let field_half_size = (self.disk_outer_radius * 1.15).max(bin.d as f32 * 3.8);
+
+        if self.disk_density <= 0.001 && self.bridge_intensity <= 0.001 {
+            self.tidal_reset = true;
+            self.last_tidal_sig = None;
+        } else {
+            let mut need_reset = self.tidal_reset || self.last_tidal_sig.is_none();
+            if let Some(prev) = self.last_tidal_sig
+                && ((bin.q as f32 - prev[0]).abs() > 1e-4
+                    || (self.disk_outer_radius - prev[3]).abs() > 0.25
+                    || (field_half_size - prev[4]).abs() > prev[4].max(1.0) * 0.18)
+            {
+                need_reset = true;
+            }
+            let is_progressive = self.paused && !self.camera.moved;
+            if need_reset || (!is_progressive && dt > 0.0) {
+                self.dispatch_tidal(
+                    assets,
+                    encoder,
+                    &bin,
+                    field_half_size,
+                    if is_progressive { 0.0 } else { dt },
+                    need_reset,
+                    profiler.as_deref_mut(),
+                );
+            }
+        }
+
+        let ubo_data = self.build_uniforms(
+            &bin,
+            field_half_size,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+        );
+        assets
+            .queue
+            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
+        let render_ts = profiler
+            .and_then(|p| p.timestamp_writes_for(PassCategory::Raymarch))
+            .or(fallback_render_ts);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("binary-raytrace"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: render_ts,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bin_bgs[self.tidal_read_idx], &[]);
+        pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 impl Simulation for BinaryBhSim {
@@ -1347,232 +961,7 @@ impl Simulation for BinaryBhSim {
     }
 
     fn control_sections(&self) -> &'static [ControlSection] {
-        const SECTIONS: &[ControlSection] = &[
-            ControlSection {
-                id: "spacetime",
-                title: "BINARY SPACETIME & GW",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "massRatio",
-                        label: "Mass Ratio (q = m₂/m₁)",
-                        kind: ControlKind::Range {
-                            min: 0.05,
-                            max: 1.0,
-                            step: 0.01,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "separation",
-                        label: "Orbital Separation (d/M)",
-                        kind: ControlKind::Range {
-                            min: 2.2,
-                            max: 16.0,
-                            step: 0.1,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "orbitalInclination",
-                        label: "Orbital Inclination",
-                        kind: ControlKind::Range {
-                            min: 5.0,
-                            max: 90.0,
-                            step: 0.5,
-                            hints: Some(["Face-On 5°", "Edge-On 90°"]),
-                        },
-                    },
-                    ControlItem {
-                        key: "gwAmplitude",
-                        label: "GW Strain Exaggeration",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "inspiralMode",
-                        label: "2.5PN Inspiral Evolution",
-                        kind: ControlKind::Segmented {
-                            options: &[(0, "Orbital Lock"), (1, "2.5PN Inspiral")],
-                        },
-                    },
-                    ControlItem {
-                        key: "timeWarp",
-                        label: "Time-Warp Speed",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "lensingStrength",
-                        label: "Gravitational Lensing",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.0,
-                            step: 0.01,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "relativisticMode",
-                        label: "Relativistic Beaming",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.0,
-                            step: 0.01,
-                            hints: Some(["Cinematic", "Physical Exact"]),
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "accretion",
-                title: "CIRCUMBINARY DISK & BRIDGES",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "diskTemp",
-                        label: "Inner Temperature",
-                        kind: ControlKind::Range {
-                            min: 2500.0,
-                            max: 18000.0,
-                            step: 100.0,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "diskDensity",
-                        label: "Circumbinary Density",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "bridgeIntensity",
-                        label: "Tidal Bridges & Mini-Disks",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "diskThickness",
-                        label: "Disk Scale Height",
-                        kind: ControlKind::Range {
-                            min: 0.25,
-                            max: 2.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "diskOuterRadius",
-                        label: "Outer Radius",
-                        kind: ControlKind::Range {
-                            min: 14.0,
-                            max: 46.0,
-                            step: 0.5,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "turbulence",
-                        label: "Filament Turbulence",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "optics",
-                title: "OPTICS, SKY & QUALITY",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "exposure",
-                        label: "Exposure",
-                        kind: ControlKind::Range {
-                            min: 0.3,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "bloomIntensity",
-                        label: "HDR Bloom",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "anamorphicIntensity",
-                        label: "Anamorphic Streak",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.2,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "skyIntensity",
-                        label: "Sky Brightness",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "skyMode",
-                        label: "Background Sky Source",
-                        kind: ControlKind::Select {
-                            options: &[
-                                (0, "Hybrid 4K + Micro-Stars"),
-                                (1, "4K NASA/ESO Map"),
-                                (2, "Procedural Deep Field"),
-                            ],
-                        },
-                    },
-                    ControlItem {
-                        key: "quality",
-                        label: "Ray-Trace Quality",
-                        kind: ControlKind::Segmented {
-                            options: &[(0, "Medium"), (1, "High"), (2, "Ultra Cinema")],
-                        },
-                    },
-                    ControlItem {
-                        key: "resolutionScale",
-                        label: "Render Resolution",
-                        kind: ControlKind::Segmented {
-                            options: &[(50, "0.5×"), (75, "0.75×"), (100, "1.0×")],
-                        },
-                    },
-                ],
-            },
-        ];
-        SECTIONS
+        CONTROL_SECTIONS
     }
 
     fn get_f32(&self, key: &str) -> f32 {
@@ -1590,10 +979,10 @@ impl Simulation for BinaryBhSim {
             "diskThickness" => self.disk_thickness,
             "diskOuterRadius" => self.disk_outer_radius,
             "turbulence" => self.turbulence,
-            "exposure" => self.exposure,
-            "bloomIntensity" => self.bloom_intensity,
-            "anamorphicIntensity" => self.anamorphic_intensity,
-            "skyIntensity" => self.sky_intensity,
+            control_keys::EXPOSURE => self.exposure,
+            control_keys::BLOOM_INTENSITY => self.bloom_intensity,
+            control_keys::ANAMORPHIC_INTENSITY => self.anamorphic_intensity,
+            control_keys::SKY_INTENSITY => self.sky_intensity,
             _ => 0.0,
         }
     }
@@ -1630,19 +1019,19 @@ impl Simulation for BinaryBhSim {
                 self.tidal_reset = true;
             }
             "turbulence" => self.turbulence = val,
-            "exposure" => {
+            control_keys::EXPOSURE => {
                 self.exposure = val;
                 reset_primary = false;
             }
-            "bloomIntensity" => {
+            control_keys::BLOOM_INTENSITY => {
                 self.bloom_intensity = val;
                 reset_primary = false;
             }
-            "anamorphicIntensity" => {
+            control_keys::ANAMORPHIC_INTENSITY => {
                 self.anamorphic_intensity = val;
                 reset_primary = false;
             }
-            "skyIntensity" => self.sky_intensity = val,
+            control_keys::SKY_INTENSITY => self.sky_intensity = val,
             _ => {}
         }
         if reset_primary {
@@ -1654,9 +1043,9 @@ impl Simulation for BinaryBhSim {
     fn get_i32(&self, key: &str) -> i32 {
         match key {
             "inspiralMode" => self.inspiral_mode,
-            "skyMode" => self.sky_mode,
-            "quality" => self.quality,
-            "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
+            control_keys::SKY_MODE => self.sky_mode,
+            control_keys::QUALITY => self.quality,
+            control_keys::RESOLUTION_SCALE => (self.resolution_scale * 100.0).round() as i32,
             _ => 0,
         }
     }
@@ -1667,9 +1056,11 @@ impl Simulation for BinaryBhSim {
                 self.inspiral_mode = val;
                 self.active_preset = None;
             }
-            "skyMode" => self.sky_mode = val,
-            "quality" => self.quality = val,
-            "resolutionScale" => self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0),
+            control_keys::SKY_MODE => self.sky_mode = val,
+            control_keys::QUALITY => self.quality = val,
+            control_keys::RESOLUTION_SCALE => {
+                self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0)
+            }
             _ => {}
         }
         true
@@ -1690,10 +1081,10 @@ impl Simulation for BinaryBhSim {
             "diskThickness" => format!("{:.2}×", self.disk_thickness),
             "diskOuterRadius" => format!("{:.1} M", self.disk_outer_radius),
             "turbulence" => format!("{:.2}", self.turbulence),
-            "exposure" => format!("{:.2}", self.exposure),
-            "bloomIntensity" => format!("{:.2}", self.bloom_intensity),
-            "anamorphicIntensity" => format!("{:.2}", self.anamorphic_intensity),
-            "skyIntensity" => format!("{:.2}", self.sky_intensity),
+            control_keys::EXPOSURE => format!("{:.2}", self.exposure),
+            control_keys::BLOOM_INTENSITY => format!("{:.2}", self.bloom_intensity),
+            control_keys::ANAMORPHIC_INTENSITY => format!("{:.2}", self.anamorphic_intensity),
+            control_keys::SKY_INTENSITY => format!("{:.2}", self.sky_intensity),
             _ => String::new(),
         }
     }
@@ -1825,6 +1216,33 @@ impl Simulation for BinaryBhSim {
         true
     }
 
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        dt: f32,
+        _hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            dt,
+            profiler,
+            None,
+        );
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1838,64 +1256,17 @@ impl Simulation for BinaryBhSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let bin = self.active_binary_state();
-        let field_half_size = (self.disk_outer_radius * 1.15).max(bin.d as f32 * 3.8);
-
-        if self.disk_density <= 0.001 && self.bridge_intensity <= 0.001 {
-            self.tidal_reset = true;
-            self.last_tidal_sig = None;
-        } else {
-            let mut need_reset = self.tidal_reset || self.last_tidal_sig.is_none();
-            if let Some(prev) = self.last_tidal_sig
-                && ((bin.q as f32 - prev[0]).abs() > 1e-4
-                    || (self.disk_outer_radius - prev[3]).abs() > 0.25
-                    || (field_half_size - prev[4]).abs() > prev[4].max(1.0) * 0.18)
-            {
-                need_reset = true;
-            }
-            let is_progressive = self.paused && !self.camera.moved;
-            if need_reset || (!is_progressive && dt > 0.0) {
-                self.dispatch_tidal(
-                    assets,
-                    encoder,
-                    &bin,
-                    field_half_size,
-                    if is_progressive { 0.0 } else { dt },
-                    need_reset,
-                );
-            }
-        }
-
-        let ubo_data = self.build_uniforms(
-            &bin,
-            field_half_size,
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
             render_width,
             render_height,
             frame_index,
             jitter,
-        );
-        assets
-            .queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("binary-raytrace"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: scene_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
+            dt,
+            None,
             timestamp_writes,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bin_bgs[self.tidal_read_idx], &[]);
-        pass.set_bind_group(1, assets.cursor_probe.bind_group(), &[]);
-        pass.draw(0..3, 0..1);
+        );
     }
 }

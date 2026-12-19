@@ -4,7 +4,7 @@ struct TdeParticleUniforms {
   core_pos_rad    : vec4f, // (coreWorldPos.xyz, coreRadiusVis)
   shock_pos_temp  : vec4f, // (shockWorldPos.xyz, diskTemp)
   vol_bounds_n    : vec4f, // (volHalfXZ, volHalfY, f32(particleCount), beta)
-  flags_pad       : vec4f, // (swallowedDirect, streamDensity, shockIntensity, simTime)
+  flags_pad       : vec4f, // (precessRadVis, streamDensity, shockIntensity, simTime)
 };
 
 struct TdeParticle {
@@ -74,15 +74,16 @@ fn seedParticle(idx: u32, seedJitter: f32) -> TdeParticle {
   var shockHeat : f32 = 0.0;
 
   let rPeriEff = max(rpVis, rPlus * 1.5);
-  // Precession angle in radians visually synchronized with Kerr spin and penetration factor
-  let precessApprox = clamp(0.32 + 0.0115 * clamp((180.0 / PI) * ((6.0 * PI) / rPeriEff) * (1.0 - (4.0 * spin) / (3.0 * sqrt(rPeriEff))), 8.0, 170.0), 0.35, 2.25);
+  // Physical precession angle in radians passed from Physics.js/physics.rs (synchronized with u.shockPosConsts)
+  let fallbackPrecess = clamp(0.32 + 0.0115 * clamp((180.0 / PI) * ((6.0 * PI) / rPeriEff) * (1.0 - (4.0 * spin) / (3.0 * sqrt(rPeriEff))), 8.0, 170.0), 0.35, 2.25);
+  let precessRad = select(fallbackPrecess, clamp(u.flags_pad.x, 0.35, 2.25), u.flags_pad.x > 0.01);
 
   if (u0 < 0.62) {
     // 62% Bound returning elliptical debris stream wrapping past pericenter and self-intersecting (prograde around +Y)
     flavor = 0.0;
     let isSecondWrap = (u0 > 0.32) && (phase > 0.16);
     let phiOrb = mix(2.65, -2.85, u1);
-    let phi = phiOrb - select(0.0, precessApprox, isSecondWrap);
+    let phi = phiOrb - select(0.0, precessRad, isSecondWrap);
     let denom = max(1.0 + ecc * cos(phiOrb), 0.18);
     let rOrb = clamp(semiL / denom, rPlus * 1.18, 32.0);
 

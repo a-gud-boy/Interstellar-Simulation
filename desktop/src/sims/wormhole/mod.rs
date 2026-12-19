@@ -1,4 +1,8 @@
-use std::f32::consts::PI;
+pub mod physics;
+pub mod presets;
+
+pub use physics::*;
+pub use presets::*;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -7,29 +11,10 @@ use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
 use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{SharedGpuAssets, WormholeComputePipelines};
 use crate::sims::{
-    ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
-    SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
+    ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation, SpecialActionUi,
+    StepOutcome, TelemetryCell, control_keys, ease_out_cubic, step_critically_damped,
     wrap_angle_delta,
 };
-
-const DEG2RAD: f32 = PI / 180.0;
-
-const MIN_L: f32 = -35.0;
-const MAX_L: f32 = 35.0;
-const MIN_ELEVATION: f32 = -85.0 * DEG2RAD;
-const MAX_ELEVATION: f32 = 85.0 * DEG2RAD;
-const MIN_LOOK_PITCH: f32 = -85.0 * DEG2RAD;
-const MAX_LOOK_PITCH: f32 = 85.0 * DEG2RAD;
-const MIN_ROLL: f32 = -90.0 * DEG2RAD;
-const MAX_ROLL: f32 = 90.0 * DEG2RAD;
-const MIN_FOV: f32 = 22.0 * DEG2RAD;
-const MAX_FOV: f32 = 85.0 * DEG2RAD;
-
-const SPRING_OMEGA: f32 = 13.5;
-const AUTO_ORBIT_SPEED: f32 = 0.045;
-const AUTO_BREATH_AMP: f32 = 0.010;
-const AUTO_BREATH_FREQ: f32 = 0.22;
-const INTERACTION_COOLDOWN: f32 = 2.4;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -46,310 +31,6 @@ struct WormholeUniforms {
     modes: [i32; 4],
     sky_trig_a: [f32; 4],
     sky_trig_b: [f32; 4],
-}
-
-#[derive(Clone, Copy)]
-struct WormholePreset {
-    meta: PresetMeta,
-    metric_type: i32,
-    throat_radius: f32,
-    throat_length: f32,
-    lensing_width: f32,
-    throat_glow: f32,
-    dust_density: f32,
-    swirl_speed: f32,
-    sky_intensity_a: f32,
-    sky_intensity_b: f32,
-    planet_visible: i32,
-    sky_rot_a: [f32; 2],
-    sky_rot_b: [f32; 2],
-    exposure: f32,
-    bloom: f32,
-    anamorphic: f32,
-    l: f32,
-    elevation_deg: f32,
-    azimuth_deg: f32,
-    look_yaw_deg: f32,
-    look_pitch_deg: f32,
-    roll_deg: f32,
-    fov_deg: f32,
-    auto_orbit: bool,
-}
-
-pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
-    PRESETS
-        .iter()
-        .enumerate()
-        .map(|(index, p)| super::PresetOracleRow {
-            sim: "wormhole",
-            index,
-            id: p.meta.id,
-            exposure: p.exposure as f64,
-            fov_deg: p.fov_deg as f64,
-            key_name: "throatRadius",
-            key_value: p.throat_radius as f64,
-        })
-        .collect()
-}
-
-const PRESETS: [WormholePreset; 6] = [
-    WormholePreset {
-        meta: PresetMeta {
-            id: "interstellar",
-            full_name: "Interstellar Portal",
-            short_label: "Interstellar",
-            hotkey: "1",
-        },
-        metric_type: 0,
-        throat_radius: 2.0,
-        throat_length: 0.25,
-        lensing_width: 0.32,
-        throat_glow: 0.22,
-        dust_density: 0.35,
-        swirl_speed: 0.85,
-        sky_intensity_a: 1.0,
-        sky_intensity_b: 1.15,
-        planet_visible: 1,
-        sky_rot_a: [0.4, 0.2],
-        sky_rot_b: [1.1, -0.15],
-        exposure: 1.05,
-        bloom: 0.48,
-        anamorphic: 0.20,
-        l: 10.5,
-        elevation_deg: 6.0,
-        azimuth_deg: 0.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        roll_deg: -4.0,
-        fov_deg: 48.0,
-        auto_orbit: true,
-    },
-    WormholePreset {
-        meta: PresetMeta {
-            id: "ellis",
-            full_name: "Pure Ellis Throat",
-            short_label: "Ellis",
-            hotkey: "2",
-        },
-        metric_type: 1,
-        throat_radius: 2.2,
-        throat_length: 0.0,
-        lensing_width: 1.0,
-        throat_glow: 0.0,
-        dust_density: 0.0,
-        swirl_speed: 0.85,
-        sky_intensity_a: 1.0,
-        sky_intensity_b: 1.15,
-        planet_visible: 1,
-        sky_rot_a: [0.4, 0.2],
-        sky_rot_b: [1.1, -0.15],
-        exposure: 1.05,
-        bloom: 0.48,
-        anamorphic: 0.20,
-        l: 9.5,
-        elevation_deg: 8.0,
-        azimuth_deg: 18.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 46.0,
-        auto_orbit: true,
-    },
-    WormholePreset {
-        meta: PresetMeta {
-            id: "tunnel",
-            full_name: "Long Throat Tunnel",
-            short_label: "Long Tunnel",
-            hotkey: "3",
-        },
-        metric_type: 0,
-        throat_radius: 1.8,
-        throat_length: 4.5,
-        lensing_width: 0.65,
-        throat_glow: 0.55,
-        dust_density: 0.75,
-        swirl_speed: 1.1,
-        sky_intensity_a: 1.0,
-        sky_intensity_b: 1.15,
-        planet_visible: 1,
-        sky_rot_a: [0.4, 0.2],
-        sky_rot_b: [1.1, -0.15],
-        exposure: 1.05,
-        bloom: 0.48,
-        anamorphic: 0.20,
-        l: 11.0,
-        elevation_deg: 3.0,
-        azimuth_deg: 0.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        roll_deg: -6.0,
-        fov_deg: 52.0,
-        auto_orbit: true,
-    },
-    WormholePreset {
-        meta: PresetMeta {
-            id: "crossing",
-            full_name: "Inside the Throat",
-            short_label: "In Throat",
-            hotkey: "4",
-        },
-        metric_type: 0,
-        throat_radius: 2.2,
-        throat_length: 1.2,
-        lensing_width: 0.55,
-        throat_glow: 0.45,
-        dust_density: 0.55,
-        swirl_speed: 1.0,
-        sky_intensity_a: 1.0,
-        sky_intensity_b: 1.15,
-        planet_visible: 1,
-        sky_rot_a: [0.4, 0.2],
-        sky_rot_b: [1.1, -0.15],
-        exposure: 1.05,
-        bloom: 0.48,
-        anamorphic: 0.20,
-        l: 0.0,
-        elevation_deg: 0.0,
-        azimuth_deg: 0.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        roll_deg: -5.0,
-        fov_deg: 62.0,
-        auto_orbit: false,
-    },
-    WormholePreset {
-        meta: PresetMeta {
-            id: "universe_b",
-            full_name: "Gargantua Side (Univ B)",
-            short_label: "Universe B",
-            hotkey: "5",
-        },
-        metric_type: 0,
-        throat_radius: 2.0,
-        throat_length: 0.25,
-        lensing_width: 0.32,
-        throat_glow: 0.22,
-        dust_density: 0.35,
-        swirl_speed: 0.85,
-        sky_intensity_a: 1.0,
-        sky_intensity_b: 1.15,
-        planet_visible: 1,
-        sky_rot_a: [0.4, 0.2],
-        sky_rot_b: [1.1, -0.15],
-        exposure: 1.05,
-        bloom: 0.48,
-        anamorphic: 0.20,
-        l: -10.5,
-        elevation_deg: 7.0,
-        azimuth_deg: 10.0,
-        look_yaw_deg: 180.0,
-        look_pitch_deg: 0.0,
-        roll_deg: 4.0,
-        fov_deg: 48.0,
-        auto_orbit: true,
-    },
-    WormholePreset {
-        meta: PresetMeta {
-            id: "einstein",
-            full_name: "Twin Einstein Rings",
-            short_label: "Einstein Rings",
-            hotkey: "6",
-        },
-        metric_type: 0,
-        throat_radius: 1.6,
-        throat_length: 0.25,
-        lensing_width: 0.45,
-        throat_glow: 0.12,
-        dust_density: 0.15,
-        swirl_speed: 0.85,
-        sky_intensity_a: 1.0,
-        sky_intensity_b: 1.15,
-        planet_visible: 1,
-        sky_rot_a: [0.4, 0.2],
-        sky_rot_b: [1.1, -0.15],
-        exposure: 1.05,
-        bloom: 0.48,
-        anamorphic: 0.20,
-        l: 13.0,
-        elevation_deg: 4.0,
-        azimuth_deg: -22.0,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 42.0,
-        auto_orbit: true,
-    },
-];
-
-pub fn eval_wormhole_r(l: f64, metric_type: i32, rho: f64, a: f64, big_m: f64) -> f64 {
-    if metric_type == 1 {
-        return (rho * rho + l * l).sqrt();
-    }
-    let abs_l = l.abs();
-    if abs_l <= a {
-        return rho;
-    }
-    let x = (2.0 * (abs_l - a)) / (std::f64::consts::PI * big_m.max(1e-6));
-    rho + big_m * (x * x.atan() - 0.5 * (1.0 + x * x).ln())
-}
-
-pub struct WormholeTelemetry {
-    pub l: f64,
-    pub r_of_l: f64,
-    pub drdl: f64,
-    pub region: &'static str,
-    pub throat_radius: f64,
-    pub apparent_throat_deg: f64,
-}
-
-pub fn compute_wormhole_telemetry(
-    metric_type: i32,
-    throat_radius: f64,
-    throat_length: f64,
-    lensing_width: f64,
-    l_val: f64,
-) -> WormholeTelemetry {
-    let l = if l_val.is_finite() { l_val } else { 0.0 };
-    let rho = throat_radius.max(0.25);
-    let a = throat_length.max(0.0);
-    let big_m = lensing_width.max(0.05);
-
-    let (r_of_l, drdl) = if metric_type == 1 {
-        let r = (rho * rho + l * l).sqrt();
-        (r, l / r.max(1e-8))
-    } else {
-        let abs_l = l.abs();
-        if abs_l <= a {
-            (rho, 0.0)
-        } else {
-            let x = (2.0 * (abs_l - a)) / (std::f64::consts::PI * big_m);
-            let r = rho + big_m * (x * x.atan() - 0.5 * (1.0 + x * x).ln());
-            let sign_l = if l >= 0.0 { 1.0 } else { -1.0 };
-            let slope = sign_l * (2.0 / std::f64::consts::PI) * x.atan();
-            (r, slope)
-        }
-    };
-
-    let throat_boundary = if metric_type == 0 { a.max(0.35) } else { 0.35 };
-    let region = if l.abs() <= throat_boundary {
-        "Throat"
-    } else if l > 0.0 {
-        "Universe A"
-    } else {
-        "Universe B"
-    };
-
-    let sin_half = (rho / r_of_l.max(1e-6)).clamp(0.0, 1.0);
-    let apparent_throat_deg = 2.0 * sin_half.asin() * (180.0 / std::f64::consts::PI);
-
-    WormholeTelemetry {
-        l,
-        r_of_l,
-        drdl,
-        region,
-        throat_radius: rho,
-        apparent_throat_deg,
-    }
 }
 
 fn ease_in_out_cubic(t: f32) -> f32 {
@@ -1155,168 +836,7 @@ impl Simulation for WormholeSim {
     }
 
     fn control_sections(&self) -> &'static [ControlSection] {
-        const SECTIONS: &[ControlSection] = &[
-            ControlSection {
-                id: "spacetime",
-                title: "WORMHOLE METRIC & THROAT",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "metricType",
-                        label: "Spacetime Metric",
-                        kind: ControlKind::Segmented {
-                            options: &[(0, "Interstellar"), (1, "Ellis")],
-                        },
-                    },
-                    ControlItem {
-                        key: "throatRadius",
-                        label: "Throat Radius (ρ)",
-                        kind: ControlKind::Range {
-                            min: 0.8,
-                            max: 4.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "throatLength",
-                        label: "Throat Length (a)",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 6.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "lensingWidth",
-                        label: "Lensing Width (M)",
-                        kind: ControlKind::Range {
-                            min: 0.05,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "matter",
-                title: "THROAT MATTER & DUAL UNIVERSES",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "throatGlow",
-                        label: "Refractive Throat Glow",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.5,
-                            step: 0.02,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "dustDensity",
-                        label: "Portal Dust Density",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.8,
-                            step: 0.02,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "swirlSpeed",
-                        label: "Vortex Swirl Speed",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "skyIntensityA",
-                        label: "Universe A Brightness",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "skyIntensityB",
-                        label: "Universe B Brightness",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "planetVisible",
-                        label: "Cosmic Landmarks",
-                        kind: ControlKind::Segmented {
-                            options: &[(1, "Visible"), (0, "Hidden")],
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "optics",
-                title: "OPTICS, SKY & QUALITY",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "exposure",
-                        label: "Exposure",
-                        kind: ControlKind::Range {
-                            min: 0.3,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "bloomIntensity",
-                        label: "HDR Bloom",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "anamorphicIntensity",
-                        label: "Anamorphic Streak",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.2,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "quality",
-                        label: "Ray-Trace Quality",
-                        kind: ControlKind::Segmented {
-                            options: &[(0, "Medium"), (1, "High"), (2, "Ultra Cinema")],
-                        },
-                    },
-                    ControlItem {
-                        key: "resolutionScale",
-                        label: "Render Resolution",
-                        kind: ControlKind::Segmented {
-                            options: &[(50, "0.5×"), (75, "0.75×"), (100, "1.0×")],
-                        },
-                    },
-                ],
-            },
-        ];
-        SECTIONS
+        CONTROL_SECTIONS
     }
 
     fn get_f32(&self, key: &str) -> f32 {
@@ -1329,9 +849,9 @@ impl Simulation for WormholeSim {
             "swirlSpeed" => self.swirl_speed,
             "skyIntensityA" => self.sky_intensity_a,
             "skyIntensityB" => self.sky_intensity_b,
-            "exposure" => self.exposure,
-            "bloomIntensity" => self.bloom_intensity,
-            "anamorphicIntensity" => self.anamorphic_intensity,
+            control_keys::EXPOSURE => self.exposure,
+            control_keys::BLOOM_INTENSITY => self.bloom_intensity,
+            control_keys::ANAMORPHIC_INTENSITY => self.anamorphic_intensity,
             _ => 0.0,
         }
     }
@@ -1347,15 +867,15 @@ impl Simulation for WormholeSim {
             "swirlSpeed" => self.swirl_speed = val,
             "skyIntensityA" => self.sky_intensity_a = val,
             "skyIntensityB" => self.sky_intensity_b = val,
-            "exposure" => {
+            control_keys::EXPOSURE => {
                 self.exposure = val;
                 reset_primary = false;
             }
-            "bloomIntensity" => {
+            control_keys::BLOOM_INTENSITY => {
                 self.bloom_intensity = val;
                 reset_primary = false;
             }
-            "anamorphicIntensity" => {
+            control_keys::ANAMORPHIC_INTENSITY => {
                 self.anamorphic_intensity = val;
                 reset_primary = false;
             }
@@ -1371,8 +891,8 @@ impl Simulation for WormholeSim {
         match key {
             "metricType" => self.metric_type,
             "planetVisible" => self.planet_visible,
-            "quality" => self.quality,
-            "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
+            control_keys::QUALITY => self.quality,
+            control_keys::RESOLUTION_SCALE => (self.resolution_scale * 100.0).round() as i32,
             _ => 0,
         }
     }
@@ -1381,8 +901,10 @@ impl Simulation for WormholeSim {
         match key {
             "metricType" => self.metric_type = val,
             "planetVisible" => self.planet_visible = val,
-            "quality" => self.quality = val,
-            "resolutionScale" => self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0),
+            control_keys::QUALITY => self.quality = val,
+            control_keys::RESOLUTION_SCALE => {
+                self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0)
+            }
             _ => {}
         }
         if key == "metricType" || key == "planetVisible" {
@@ -1401,9 +923,9 @@ impl Simulation for WormholeSim {
             "swirlSpeed" => format!("{:.2}×", self.swirl_speed),
             "skyIntensityA" => format!("{:.2}", self.sky_intensity_a),
             "skyIntensityB" => format!("{:.2}", self.sky_intensity_b),
-            "exposure" => format!("{:.2}", self.exposure),
-            "bloomIntensity" => format!("{:.2}", self.bloom_intensity),
-            "anamorphicIntensity" => format!("{:.2}", self.anamorphic_intensity),
+            control_keys::EXPOSURE => format!("{:.2}", self.exposure),
+            control_keys::BLOOM_INTENSITY => format!("{:.2}", self.bloom_intensity),
+            control_keys::ANAMORPHIC_INTENSITY => format!("{:.2}", self.anamorphic_intensity),
             _ => String::new(),
         }
     }

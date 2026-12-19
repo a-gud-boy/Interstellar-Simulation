@@ -526,8 +526,8 @@ export class Renderer extends BaseWebGPURenderer {
     const distLy = Number.isFinite(tel?.distanceLy) ? tel.distanceLy : 0.0;
     const tYr = Number.isFinite(tel?.properTimeYr) ? tel.properTimeYr : 0.0;
     const shipPosPc = tYr > 0.0
-      ? (distLy / 3.26156) % 600.0
-      : ((Math.max(0.0, simTime) * (Number(tel?.visualPace) || 1.6) * 0.045) % 600.0);
+      ? (distLy / 3.26156) % 12000.0
+      : ((Math.max(0.0, simTime) * (Number(tel?.visualPace) || 1.6) * 0.045) % 12000.0);
 
     f[40] = Number.isFinite(Number(state?.beamingGain)) ? Number(state.beamingGain) : 1.0;
     f[41] = Number.isFinite(Number(state?.cmbTempScale)) ? Number(state.cmbTempScale) : 1.0;

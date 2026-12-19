@@ -565,6 +565,7 @@ console.log('\n=== 5. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
     const magic = dv.getUint32(0, true);
     const version = dv.getUint32(4, true);
     const count = dv.getUint32(8, true);
+    const flags = dv.getUint32(12, true);
     const expectedBytes = 16 + count * 16;
     const siriusX = dv.getFloat32(16, true);
     const siriusY = dv.getFloat32(20, true);
@@ -573,17 +574,29 @@ console.log('\n=== 5. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
     const siriusDist = Math.hypot(siriusX, siriusY, siriusZ);
     const siriusTeff = siriusMeta & 0xffff;
     const siriusMv = (siriusMeta >>> 16) * 0.001 - 12.0;
+    // Expected pre-baked sky-frame coordinates for Sirius A (RA=101.2872°, Dec=-16.7161°, d=2.637 pc)
+    const sRa = 101.2872 * (Math.PI / 180);
+    const sDec = -16.7161 * (Math.PI / 180);
+    const sIcrsX = 2.637 * Math.cos(sDec) * Math.cos(sRa);
+    const sIcrsY = 2.637 * Math.cos(sDec) * Math.sin(sRa);
+    const sIcrsZ = 2.637 * Math.sin(sDec);
+    const expSkyX = -0.0548755604 * sIcrsX - 0.8734370902 * sIcrsY - 0.4838350155 * sIcrsZ;
+    const expSkyY = -0.8676661490 * sIcrsX - 0.1980763734 * sIcrsY + 0.4559837762 * sIcrsZ;
+    const expSkyZ = -(0.4941094279 * sIcrsX - 0.4448296300 * sIcrsY + 0.7469822445 * sIcrsZ);
+    const skyErr = Math.hypot(siriusX - expSkyX, siriusY - expSkyY, siriusZ - expSkyZ);
     catalogOk =
       magic === 0x52415453 &&
       version === 1 &&
+      flags === 1 &&
       count === 65536 &&
       catBuf.byteLength === expectedBytes &&
       Math.abs(siriusDist - 2.637) < 0.02 &&
+      skyErr < 1e-3 &&
       Math.abs(siriusTeff - 9940) <= 2 &&
       Math.abs(siriusMv - 1.42) < 0.01;
-    catDetail = `stars=${count}, bytes=${catBuf.byteLength}, Sirius d=${siriusDist.toFixed(3)}pc Teff=${siriusTeff}K Mv=${siriusMv.toFixed(2)}`;
+    catDetail = `stars=${count}, bytes=${catBuf.byteLength}, Sirius d=${siriusDist.toFixed(3)}pc skyErr=${skyErr.toExponential(1)} Teff=${siriusTeff}K Mv=${siriusMv.toFixed(2)}`;
   }
-  assert(catalogOk, 'star_catalog.bin binary 3D ICRS catalog valid (65,536 stars, Sirius anchor exact)', catDetail);
+  assert(catalogOk, 'star_catalog.bin binary 3D sky-frame catalog valid (65,536 stars, pre-baked Sirius anchor exact)', catDetail);
 
   const starCatWgsl = fs.readFileSync(path.join(ROOT, 'src/shaders/star_catalog.wgsl'), 'utf8');
   const starCatWrapper = (await import(path.join(ROOT, 'src/shaders/star_catalog.wgsl.js'))).STAR_CATALOG_WGSL;
@@ -593,12 +606,15 @@ console.log('\n=== 5. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
       starCatWgsl.includes('fn cs_transform_cull') &&
       starCatWgsl.includes('fn vs_star') &&
       starCatWgsl.includes('fn fs_star') &&
+      !starCatWgsl.includes('fn icrsToSkyFrame') &&
+      starCatWgsl.includes('round(relPos.z / wrapSpan) * wrapSpan') &&
+      starCatWgsl.includes('wrapFade') &&
       !/\btextureSample\s*\(/.test(starCatWgsl) &&
       !forbiddenGlsl.test(starCatWgsl) &&
       wgslSrc.includes('@group(1) @binding(0) var uCatalogTex: texture_2d<f32>;') &&
       'catalogMode' in DEFAULT_STATE &&
       hudSrc.includes("key: 'catalogMode'"),
-    'star_catalog.wgsl compute/quad shaders, @group(1) uCatalogTex binding, and HUD catalogMode toggle valid'
+    'star_catalog.wgsl compute/quad shaders (pre-baked sky-frame, toroidal parallax wrap), @group(1) uCatalogTex binding, and HUD catalogMode toggle valid'
   );
 
   const lutsMod = await import(path.resolve(ROOT, '../../shared/assets/physicalLuts.js'));

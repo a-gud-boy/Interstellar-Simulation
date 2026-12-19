@@ -1,38 +1,20 @@
+pub mod physics;
+pub mod presets;
+
+pub use physics::*;
+pub use presets::*;
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::assets::star_catalog;
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{SharedGpuAssets, StarflightPipelines};
 use crate::sims::{
-    ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
-    SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
+    ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation, SpecialActionUi,
+    StepOutcome, TelemetryCell, control_keys, ease_out_cubic, step_critically_damped,
     wrap_angle_delta,
 };
-
-const DEG2RAD: f32 = std::f32::consts::PI / 180.0;
-
-const C_MS: f64 = 299792458.0;
-const G0_MS2: f64 = 9.80665;
-const SECONDS_PER_YEAR: f64 = 31557600.0;
-const ACCEL_1G_PER_YR: f64 = (G0_MS2 * SECONDS_PER_YEAR) / C_MS;
-const T_CMB_K: f64 = 2.7255;
-const MAX_RAPIDITY: f64 = 7.65;
-const BRACHISTOCHRONE_HALF_TAU_BASE_YR: f64 = 3.2;
-const FLIGHT_PERIOD_Z: f32 = 34.0 * 16.0;
-
-const MIN_LOOK_PITCH: f32 = -85.0 * DEG2RAD;
-const MAX_LOOK_PITCH: f32 = 85.0 * DEG2RAD;
-const MIN_ROLL: f32 = -90.0 * DEG2RAD;
-const MAX_ROLL: f32 = 90.0 * DEG2RAD;
-const MIN_FOV: f32 = 8.0 * DEG2RAD;
-const MAX_FOV: f32 = 95.0 * DEG2RAD;
-
-const SPRING_OMEGA: f32 = 13.5;
-const AUTO_PAN_YAW_AMP: f32 = 18.0 * DEG2RAD;
-const AUTO_PAN_PITCH_AMP: f32 = 5.0 * DEG2RAD;
-const AUTO_PAN_YAW_FREQ: f32 = 0.24;
-const AUTO_PAN_PITCH_FREQ: f32 = 0.37;
-const INTERACTION_COOLDOWN: f32 = 2.4;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -48,414 +30,6 @@ struct StarflightUniforms {
     sky_params: [f32; 4],
     quality_params: [f32; 4],
     extra_params: [f32; 4],
-}
-
-#[derive(Clone, Copy)]
-struct StarflightPreset {
-    meta: PresetMeta,
-    flight_mode: i32,
-    rapidity: f32,
-    proper_accel_g: f32,
-    proper_time_yr: f32,
-    flight_dir: i32,
-    aberration_mode: i32,
-    geometry_visibility: f32,
-    dust_density: f32,
-    cmb_visibility: f32,
-    star_density: f32,
-    uv_ir_gain: f32,
-    doppler_strength: f32,
-    dust_streak_scale: f32,
-    beaming_gain: f32,
-    cmb_temp_scale: f32,
-    sky_intensity: f32,
-    sky_mode: i32,
-    sky_rot: [f32; 2],
-    exposure: f32,
-    bloom: f32,
-    anamorphic: f32,
-    look_yaw_deg: f32,
-    look_pitch_deg: f32,
-    roll_deg: f32,
-    fov_deg: f32,
-    auto_orbit: bool,
-}
-
-pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
-    PRESETS
-        .iter()
-        .enumerate()
-        .map(|(index, p)| super::PresetOracleRow {
-            sim: "starflight",
-            index,
-            id: p.meta.id,
-            exposure: p.exposure as f64,
-            fov_deg: p.fov_deg as f64,
-            key_name: "rapidity",
-            key_value: p.rapidity as f64,
-        })
-        .collect()
-}
-
-const PRESETS: [StarflightPreset; 6] = [
-    StarflightPreset {
-        meta: PresetMeta {
-            id: "sub_rel",
-            full_name: "0.50c Sub-Relativistic",
-            short_label: "0.50c Cruise",
-            hotkey: "1",
-        },
-        flight_mode: 0,
-        rapidity: 0.549306,
-        proper_accel_g: 1.0,
-        proper_time_yr: 0.0,
-        flight_dir: 1,
-        aberration_mode: 1,
-        geometry_visibility: 1.3,
-        dust_density: 0.9,
-        cmb_visibility: 0.55,
-        star_density: 1.15,
-        uv_ir_gain: 1.0,
-        doppler_strength: 1.0,
-        dust_streak_scale: 1.0,
-        beaming_gain: 1.0,
-        cmb_temp_scale: 1.0,
-        sky_intensity: 0.95,
-        sky_mode: 0,
-        sky_rot: [0.32, 0.14],
-        exposure: 1.08,
-        bloom: 0.62,
-        anamorphic: 0.36,
-        look_yaw_deg: 18.0,
-        look_pitch_deg: 2.0,
-        roll_deg: 0.0,
-        fov_deg: 54.0,
-        auto_orbit: false,
-    },
-    StarflightPreset {
-        meta: PresetMeta {
-            id: "headlight_90",
-            full_name: "0.90c Headlight Cone",
-            short_label: "0.90c Cone",
-            hotkey: "2",
-        },
-        flight_mode: 0,
-        rapidity: 1.472219,
-        proper_accel_g: 1.0,
-        proper_time_yr: 0.0,
-        flight_dir: 1,
-        aberration_mode: 1,
-        geometry_visibility: 1.25,
-        dust_density: 1.15,
-        cmb_visibility: 0.75,
-        star_density: 1.25,
-        uv_ir_gain: 1.20,
-        doppler_strength: 1.0,
-        dust_streak_scale: 1.0,
-        beaming_gain: 1.0,
-        cmb_temp_scale: 1.0,
-        sky_intensity: 0.95,
-        sky_mode: 0,
-        sky_rot: [0.22, 0.16],
-        exposure: 1.08,
-        bloom: 0.62,
-        anamorphic: 0.36,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 1.5,
-        roll_deg: 0.0,
-        fov_deg: 64.0,
-        auto_orbit: false,
-    },
-    StarflightPreset {
-        meta: PresetMeta {
-            id: "uv_milkyway",
-            full_name: "0.995c UV Milky Way",
-            short_label: "0.995c UV Sky",
-            hotkey: "3",
-        },
-        flight_mode: 0,
-        rapidity: 2.993223,
-        proper_accel_g: 1.0,
-        proper_time_yr: 0.0,
-        flight_dir: 1,
-        aberration_mode: 1,
-        geometry_visibility: 0.9,
-        dust_density: 1.25,
-        cmb_visibility: 1.05,
-        star_density: 1.45,
-        uv_ir_gain: 1.60,
-        doppler_strength: 1.0,
-        dust_streak_scale: 1.0,
-        beaming_gain: 1.0,
-        cmb_temp_scale: 1.0,
-        sky_intensity: 0.95,
-        sky_mode: 0,
-        sky_rot: [0.18, 0.14],
-        exposure: 1.08,
-        bloom: 0.62,
-        anamorphic: 0.36,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 58.0,
-        auto_orbit: false,
-    },
-    StarflightPreset {
-        meta: PresetMeta {
-            id: "cmb_glow",
-            full_name: "0.9999c CMB Glow",
-            short_label: "0.9999c CMB",
-            hotkey: "4",
-        },
-        flight_mode: 0,
-        rapidity: 4.951744,
-        proper_accel_g: 1.0,
-        proper_time_yr: 0.0,
-        flight_dir: 1,
-        aberration_mode: 1,
-        geometry_visibility: 0.35,
-        dust_density: 0.70,
-        cmb_visibility: 1.85,
-        star_density: 1.35,
-        uv_ir_gain: 1.65,
-        doppler_strength: 1.0,
-        dust_streak_scale: 1.0,
-        beaming_gain: 1.0,
-        cmb_temp_scale: 1.0,
-        sky_intensity: 0.95,
-        sky_mode: 0,
-        sky_rot: [0.18, 0.14],
-        exposure: 1.08,
-        bloom: 0.62,
-        anamorphic: 0.36,
-        look_yaw_deg: 0.0,
-        look_pitch_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 34.0,
-        auto_orbit: false,
-    },
-    StarflightPreset {
-        meta: PresetMeta {
-            id: "aft_redshift",
-            full_name: "Aft Redshift View",
-            short_label: "Aft Window",
-            hotkey: "5",
-        },
-        flight_mode: 0,
-        rapidity: 1.589027,
-        proper_accel_g: 1.0,
-        proper_time_yr: 0.0,
-        flight_dir: 1,
-        aberration_mode: 1,
-        geometry_visibility: 1.25,
-        dust_density: 1.0,
-        cmb_visibility: 0.45,
-        star_density: 1.30,
-        uv_ir_gain: 1.80,
-        doppler_strength: 1.0,
-        dust_streak_scale: 1.0,
-        beaming_gain: 1.0,
-        cmb_temp_scale: 1.0,
-        sky_intensity: 0.95,
-        sky_mode: 0,
-        sky_rot: [0.22, 0.16],
-        exposure: 1.08,
-        bloom: 0.62,
-        anamorphic: 0.36,
-        look_yaw_deg: 180.0,
-        look_pitch_deg: 2.0,
-        roll_deg: 0.0,
-        fov_deg: 56.0,
-        auto_orbit: false,
-    },
-    StarflightPreset {
-        meta: PresetMeta {
-            id: "brachistochrone",
-            full_name: "1g Brachistochrone Cruise",
-            short_label: "1g Cruise",
-            hotkey: "6",
-        },
-        flight_mode: 1,
-        rapidity: 1.3935,
-        proper_accel_g: 1.0,
-        proper_time_yr: 1.35,
-        flight_dir: 1,
-        aberration_mode: 1,
-        geometry_visibility: 1.25,
-        dust_density: 1.20,
-        cmb_visibility: 1.0,
-        star_density: 1.30,
-        uv_ir_gain: 1.25,
-        doppler_strength: 1.0,
-        dust_streak_scale: 1.0,
-        beaming_gain: 1.0,
-        cmb_temp_scale: 1.0,
-        sky_intensity: 0.95,
-        sky_mode: 0,
-        sky_rot: [0.22, 0.16],
-        exposure: 1.08,
-        bloom: 0.62,
-        anamorphic: 0.36,
-        look_yaw_deg: 12.0,
-        look_pitch_deg: 2.0,
-        roll_deg: 0.0,
-        fov_deg: 58.0,
-        auto_orbit: false,
-    },
-];
-
-#[derive(Clone, Copy, Debug)]
-pub struct Kinematics {
-    pub rapidity: f64,
-    pub beta: f64,
-    pub gamma: f64,
-    pub one_minus_beta: f64,
-    pub doppler_fwd: f64,
-    pub doppler_aft: f64,
-    pub headlight_half_angle_deg: f64,
-    pub terrell_rotation_deg: f64,
-}
-
-pub fn kinematics_from_rapidity(rapidity: f64) -> Kinematics {
-    let eta = rapidity.clamp(0.0, MAX_RAPIDITY);
-    let beta = eta.tanh();
-    let gamma = eta.cosh();
-    let one_minus_beta = (-eta).exp() / gamma;
-    let doppler_fwd = eta.exp();
-    let doppler_aft = (-eta).exp();
-    let headlight_half_angle_deg = beta.clamp(-1.0, 1.0).acos().to_degrees();
-    let terrell_rotation_deg = beta.clamp(-1.0, 1.0).asin().to_degrees();
-    Kinematics {
-        rapidity: eta,
-        beta,
-        gamma,
-        one_minus_beta,
-        doppler_fwd,
-        doppler_aft,
-        headlight_half_angle_deg,
-        terrell_rotation_deg,
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct StarflightTelemetry {
-    pub effective_rapidity: f64,
-    pub eff_beta: f64,
-    pub eff_gamma: f64,
-    pub eff_one_minus_beta: f64,
-    pub true_rapidity: f64,
-    pub true_beta: f64,
-    pub true_gamma: f64,
-    pub true_doppler_fwd: f64,
-    pub true_doppler_aft: f64,
-    pub cmb_peak_temp_k: f64,
-    pub coord_time_yr: f64,
-    pub distance_ly: f64,
-    pub visual_pace: f64,
-    pub phase_label: &'static str,
-    pub aberration_strength: f64,
-}
-
-fn compute_brachistochrone_full(
-    proper_time_yr: f64,
-    accel_g: f64,
-) -> (f64, f64, f64, &'static str) {
-    let tau = proper_time_yr.max(0.0);
-    let safe_accel = accel_g.max(0.05);
-    let half_tau = (BRACHISTOCHRONE_HALF_TAU_BASE_YR / safe_accel).max(0.25);
-    let alpha = safe_accel * ACCEL_1G_PER_YR;
-
-    let integrate_half_leg = |dur: f64| -> (f64, f64) {
-        let d = dur.max(0.0);
-        let tau_cap = MAX_RAPIDITY / alpha;
-        if d <= tau_cap {
-            let eta = alpha * d;
-            (eta.sinh() / alpha, (eta.cosh() - 1.0) / alpha)
-        } else {
-            let coast = d - tau_cap;
-            (
-                MAX_RAPIDITY.sinh() / alpha + MAX_RAPIDITY.cosh() * coast,
-                (MAX_RAPIDITY.cosh() - 1.0) / alpha + MAX_RAPIDITY.sinh() * coast,
-            )
-        }
-    };
-
-    let (full_half_t, full_half_x) = integrate_half_leg(half_tau);
-    if tau <= 0.0 {
-        return (0.0, 0.0, 0.0, "accel");
-    }
-
-    let n_full_half = (tau / half_tau).floor() as i64;
-    let tau_in_half = (tau - (n_full_half as f64) * half_tau).max(0.0);
-    let is_odd_half = (n_full_half % 2) == 1;
-
-    let (phase, tau_leg, partial_t, partial_x) = if tau_in_half == 0.0 && is_odd_half {
-        ("accel", half_tau, 0.0, 0.0)
-    } else if is_odd_half {
-        let rem_tau = (half_tau - tau_in_half).max(0.0);
-        let (rem_t, rem_x) = integrate_half_leg(rem_tau);
-        ("decel", rem_tau, full_half_t - rem_t, full_half_x - rem_x)
-    } else {
-        let (prog_t, prog_x) = integrate_half_leg(tau_in_half);
-        ("accel", tau_in_half, prog_t, prog_x)
-    };
-
-    let rapidity = (alpha * tau_leg).min(MAX_RAPIDITY);
-    let coord_time_yr = (n_full_half as f64) * full_half_t + partial_t;
-    let distance_ly = (n_full_half as f64) * full_half_x + partial_x;
-    (rapidity, coord_time_yr, distance_ly, phase)
-}
-
-pub fn compute_brachistochrone_rapidity_and_coord_time(
-    proper_time_yr: f64,
-    accel_g: f64,
-) -> (f64, f64, &'static str) {
-    let (rapidity, coord_time_yr, _, phase) = compute_brachistochrone_full(proper_time_yr, accel_g);
-    (rapidity, coord_time_yr, phase)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn compute_starflight_telemetry(
-    flight_mode: i32,
-    rapidity_state: f64,
-    proper_accel_g: f64,
-    proper_time_yr: f64,
-    aberration_mode: i32,
-    cmb_temp_scale: f64,
-) -> StarflightTelemetry {
-    let safe_accel = proper_accel_g.clamp(0.05, 20.0);
-    let tau = proper_time_yr.max(0.0);
-    let (rapidity, coord_time_yr, distance_ly, phase_label) = if flight_mode == 1 {
-        compute_brachistochrone_full(tau, safe_accel)
-    } else {
-        let eta = rapidity_state.clamp(0.0, MAX_RAPIDITY);
-        (eta, tau * eta.cosh(), tau * eta.sinh(), "cruise")
-    };
-
-    let aberration_strength = if aberration_mode == 0 { 0.0 } else { 1.0 };
-    let effective_rapidity = if aberration_mode == 0 { 0.0 } else { rapidity };
-    let eff_kin = kinematics_from_rapidity(effective_rapidity);
-    let true_kin = kinematics_from_rapidity(rapidity);
-    let visual_pace = 1.6 + (11.5 * true_kin.rapidity.min(3.5)) / 3.5 + 0.8 * true_kin.beta;
-    let scale = cmb_temp_scale.max(0.1);
-
-    StarflightTelemetry {
-        effective_rapidity: eff_kin.rapidity,
-        eff_beta: eff_kin.beta,
-        eff_gamma: eff_kin.gamma,
-        eff_one_minus_beta: eff_kin.one_minus_beta,
-        true_rapidity: true_kin.rapidity,
-        true_beta: true_kin.beta,
-        true_gamma: true_kin.gamma,
-        true_doppler_fwd: true_kin.doppler_fwd,
-        true_doppler_aft: true_kin.doppler_aft,
-        cmb_peak_temp_k: T_CMB_K * scale * eff_kin.doppler_fwd,
-        coord_time_yr,
-        distance_ly,
-        visual_pace,
-        phase_label,
-        aberration_strength,
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1122,9 +696,9 @@ impl StarflightSim {
             -1.0_f32
         };
         let ship_pos_pc = if self.proper_time_yr > 0.0 {
-            ((tel.distance_ly / 3.26156) as f32) % 600.0
+            ((tel.distance_ly / 3.26156) as f32) % 12000.0
         } else {
-            (self.sim_time.max(0.0) * (tel.visual_pace as f32) * 0.045) % 600.0
+            (self.sim_time.max(0.0) * (tel.visual_pace as f32) * 0.045) % 12000.0
         };
         let catalog_mode_f = if self.catalog_mode != 0 { 1.0 } else { 0.0 };
 
@@ -1195,6 +769,113 @@ impl StarflightSim {
                 catalog_mode_f,
                 ship_pos_pc,
             ],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_inner(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        mut profiler: Option<&mut GpuPassProfiler>,
+        fallback_render_ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let w = render_width.max(1);
+        let h = render_height.max(1);
+        if self.catalog_tex_size != (w, h) {
+            let (tex, view, bg) =
+                create_catalog_target(&assets.device, &self.pipes.extra_bgl, w, h);
+            self.catalog_tex = tex;
+            self.catalog_view = view;
+            self.extra_bg = bg;
+            self.catalog_tex_size = (w, h);
+        }
+
+        let is_progressive = self.paused && !self.camera.moved;
+        let ubo_data = self.build_uniforms(
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            is_progressive,
+        );
+        assets
+            .queue
+            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
+
+        if self.catalog_mode != 0 {
+            let reset_args: [u32; 4] = [6, 0, 0, 0];
+            assets
+                .queue
+                .write_buffer(&self.indirect_buf, 0, bytemuck::cast_slice(&reset_args));
+            {
+                let ts_cull = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
+                let mut cull_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("star-catalog-cull"),
+                    timestamp_writes: ts_cull,
+                });
+                cull_pass.set_pipeline(&self.pipes.cull_pipeline);
+                cull_pass.set_bind_group(0, &self.cull_bg, &[]);
+                cull_pass.dispatch_workgroups(self.catalog_count.div_ceil(128), 1, 1);
+            }
+            {
+                let ts_quad = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.timestamp_writes_for(PassCategory::Raymarch));
+                let mut cat_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("star-catalog-quads"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.catalog_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: ts_quad,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                cat_pass.set_pipeline(&self.pipes.quad_pipeline);
+                cat_pass.set_bind_group(0, &self.quad_bg, &[]);
+                cat_pass.draw_indirect(&self.indirect_buf, 0);
+            }
+        }
+
+        {
+            let render_ts = profiler
+                .and_then(|p| p.timestamp_writes_for(PassCategory::Raymarch))
+                .or(fallback_render_ts);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("starflight-raytrace"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: render_ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipes.render_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &self.extra_bg, &[]);
+            pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
+            pass.draw(0..3, 0..1);
         }
     }
 }
@@ -1351,189 +1032,7 @@ impl Simulation for StarflightSim {
     }
 
     fn control_sections(&self) -> &'static [ControlSection] {
-        const SECTIONS: &[ControlSection] = &[
-            ControlSection {
-                id: "flight",
-                title: "RELATIVISTIC FLIGHT",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "flightMode",
-                        label: "Flight Mode",
-                        kind: ControlKind::Segmented {
-                            options: &[(0, "Manual v/c"), (1, "1g Accel")],
-                        },
-                    },
-                    ControlItem {
-                        key: "rapidity",
-                        label: "Rapidity / Velocity (η · v/c)",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 7.65,
-                            step: 0.01,
-                            hints: Some(["0.00c (Rest)", "0.9999996c (γ 1050)"]),
-                        },
-                    },
-                    ControlItem {
-                        key: "properAccelG",
-                        label: "Proper Acceleration",
-                        kind: ControlKind::Range {
-                            min: 0.1,
-                            max: 5.0,
-                            step: 0.1,
-                            hints: Some(["0.1 g", "5.0 g"]),
-                        },
-                    },
-                    ControlItem {
-                        key: "flightDir",
-                        label: "Thrust Direction",
-                        kind: ControlKind::Segmented {
-                            options: &[(1, "Forward"), (-1, "Reverse")],
-                        },
-                    },
-                    ControlItem {
-                        key: "aberrationMode",
-                        label: "Lorentz Aberration",
-                        kind: ControlKind::Segmented {
-                            options: &[(1, "Exact SR"), (0, "Rest Frame")],
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "spectral",
-                title: "SPECTRAL SKY & FOREGROUND",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "cmbVisibility",
-                        label: "CMB Shell Gain",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "catalogMode",
-                        label: "Starfield Source",
-                        kind: ControlKind::Segmented {
-                            options: &[(1, "Real Catalog"), (0, "Procedural")],
-                        },
-                    },
-                    ControlItem {
-                        key: "starDensity",
-                        label: "Starfield Density",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "uvIrGain",
-                        label: "UV / IR Star Shift Gain",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "geometryVisibility",
-                        label: "Terrell Beacons & Rings",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "dustDensity",
-                        label: "Hydrogen Dust Streaks",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "optics",
-                title: "OPTICS, SKY & QUALITY",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "exposure",
-                        label: "Exposure",
-                        kind: ControlKind::Range {
-                            min: 0.3,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "bloomIntensity",
-                        label: "HDR Bloom",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "anamorphicIntensity",
-                        label: "Anamorphic Streak",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.2,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "skyIntensity",
-                        label: "Sky Brightness",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "skyMode",
-                        label: "Background Sky Source",
-                        kind: ControlKind::Select {
-                            options: &[(0, "4K Milky Way"), (1, "Procedural")],
-                        },
-                    },
-                    ControlItem {
-                        key: "quality",
-                        label: "Ray-Trace Quality",
-                        kind: ControlKind::Segmented {
-                            options: &[(0, "Performance"), (1, "Balanced"), (2, "Cinema")],
-                        },
-                    },
-                    ControlItem {
-                        key: "resolutionScale",
-                        label: "Render Resolution",
-                        kind: ControlKind::Segmented {
-                            options: &[(50, "0.5×"), (75, "0.75×"), (100, "1.0×")],
-                        },
-                    },
-                ],
-            },
-        ];
-        SECTIONS
+        CONTROL_SECTIONS
     }
 
     fn get_f32(&self, key: &str) -> f32 {
@@ -1545,10 +1044,10 @@ impl Simulation for StarflightSim {
             "uvIrGain" => self.uv_ir_gain,
             "geometryVisibility" => self.geometry_visibility,
             "dustDensity" => self.dust_density,
-            "exposure" => self.exposure,
-            "bloomIntensity" => self.bloom_intensity,
-            "anamorphicIntensity" => self.anamorphic_intensity,
-            "skyIntensity" => self.sky_intensity,
+            control_keys::EXPOSURE => self.exposure,
+            control_keys::BLOOM_INTENSITY => self.bloom_intensity,
+            control_keys::ANAMORPHIC_INTENSITY => self.anamorphic_intensity,
+            control_keys::SKY_INTENSITY => self.sky_intensity,
             _ => 0.0,
         }
     }
@@ -1573,19 +1072,19 @@ impl Simulation for StarflightSim {
             "uvIrGain" => self.uv_ir_gain = val,
             "geometryVisibility" => self.geometry_visibility = val,
             "dustDensity" => self.dust_density = val,
-            "exposure" => {
+            control_keys::EXPOSURE => {
                 self.exposure = val;
                 reset_primary = false;
             }
-            "bloomIntensity" => {
+            control_keys::BLOOM_INTENSITY => {
                 self.bloom_intensity = val;
                 reset_primary = false;
             }
-            "anamorphicIntensity" => {
+            control_keys::ANAMORPHIC_INTENSITY => {
                 self.anamorphic_intensity = val;
                 reset_primary = false;
             }
-            "skyIntensity" => self.sky_intensity = val,
+            control_keys::SKY_INTENSITY => self.sky_intensity = val,
             _ => {}
         }
         if reset_primary {
@@ -1600,9 +1099,9 @@ impl Simulation for StarflightSim {
             "flightDir" => self.flight_dir,
             "aberrationMode" => self.aberration_mode,
             "catalogMode" => self.catalog_mode,
-            "skyMode" => self.sky_mode,
-            "quality" => self.quality,
-            "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
+            control_keys::SKY_MODE => self.sky_mode,
+            control_keys::QUALITY => self.quality,
+            control_keys::RESOLUTION_SCALE => (self.resolution_scale * 100.0).round() as i32,
             _ => 0,
         }
     }
@@ -1627,9 +1126,11 @@ impl Simulation for StarflightSim {
             "catalogMode" => {
                 self.catalog_mode = if val == 0 { 0 } else { 1 };
             }
-            "skyMode" => self.sky_mode = val,
-            "quality" => self.quality = val,
-            "resolutionScale" => self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0),
+            control_keys::SKY_MODE => self.sky_mode = val,
+            control_keys::QUALITY => self.quality = val,
+            control_keys::RESOLUTION_SCALE => {
+                self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0)
+            }
             _ => {}
         }
         true
@@ -1655,10 +1156,10 @@ impl Simulation for StarflightSim {
             "uvIrGain" => format!("{:.2}", self.uv_ir_gain),
             "geometryVisibility" => format!("{:.2}", self.geometry_visibility),
             "dustDensity" => format!("{:.2}", self.dust_density),
-            "exposure" => format!("{:.2}", self.exposure),
-            "bloomIntensity" => format!("{:.2}", self.bloom_intensity),
-            "anamorphicIntensity" => format!("{:.2}", self.anamorphic_intensity),
-            "skyIntensity" => format!("{:.2}", self.sky_intensity),
+            control_keys::EXPOSURE => format!("{:.2}", self.exposure),
+            control_keys::BLOOM_INTENSITY => format!("{:.2}", self.bloom_intensity),
+            control_keys::ANAMORPHIC_INTENSITY => format!("{:.2}", self.anamorphic_intensity),
+            control_keys::SKY_INTENSITY => format!("{:.2}", self.sky_intensity),
             _ => String::new(),
         }
     }
@@ -1831,6 +1332,32 @@ impl Simulation for StarflightSim {
         true
     }
 
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        _dt: f32,
+        _hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            profiler,
+            None,
+        );
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1844,88 +1371,16 @@ impl Simulation for StarflightSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let w = render_width.max(1);
-        let h = render_height.max(1);
-        if self.catalog_tex_size != (w, h) {
-            let (tex, view, bg) =
-                create_catalog_target(&assets.device, &self.pipes.extra_bgl, w, h);
-            self.catalog_tex = tex;
-            self.catalog_view = view;
-            self.extra_bg = bg;
-            self.catalog_tex_size = (w, h);
-        }
-
-        let is_progressive = self.paused && !self.camera.moved;
-        let ubo_data = self.build_uniforms(
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
             render_width,
             render_height,
             frame_index,
             jitter,
-            is_progressive,
+            None,
+            timestamp_writes,
         );
-        assets
-            .queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
-
-        if self.catalog_mode != 0 {
-            let reset_args: [u32; 4] = [6, 0, 0, 0];
-            assets
-                .queue
-                .write_buffer(&self.indirect_buf, 0, bytemuck::cast_slice(&reset_args));
-            {
-                let mut cull_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("star-catalog-cull"),
-                    timestamp_writes: None,
-                });
-                cull_pass.set_pipeline(&self.pipes.cull_pipeline);
-                cull_pass.set_bind_group(0, &self.cull_bg, &[]);
-                cull_pass.dispatch_workgroups(self.catalog_count.div_ceil(128), 1, 1);
-            }
-            {
-                let mut cat_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("star-catalog-quads"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.catalog_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                cat_pass.set_pipeline(&self.pipes.quad_pipeline);
-                cat_pass.set_bind_group(0, &self.quad_bg, &[]);
-                cat_pass.draw_indirect(&self.indirect_buf, 0);
-            }
-        }
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("starflight-raytrace"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipes.render_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, &self.extra_bg, &[]);
-            pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
-            pass.draw(0..3, 0..1);
-        }
     }
 }

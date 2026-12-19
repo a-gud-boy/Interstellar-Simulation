@@ -1,4 +1,4 @@
-use crate::sims::{ControlItem, ControlKind, ControlSection, PresetMeta};
+use crate::sims::{ControlItem, ControlKind, ControlSection, PresetMeta, control_keys};
 
 #[derive(Clone, Copy)]
 pub(super) struct TdePreset {
@@ -405,7 +405,7 @@ pub(super) const STREAM_CONTROLS: &[ControlItem] = &[
 
 pub(super) const OPTICS_CONTROLS: &[ControlItem] = &[
     ControlItem {
-        key: "exposure",
+        key: control_keys::EXPOSURE,
         label: "Exposure",
         kind: ControlKind::Range {
             min: 0.4,
@@ -415,7 +415,7 @@ pub(super) const OPTICS_CONTROLS: &[ControlItem] = &[
         },
     },
     ControlItem {
-        key: "bloomIntensity",
+        key: control_keys::BLOOM_INTENSITY,
         label: "HDR Bloom Intensity",
         kind: ControlKind::Range {
             min: 0.0,
@@ -425,7 +425,7 @@ pub(super) const OPTICS_CONTROLS: &[ControlItem] = &[
         },
     },
     ControlItem {
-        key: "anamorphicIntensity",
+        key: control_keys::ANAMORPHIC_INTENSITY,
         label: "Anamorphic Streak",
         kind: ControlKind::Range {
             min: 0.0,
@@ -435,7 +435,7 @@ pub(super) const OPTICS_CONTROLS: &[ControlItem] = &[
         },
     },
     ControlItem {
-        key: "skyIntensity",
+        key: control_keys::SKY_INTENSITY,
         label: "Sky & Starlight Brightness",
         kind: ControlKind::Range {
             min: 0.0,
@@ -445,21 +445,21 @@ pub(super) const OPTICS_CONTROLS: &[ControlItem] = &[
         },
     },
     ControlItem {
-        key: "skyMode",
+        key: control_keys::SKY_MODE,
         label: "Background Environment",
         kind: ControlKind::Select {
             options: SKY_OPTIONS,
         },
     },
     ControlItem {
-        key: "quality",
+        key: control_keys::QUALITY,
         label: "Geodesic Step Precision",
         kind: ControlKind::Segmented {
             options: QUALITY_OPTIONS,
         },
     },
     ControlItem {
-        key: "resolutionScale",
+        key: control_keys::RESOLUTION_SCALE,
         label: "Render Resolution Scale",
         kind: ControlKind::Segmented {
             options: SCALE_OPTIONS,

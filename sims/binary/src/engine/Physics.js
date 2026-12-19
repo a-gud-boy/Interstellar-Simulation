@@ -341,6 +341,21 @@ export function evalCartesianTTGW(x, y, z, vx, vy, vz, bin, gwAmplitude = 0.0) {
   const dSdPhi = s * C1 + c * C2; // dS/dR = 2 * omegaWave * dSdPhi at fixed n, v_perp
 
   const radialCoeff = 0.5 * (2.0 * omegaWave * A * dSdPhi + dAdR * S);
+  const hvx = c * vpx - s * vpz;
+  const hvz = -s * vpx - c * vpz;
+  const hnx = c * nx - s * nz;
+  const hnz = -s * nx - c * nz;
+  const sn = c * qn - s * un;
+  const hvDotN = hvx * nx + hvz * nz;
+  const vCoeff = -(2.0 * hvDotN + vn * sn);
+  const gnx = vCoeff * vx - 2.0 * vn * hvx + vp2 * hnx;
+  const gny = vCoeff * vy;
+  const gnz = vCoeff * vz - 2.0 * vn * hvz + vp2 * hnz;
+  const gnDotN = gnx * nx + gny * ny + gnz * nz;
+  const perpScale = 0.5 * A * invR;
+  const gpx = perpScale * (gnx - gnDotN * nx);
+  const gpy = perpScale * (gny - gnDotN * ny);
+  const gpz = perpScale * (gnz - gnDotN * nz);
   const iswIntegrand = 1.8 * omegaWave * A * (-dSdPhi);
 
   return {
@@ -348,7 +363,7 @@ export function evalCartesianTTGW(x, y, z, vx, vy, vz, bin, gwAmplitude = 0.0) {
     dAdR,
     S,
     dSdPhi,
-    gradGW: [radialCoeff * nx, radialCoeff * ny, radialCoeff * nz],
+    gradGW: [radialCoeff * nx + gpx, radialCoeff * ny + gpy, radialCoeff * nz + gpz],
     iswIntegrand,
   };
 }

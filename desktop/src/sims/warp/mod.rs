@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use bytemuck::{Pod, Zeroable};
 
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{SharedGpuAssets, WarpPipelines};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
-    SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
-    wrap_angle_delta,
+    SpecialActionUi, StepOutcome, TelemetryCell, control_keys, ease_out_cubic,
+    step_critically_damped, wrap_angle_delta,
 };
 
 #[repr(C)]
@@ -1260,7 +1261,7 @@ impl Simulation for WarpDriveSim {
                 default_open: true,
                 items: &[
                     ControlItem {
-                        key: "exposure",
+                        key: control_keys::EXPOSURE,
                         label: "Exposure",
                         kind: ControlKind::Range {
                             min: 0.3,
@@ -1270,7 +1271,7 @@ impl Simulation for WarpDriveSim {
                         },
                     },
                     ControlItem {
-                        key: "bloomIntensity",
+                        key: control_keys::BLOOM_INTENSITY,
                         label: "HDR Bloom",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1280,7 +1281,7 @@ impl Simulation for WarpDriveSim {
                         },
                     },
                     ControlItem {
-                        key: "anamorphicIntensity",
+                        key: control_keys::ANAMORPHIC_INTENSITY,
                         label: "Anamorphic Streak",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1290,7 +1291,7 @@ impl Simulation for WarpDriveSim {
                         },
                     },
                     ControlItem {
-                        key: "skyIntensity",
+                        key: control_keys::SKY_INTENSITY,
                         label: "Sky Brightness",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1300,7 +1301,7 @@ impl Simulation for WarpDriveSim {
                         },
                     },
                     ControlItem {
-                        key: "skyMode",
+                        key: control_keys::SKY_MODE,
                         label: "Background Sky Source",
                         kind: ControlKind::Select {
                             options: &[
@@ -1311,14 +1312,14 @@ impl Simulation for WarpDriveSim {
                         },
                     },
                     ControlItem {
-                        key: "quality",
+                        key: control_keys::QUALITY,
                         label: "Ray-Trace Quality",
                         kind: ControlKind::Segmented {
                             options: &[(0, "Medium"), (1, "High"), (2, "Ultra Cinema")],
                         },
                     },
                     ControlItem {
-                        key: "resolutionScale",
+                        key: control_keys::RESOLUTION_SCALE,
                         label: "Render Resolution",
                         kind: ControlKind::Segmented {
                             options: &[(50, "0.5×"), (75, "0.75×"), (100, "1.0×")],
@@ -1340,10 +1341,10 @@ impl Simulation for WarpDriveSim {
             "causticGlow" => self.caustic_glow,
             "starStreaks" => self.star_streaks,
             "flowSpeed" => self.flow_speed,
-            "exposure" => self.exposure,
-            "bloomIntensity" => self.bloom_intensity,
-            "anamorphicIntensity" => self.anamorphic_intensity,
-            "skyIntensity" => self.sky_intensity,
+            control_keys::EXPOSURE => self.exposure,
+            control_keys::BLOOM_INTENSITY => self.bloom_intensity,
+            control_keys::ANAMORPHIC_INTENSITY => self.anamorphic_intensity,
+            control_keys::SKY_INTENSITY => self.sky_intensity,
             _ => 0.0,
         }
     }
@@ -1359,19 +1360,19 @@ impl Simulation for WarpDriveSim {
             "causticGlow" => self.caustic_glow = val,
             "starStreaks" => self.star_streaks = val,
             "flowSpeed" => self.flow_speed = val,
-            "exposure" => {
+            control_keys::EXPOSURE => {
                 self.exposure = val;
                 reset_primary = false;
             }
-            "bloomIntensity" => {
+            control_keys::BLOOM_INTENSITY => {
                 self.bloom_intensity = val;
                 reset_primary = false;
             }
-            "anamorphicIntensity" => {
+            control_keys::ANAMORPHIC_INTENSITY => {
                 self.anamorphic_intensity = val;
                 reset_primary = false;
             }
-            "skyIntensity" => self.sky_intensity = val,
+            control_keys::SKY_INTENSITY => self.sky_intensity = val,
             _ => {}
         }
         if reset_primary {
@@ -1385,9 +1386,9 @@ impl Simulation for WarpDriveSim {
             "metricType" => self.metric_type,
             "cameraMode" => self.camera_mode,
             "energySliceOverlay" => self.energy_slice_overlay,
-            "skyMode" => self.sky_mode,
-            "quality" => self.quality,
-            "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
+            control_keys::SKY_MODE => self.sky_mode,
+            control_keys::QUALITY => self.quality,
+            control_keys::RESOLUTION_SCALE => (self.resolution_scale * 100.0).round() as i32,
             _ => 0,
         }
     }
@@ -1406,9 +1407,11 @@ impl Simulation for WarpDriveSim {
             "energySliceOverlay" => {
                 self.energy_slice_overlay = if val != 0 { 1 } else { 0 };
             }
-            "skyMode" => self.sky_mode = val,
-            "quality" => self.quality = val,
-            "resolutionScale" => self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0),
+            control_keys::SKY_MODE => self.sky_mode = val,
+            control_keys::QUALITY => self.quality = val,
+            control_keys::RESOLUTION_SCALE => {
+                self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0)
+            }
             _ => {}
         }
         true
@@ -1424,10 +1427,10 @@ impl Simulation for WarpDriveSim {
             "causticGlow" => format!("{:.2}", self.caustic_glow),
             "starStreaks" => format!("{:.2}", self.star_streaks),
             "flowSpeed" => format!("{:.2}×", self.flow_speed),
-            "exposure" => format!("{:.2}", self.exposure),
-            "bloomIntensity" => format!("{:.2}", self.bloom_intensity),
-            "anamorphicIntensity" => format!("{:.2}", self.anamorphic_intensity),
-            "skyIntensity" => format!("{:.2}", self.sky_intensity),
+            control_keys::EXPOSURE => format!("{:.2}", self.exposure),
+            control_keys::BLOOM_INTENSITY => format!("{:.2}", self.bloom_intensity),
+            control_keys::ANAMORPHIC_INTENSITY => format!("{:.2}", self.anamorphic_intensity),
+            control_keys::SKY_INTENSITY => format!("{:.2}", self.sky_intensity),
             _ => String::new(),
         }
     }
@@ -1599,6 +1602,32 @@ impl Simulation for WarpDriveSim {
         true
     }
 
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        _dt: f32,
+        _hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            profiler,
+            None,
+        );
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1611,6 +1640,34 @@ impl Simulation for WarpDriveSim {
         _dt: f32,
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            None,
+            timestamp_writes,
+        );
+    }
+}
+
+impl WarpDriveSim {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_inner(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        mut profiler: Option<&mut GpuPassProfiler>,
+        fallback_render_ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let _ = self.poll_energy_integral(assets);
 
@@ -1659,9 +1716,12 @@ impl Simulation for WarpDriveSim {
             self.last_metric_sig = Some(metric_sig);
 
             {
+                let ts = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("warp-metric-bake-and-reduce"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 cp.set_pipeline(&self.pipelines.bake_pipeline);
                 cp.set_bind_group(0, &self.bake_bg, &[]);
@@ -1702,6 +1762,9 @@ impl Simulation for WarpDriveSim {
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
+        let render_ts = profiler
+            .and_then(|p| p.timestamp_writes_for(PassCategory::Raymarch))
+            .or(fallback_render_ts);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("warp-raytrace"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1714,7 +1777,7 @@ impl Simulation for WarpDriveSim {
                 depth_slice: None,
             })],
             depth_stencil_attachment: None,
-            timestamp_writes,
+            timestamp_writes: render_ts,
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -1724,9 +1787,7 @@ impl Simulation for WarpDriveSim {
         pass.set_bind_group(2, assets.cursor_probe.bind_group(), &[]);
         pass.draw(0..3, 0..1);
     }
-}
 
-impl WarpDriveSim {
     fn sigma_safe(&self) -> f64 {
         self.wall_thickness as f64
     }

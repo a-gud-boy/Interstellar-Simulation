@@ -3,15 +3,17 @@
  * Builds the compact binary 3D astronomical star catalog (`sims/starflight/assets/star_catalog.bin`)
  * containing 65,536 real stars from the ESA Hipparcos Main Catalog (NASA HEASARC public dump,
  * 118,218 stars) plus 13 real faint nearby white/brown dwarfs below Hipparcos magnitude limits,
- * stored in 3D J2000 ICRS Cartesian parsecs with quantized T_eff and M_V.
+ * stored in 3D sky-frame Cartesian parsecs (pre-baked J2000 ICRS -> Galactic sky frame)
+ * with quantized T_eff and M_V.
  *
  * Usage:
  *   node scripts/build-star-catalog.mjs --hipparcos /path/to/heasarc_hipparcos.tdat.gz
  *   node scripts/build-star-catalog.mjs --fetch
  *
  * Binary layout (little-endian, 1,048,592 bytes total):
- *   Header (16 bytes): [magic="STAR" (0x52415453), version=1u, count=65536u, flags=0u]
- *   Records (65536 * 16 bytes): [f32 x_icrs_pc, f32 y_icrs_pc, f32 z_icrs_pc, u32 meta]
+ *   Header (16 bytes): [magic="STAR" (0x52415453), version=1u, count=65536u, flags=1u]
+ *     where flags bit 0 = 1 indicates positions are pre-baked in starflight sky frame.
+ *   Records (65536 * 16 bytes): [f32 x_sky_pc, f32 y_sky_pc, f32 z_sky_pc, u32 meta]
  *     where meta = (clamp(round(T_eff), 600, 65000) & 0xFFFF)
  *                | ((clamp(round((M_V + 12.0) * 1000.0), 0, 65535) & 0xFFFF) << 16)
  */
@@ -41,6 +43,16 @@ function raDecDistToIcrs(raDeg, decDeg, distPc) {
     distPc * cDec * Math.sin(ra),
     distPc * Math.sin(dec),
   ];
+}
+
+// Pre-bake J2000 ICRS -> starflight sky equirectangular frame:
+//   gx = cos(b) cos(l), gy = cos(b) sin(l), gz = sin(b)
+//   starflight sky frame has +X at (l=0,b=0), +Y at North Galactic Pole (b=+90), +Z at l=-90.
+function icrsToSkyFrame(x, y, z) {
+  const gx = -0.0548755604 * x - 0.8734370902 * y - 0.4838350155 * z;
+  const gy =  0.4941094279 * x - 0.4448296300 * y + 0.7469822445 * z;
+  const gz = -0.8676661490 * x - 0.1980763734 * y + 0.4559837762 * z;
+  return [gx, gz, -gy];
 }
 
 // Canonical Sirius A (HIP 32349) placed at index 0 + real faint nearby white/brown dwarfs
@@ -202,7 +214,7 @@ async function writeCatalog() {
   u32[0] = 0x52415453; // "STAR"
   u32[1] = 1;          // version
   u32[2] = STAR_COUNT;
-  u32[3] = 0;
+  u32[3] = 1;          // flags: bit 0 = pre-baked sky-frame coordinates
 
   let idx = 0;
   const pushStar = (x, y, z, teffK, absMagV) => {
@@ -218,14 +230,16 @@ async function writeCatalog() {
   };
 
   for (const [, raDeg, decDeg, distPc, absMag, teff] of SUPPLEMENTAL_REAL_STARS) {
-    const [x, y, z] = raDecDistToIcrs(raDeg, decDeg, distPc);
+    const [ix, iy, iz] = raDecDistToIcrs(raDeg, decDeg, distPc);
+    const [x, y, z] = icrsToSkyFrame(ix, iy, iz);
     pushStar(x, y, z, teff, absMag);
   }
 
   let maxVmagIncluded = -Infinity;
   for (let i = 0; i < neededHip; i++) {
     const s = hipStars[i];
-    const [x, y, z] = raDecDistToIcrs(s.ra, s.dec, s.distPc);
+    const [ix, iy, iz] = raDecDistToIcrs(s.ra, s.dec, s.distPc);
+    const [x, y, z] = icrsToSkyFrame(ix, iy, iz);
     pushStar(x, y, z, s.teff, s.absMagV);
     if (s.vmag > maxVmagIncluded) maxVmagIncluded = s.vmag;
   }

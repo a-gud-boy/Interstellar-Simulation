@@ -7,11 +7,12 @@ pub use presets::*;
 use bytemuck::{Pod, Zeroable};
 
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
+use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{LensClusterPipelines, SharedGpuAssets};
 use crate::sims::{
     ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
-    SpecialActionUi, StepOutcome, TelemetryCell, ease_out_cubic, step_critically_damped,
-    wrap_angle_delta,
+    SpecialActionUi, StepOutcome, TelemetryCell, control_keys, ease_out_cubic,
+    step_critically_damped, wrap_angle_delta,
 };
 
 const MIN_RADIUS: f32 = 5.0;
@@ -778,13 +779,18 @@ impl LensClusterSim {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("init-lens-field-bake"),
             });
-        sim.ensure_field_baked(assets, &mut init_enc);
+        sim.ensure_field_baked(assets, &mut init_enc, None);
         assets.queue.submit([init_enc.finish()]);
 
         sim
     }
 
-    fn ensure_field_baked(&mut self, assets: &SharedGpuAssets, encoder: &mut wgpu::CommandEncoder) {
+    fn ensure_field_baked(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        mut profiler: Option<&mut GpuPassProfiler>,
+    ) {
         let catalog_count = self.subhalo_count.clamp(0, MAX_SUBHALOS as i32) as usize;
         let custom_count = self.custom_clumps.len().min(MAX_CUSTOM_CLUMPS);
 
@@ -903,9 +909,12 @@ impl LensClusterSim {
                 .write_buffer(&self.field_meta_ubo, 0, bytemuck::bytes_of(&meta_ubo));
 
             {
+                let ts = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("lens-bake-field-pass"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 pass.set_pipeline(&self.pipelines.bake_field_pipeline);
                 pass.set_bind_group(0, &self.bake_field_bg, &[]);
@@ -917,9 +926,12 @@ impl LensClusterSim {
             encoder.clear_buffer(&self.caustic_accum_buf, 0, None);
 
             {
+                let ts = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("lens-splat-caustics-pass"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 pass.set_pipeline(&self.pipelines.splat_caustics_pipeline);
                 pass.set_bind_group(0, &self.splat_caustics_bg, &[]);
@@ -927,9 +939,11 @@ impl LensClusterSim {
             }
 
             {
+                let ts =
+                    profiler.and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("lens-resolve-caustics-pass"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 pass.set_pipeline(&self.pipelines.resolve_caustics_pipeline);
                 pass.set_bind_group(0, &self.resolve_caustics_bg, &[]);
@@ -1316,7 +1330,7 @@ impl Simulation for LensClusterSim {
                         },
                     },
                     ControlItem {
-                        key: "exposure",
+                        key: control_keys::EXPOSURE,
                         label: "Exposure",
                         kind: ControlKind::Range {
                             min: 0.3,
@@ -1326,7 +1340,7 @@ impl Simulation for LensClusterSim {
                         },
                     },
                     ControlItem {
-                        key: "bloomIntensity",
+                        key: control_keys::BLOOM_INTENSITY,
                         label: "HDR Bloom",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1336,7 +1350,7 @@ impl Simulation for LensClusterSim {
                         },
                     },
                     ControlItem {
-                        key: "anamorphicIntensity",
+                        key: control_keys::ANAMORPHIC_INTENSITY,
                         label: "Anamorphic Streak",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1346,7 +1360,7 @@ impl Simulation for LensClusterSim {
                         },
                     },
                     ControlItem {
-                        key: "skyIntensity",
+                        key: control_keys::SKY_INTENSITY,
                         label: "Deep Sky Brightness",
                         kind: ControlKind::Range {
                             min: 0.0,
@@ -1356,21 +1370,21 @@ impl Simulation for LensClusterSim {
                         },
                     },
                     ControlItem {
-                        key: "skyMode",
+                        key: control_keys::SKY_MODE,
                         label: "Background Sky Source",
                         kind: ControlKind::Select {
                             options: &[(0, "4K Milky Way"), (1, "Procedural")],
                         },
                     },
                     ControlItem {
-                        key: "quality",
+                        key: control_keys::QUALITY,
                         label: "ICM Volume Quality",
                         kind: ControlKind::Segmented {
                             options: &[(0, "Performance"), (1, "Balanced"), (2, "Cinema")],
                         },
                     },
                     ControlItem {
-                        key: "resolutionScale",
+                        key: control_keys::RESOLUTION_SCALE,
                         label: "Render Resolution",
                         kind: ControlKind::Segmented {
                             options: &[(50, "0.5×"), (75, "0.75×"), (100, "1.0×")],
@@ -1396,10 +1410,10 @@ impl Simulation for LensClusterSim {
             "quasarCore" => self.quasar_core,
             "clusterLight" => self.cluster_light,
             "icmGlow" => self.icm_glow,
-            "exposure" => self.exposure,
-            "bloomIntensity" => self.bloom_intensity,
-            "anamorphicIntensity" => self.anamorphic_intensity,
-            "skyIntensity" => self.sky_intensity,
+            control_keys::EXPOSURE => self.exposure,
+            control_keys::BLOOM_INTENSITY => self.bloom_intensity,
+            control_keys::ANAMORPHIC_INTENSITY => self.anamorphic_intensity,
+            control_keys::SKY_INTENSITY => self.sky_intensity,
             _ => 0.0,
         }
     }
@@ -1428,19 +1442,19 @@ impl Simulation for LensClusterSim {
             "quasarCore" => self.quasar_core = val.clamp(0.0, 2.5),
             "clusterLight" => self.cluster_light = val.clamp(0.0, 2.5),
             "icmGlow" => self.icm_glow = val.clamp(0.0, 2.5),
-            "exposure" => {
+            control_keys::EXPOSURE => {
                 self.exposure = val;
                 reset_primary = false;
             }
-            "bloomIntensity" => {
+            control_keys::BLOOM_INTENSITY => {
                 self.bloom_intensity = val;
                 reset_primary = false;
             }
-            "anamorphicIntensity" => {
+            control_keys::ANAMORPHIC_INTENSITY => {
                 self.anamorphic_intensity = val;
                 reset_primary = false;
             }
-            "skyIntensity" => self.sky_intensity = val.clamp(0.0, 2.5),
+            control_keys::SKY_INTENSITY => self.sky_intensity = val.clamp(0.0, 2.5),
             _ => {}
         }
         if reset_primary {
@@ -1456,9 +1470,9 @@ impl Simulation for LensClusterSim {
             "dragMode" => self.drag_mode_idx,
             "showCaustics" => self.show_caustics,
             "showFermat" => self.show_fermat,
-            "skyMode" => self.sky_mode,
-            "quality" => self.quality,
-            "resolutionScale" => (self.resolution_scale * 100.0).round() as i32,
+            control_keys::SKY_MODE => self.sky_mode,
+            control_keys::QUALITY => self.quality,
+            control_keys::RESOLUTION_SCALE => (self.resolution_scale * 100.0).round() as i32,
             _ => 0,
         }
     }
@@ -1492,15 +1506,15 @@ impl Simulation for LensClusterSim {
                 self.show_fermat = if val != 0 { 1 } else { 0 };
                 true
             }
-            "skyMode" => {
+            control_keys::SKY_MODE => {
                 self.sky_mode = val;
                 true
             }
-            "quality" => {
+            control_keys::QUALITY => {
                 self.quality = val.clamp(0, 2);
                 true
             }
-            "resolutionScale" => {
+            control_keys::RESOLUTION_SCALE => {
                 self.resolution_scale = (val as f32 / 100.0).clamp(0.5, 1.0);
                 true
             }
@@ -1521,10 +1535,10 @@ impl Simulation for LensClusterSim {
             "quasarCore" => format!("{:.2}", self.quasar_core),
             "clusterLight" => format!("{:.2}", self.cluster_light),
             "icmGlow" => format!("{:.2}", self.icm_glow),
-            "exposure" => format!("{:.2}", self.exposure),
-            "bloomIntensity" => format!("{:.2}", self.bloom_intensity),
-            "anamorphicIntensity" => format!("{:.2}", self.anamorphic_intensity),
-            "skyIntensity" => format!("{:.2}", self.sky_intensity),
+            control_keys::EXPOSURE => format!("{:.2}", self.exposure),
+            control_keys::BLOOM_INTENSITY => format!("{:.2}", self.bloom_intensity),
+            control_keys::ANAMORPHIC_INTENSITY => format!("{:.2}", self.anamorphic_intensity),
+            control_keys::SKY_INTENSITY => format!("{:.2}", self.sky_intensity),
             _ => String::new(),
         }
     }
@@ -1759,6 +1773,32 @@ impl Simulation for LensClusterSim {
         true
     }
 
+    fn encode_frame_profiled(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        _dt: f32,
+        _hard_reset: bool,
+        profiler: Option<&mut GpuPassProfiler>,
+    ) {
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            profiler,
+            None,
+        );
+    }
+
     fn encode_frame_timed(
         &mut self,
         assets: &SharedGpuAssets,
@@ -1772,7 +1812,35 @@ impl Simulation for LensClusterSim {
         _hard_reset: bool,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        self.ensure_field_baked(assets, encoder);
+        self.encode_frame_inner(
+            assets,
+            encoder,
+            scene_view,
+            render_width,
+            render_height,
+            frame_index,
+            jitter,
+            None,
+            timestamp_writes,
+        );
+    }
+}
+
+impl LensClusterSim {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_inner(
+        &mut self,
+        assets: &SharedGpuAssets,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_view: &wgpu::TextureView,
+        render_width: u32,
+        render_height: u32,
+        frame_index: u32,
+        jitter: [f32; 2],
+        mut profiler: Option<&mut GpuPassProfiler>,
+        fallback_render_ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        self.ensure_field_baked(assets, encoder, profiler.as_deref_mut());
         let is_progressive = self.paused && !self.camera.moved;
         let ubo_data = self.build_uniforms(
             render_width,
@@ -1784,6 +1852,9 @@ impl Simulation for LensClusterSim {
         assets
             .queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&ubo_data));
+        let render_ts = profiler
+            .and_then(|p| p.timestamp_writes_for(PassCategory::Raymarch))
+            .or(fallback_render_ts);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lens-cluster-raytrace"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1796,7 +1867,7 @@ impl Simulation for LensClusterSim {
                 depth_slice: None,
             })],
             depth_stencil_attachment: None,
-            timestamp_writes,
+            timestamp_writes: render_ts,
             occlusion_query_set: None,
             multiview_mask: None,
         });

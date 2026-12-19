@@ -252,6 +252,28 @@ console.log('\n=== 4. Pole-Free Cartesian TT Quadrupole Gravitational Wave Verif
     'Analytical radial GW gradient matches central finite difference (< 1e-7)',
     `ana=${anaRadial.toExponential(4)}, num=${numRadial.toExponential(4)}`
   );
+
+  // Verify full 3D analytical GW gradient (radial + tangential/angular (1/R) grad_perp U_GW) against central FD
+  let maxGwGradErr = 0.0;
+  for (let axis = 0; axis < 3; axis++) {
+    const pP = [px, py, pz];
+    const pM = [px, py, pz];
+    pP[axis] += eps;
+    pM[axis] -= eps;
+    const gP = evalCartesianTTGW(pP[0], pP[1], pP[2], vx, vy, vz, bin, 1.5);
+    const gM = evalCartesianTTGW(pM[0], pM[1], pM[2], vx, vy, vz, bin, 1.5);
+    const numAxis = (0.5 * gP.A * gP.S - 0.5 * gM.A * gM.S) / (2 * eps);
+    maxGwGradErr = Math.max(maxGwGradErr, Math.abs(gwCenter.gradGW[axis] - numAxis));
+  }
+  const perpX = gwCenter.gradGW[0] - anaRadial * nx;
+  const perpY = gwCenter.gradGW[1] - anaRadial * ny;
+  const perpZ = gwCenter.gradGW[2] - anaRadial * nz;
+  const perpNorm = Math.hypot(perpX, perpY, perpZ);
+  assert(
+    maxGwGradErr < 1e-7 && perpNorm > 1e-5,
+    'Full 3D analytical GW gradient (radial + tangential angular term) matches central FD (< 1e-7)',
+    `maxErr=${maxGwGradErr.toExponential(2)}, |grad_perp|=${perpNorm.toExponential(2)}`
+  );
 }
 
 console.log('\n=== 5. WebGPU Codebase & WGSL Contract Verification ===');
@@ -349,6 +371,14 @@ console.log('\n=== 5. WebGPU Codebase & WGSL Contract Verification ===');
     tidalBindings.length === 4 && tidalBindings.every((b, idx) => b === idx),
     'TIDAL_FIELD_COMPUTE_WGSL declares contiguous bindings 0..3 matching Renderer.js',
     `bindings=[${tidalBindings.join(',')}]`
+  );
+
+  const binRaw = fs.readFileSync(path.join(ROOT, 'src/shaders/binary.wgsl'), 'utf8');
+  assert(
+    binRaw.trim() === binWgsl.BINARY_BH_WGSL.trim() &&
+      binRaw.includes('let gradPerp =') &&
+      binRaw.includes('probeDiskG += lumStep * ds.gShift;'),
+    'binary.wgsl synced with tangential GW gradient and Doppler-inclusive cursor-probe gApprox'
   );
 
   const tidalRaw = fs.readFileSync(path.join(ROOT, 'src/shaders/tidal.wgsl'), 'utf8');
