@@ -1,3 +1,9 @@
+pub mod physics;
+pub mod presets;
+
+pub use physics::*;
+pub use presets::*;
+
 use std::f32::consts::TAU;
 
 use bytemuck::{Pod, Zeroable};
@@ -6,16 +12,12 @@ use crate::renderer::adaptive_tiles::{ADAPTIVE_TILE_SIZE, AdaptiveTilePass};
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
 use crate::renderer::profiler::{GpuPassProfiler, PassCategory};
 use crate::renderer::{BlackholePipelines, SharedGpuAssets};
-use crate::sims::camera::{CameraBounds, CameraPose, DEG2RAD, OrbitCamera};
+use crate::sims::camera::OrbitCamera;
 use crate::sims::control_keys;
 use crate::sims::{
-    ControlItem, ControlKind, ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation,
-    StepOutcome, TelemetryCell,
+    ControlSection, HudMetadata, PresetMeta, SimId, SimInput, Simulation, StepOutcome,
+    TelemetryCell,
 };
-
-const MRI_RAD_SIZE: u32 = 96;
-const MRI_VERT_SIZE: u32 = 24;
-const MRI_PHI_SIZE: u32 = 96;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -23,32 +25,6 @@ struct DiskSimUniforms {
     spin_rplus_risco_router: [f32; 4],
     turb_orbit_dt_time: [f32; 4],
     dens_reset_pad: [f32; 4],
-}
-
-const CAMERA_BOUNDS: CameraBounds = CameraBounds {
-    min_radius: 2.8,
-    max_radius: 70.0,
-    min_elevation: -85.0 * DEG2RAD,
-    max_elevation: 85.0 * DEG2RAD,
-    min_roll: -90.0 * DEG2RAD,
-    max_roll: 90.0 * DEG2RAD,
-    min_fov: 22.0 * DEG2RAD,
-    max_fov: 85.0 * DEG2RAD,
-    spring_omega: 13.5,
-    interaction_cooldown: 2.4,
-    auto_orbit_speed: 0.045,
-    auto_breath_amp: 0.010,
-    auto_breath_freq: 0.22,
-};
-
-fn preset_pose(p: &BlackholePreset) -> CameraPose {
-    CameraPose {
-        radius: p.radius,
-        elevation_deg: p.elevation_deg,
-        azimuth_deg: p.azimuth_deg,
-        roll_deg: p.roll_deg,
-        fov_deg: p.fov_deg,
-    }
 }
 
 #[repr(C)]
@@ -73,304 +49,6 @@ struct BlackholeUniforms {
     flow_consts: [f32; 4],
     opt_consts: [f32; 4],
     sky_trig: [f32; 4],
-}
-
-#[derive(Clone, Copy)]
-struct BlackholePreset {
-    meta: PresetMeta,
-    spin: f32,
-    rel_mode: f32,
-    lensing: f32,
-    disk_temp: f32,
-    disk_density: f32,
-    disk_thickness: f32,
-    disk_outer_radius: f32,
-    turbulence: f32,
-    orbit_speed: f32,
-    jet_intensity: f32,
-    exposure: f32,
-    bloom: f32,
-    anamorphic: f32,
-    sky_intensity: f32,
-    sky_mode: i32,
-    sky_rot: [f32; 2],
-    radius: f32,
-    elevation_deg: f32,
-    azimuth_deg: f32,
-    roll_deg: f32,
-    fov_deg: f32,
-}
-
-pub fn preset_oracle_rows() -> Vec<super::PresetOracleRow> {
-    PRESETS
-        .iter()
-        .enumerate()
-        .map(|(index, p)| super::PresetOracleRow {
-            sim: "blackhole",
-            index,
-            id: p.meta.id,
-            exposure: p.exposure as f64,
-            fov_deg: p.fov_deg as f64,
-            key_name: "spin",
-            key_value: p.spin as f64,
-        })
-        .collect()
-}
-
-const PRESETS: [BlackholePreset; 6] = [
-    BlackholePreset {
-        meta: PresetMeta {
-            id: "gargantua",
-            full_name: "Gargantua (Interstellar)",
-            short_label: "Gargantua",
-            hotkey: "1",
-        },
-        spin: 0.998,
-        rel_mode: 0.18,
-        lensing: 1.0,
-        disk_temp: 6800.0,
-        disk_density: 1.15,
-        disk_thickness: 0.85,
-        disk_outer_radius: 19.5,
-        turbulence: 1.1,
-        orbit_speed: 0.9,
-        jet_intensity: 0.0,
-        exposure: 1.05,
-        bloom: 0.52,
-        anamorphic: 0.24,
-        sky_intensity: 0.85,
-        sky_mode: 0,
-        sky_rot: [0.45, 0.24],
-        radius: 30.5,
-        elevation_deg: 5.2,
-        azimuth_deg: 0.0,
-        roll_deg: -5.5,
-        fov_deg: 44.0,
-    },
-    BlackholePreset {
-        meta: PresetMeta {
-            id: "relativistic",
-            full_name: "Relativistic Exact (a=0.998)",
-            short_label: "Relativistic",
-            hotkey: "2",
-        },
-        spin: 0.998,
-        rel_mode: 1.0,
-        lensing: 1.0,
-        disk_temp: 9200.0,
-        disk_density: 1.05,
-        disk_thickness: 0.95,
-        disk_outer_radius: 23.0,
-        turbulence: 1.1,
-        orbit_speed: 0.9,
-        jet_intensity: 0.0,
-        exposure: 0.90,
-        bloom: 0.50,
-        anamorphic: 0.18,
-        sky_intensity: 0.85,
-        sky_mode: 0,
-        sky_rot: [0.45, 0.24],
-        radius: 23.0,
-        elevation_deg: 9.0,
-        azimuth_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 46.0,
-    },
-    BlackholePreset {
-        meta: PresetMeta {
-            id: "schwarzschild",
-            full_name: "Schwarzschild (a=0)",
-            short_label: "Schwarzschild",
-            hotkey: "3",
-        },
-        spin: 0.0,
-        rel_mode: 0.65,
-        lensing: 1.0,
-        disk_temp: 6000.0,
-        disk_density: 0.95,
-        disk_thickness: 0.95,
-        disk_outer_radius: 25.0,
-        turbulence: 1.0,
-        orbit_speed: 0.85,
-        jet_intensity: 0.0,
-        exposure: 0.80,
-        bloom: 0.45,
-        anamorphic: 0.16,
-        sky_intensity: 0.90,
-        sky_mode: 0,
-        sky_rot: [1.05, 0.20],
-        radius: 28.0,
-        elevation_deg: 12.0,
-        azimuth_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 46.0,
-    },
-    BlackholePreset {
-        meta: PresetMeta {
-            id: "millers",
-            full_name: "Miller's Horizon (Close)",
-            short_label: "Miller's",
-            hotkey: "4",
-        },
-        spin: 0.998,
-        rel_mode: 0.25,
-        lensing: 1.0,
-        disk_temp: 6500.0,
-        disk_density: 1.25,
-        disk_thickness: 0.9,
-        disk_outer_radius: 23.0,
-        turbulence: 1.15,
-        orbit_speed: 0.95,
-        jet_intensity: 0.0,
-        exposure: 1.0,
-        bloom: 0.60,
-        anamorphic: 0.30,
-        sky_intensity: 0.85,
-        sky_mode: 0,
-        sky_rot: [0.38, 0.20],
-        radius: 9.5,
-        elevation_deg: 4.5,
-        azimuth_deg: 0.0,
-        roll_deg: -11.0,
-        fov_deg: 58.0,
-    },
-    BlackholePreset {
-        meta: PresetMeta {
-            id: "m87",
-            full_name: "EHT M87* (Polar Ring)",
-            short_label: "EHT M87*",
-            hotkey: "5",
-        },
-        spin: 0.94,
-        rel_mode: 0.85,
-        lensing: 1.0,
-        disk_temp: 4200.0,
-        disk_density: 1.2,
-        disk_thickness: 1.35,
-        disk_outer_radius: 16.0,
-        turbulence: 1.15,
-        orbit_speed: 0.75,
-        jet_intensity: 0.16,
-        exposure: 1.1,
-        bloom: 0.62,
-        anamorphic: 0.16,
-        sky_intensity: 0.75,
-        sky_mode: 0,
-        sky_rot: [2.05, -0.32],
-        radius: 24.5,
-        elevation_deg: 62.0,
-        azimuth_deg: 0.0,
-        roll_deg: 0.0,
-        fov_deg: 45.0,
-    },
-    BlackholePreset {
-        meta: PresetMeta {
-            id: "quasar",
-            full_name: "Active Quasar Core",
-            short_label: "Quasar",
-            hotkey: "6",
-        },
-        spin: 0.99,
-        rel_mode: 0.75,
-        lensing: 1.0,
-        disk_temp: 12500.0,
-        disk_density: 1.45,
-        disk_thickness: 1.3,
-        disk_outer_radius: 28.0,
-        turbulence: 1.45,
-        orbit_speed: 1.35,
-        jet_intensity: 0.75,
-        exposure: 0.88,
-        bloom: 0.60,
-        anamorphic: 0.30,
-        sky_intensity: 0.80,
-        sky_mode: 0,
-        sky_rot: [-0.82, 0.35],
-        radius: 34.0,
-        elevation_deg: 18.0,
-        azimuth_deg: 0.0,
-        roll_deg: -8.0,
-        fov_deg: 50.0,
-    },
-];
-
-pub struct KerrTelemetry {
-    pub r_over_m: f64,
-    pub r_over_rs: f64,
-    pub isco_r: f64,
-    pub horizon_r: f64,
-    pub photon_prograde_r: f64,
-    pub photon_retrograde_r: f64,
-    pub time_dilation: f64,
-    pub orbital_velocity_c: f64,
-    pub shadow_angular_deg: f64,
-}
-
-pub fn compute_kerr_telemetry(
-    spin: f64,
-    radius_euclidean: f64,
-    elevation_rad: f64,
-) -> KerrTelemetry {
-    let a = if spin.is_finite() {
-        spin.clamp(0.0, 0.998)
-    } else {
-        0.0
-    };
-    let a2 = a * a;
-    let horizon_r = 1.0 + (1.0 - a2).max(0.0).sqrt();
-
-    let one_minus_a2 = (1.0 - a2).max(0.0);
-    let z1 = 1.0 + one_minus_a2.cbrt() * ((1.0 + a).cbrt() + (1.0 - a).max(0.0).cbrt());
-    let z2 = (3.0 * a2 + z1 * z1).sqrt();
-    let isco_r = 3.0 + z2 - ((3.0 - z1) * (3.0 + z1 + 2.0 * z2)).max(0.0).sqrt();
-
-    let photon_prograde_r = 2.0 * (1.0 + ((2.0 / 3.0) * (-a).clamp(-1.0, 1.0).acos()).cos());
-    let photon_retrograde_r = 2.0 * (1.0 + ((2.0 / 3.0) * a.clamp(-1.0, 1.0).acos()).cos());
-
-    let big_r = radius_euclidean.max(horizon_r + 0.02);
-    let y = big_r * elevation_rad.sin();
-    let u = big_r * big_r - a2;
-    let r2 = 0.5 * (u + (u * u + 4.0 * a2 * y * y).max(0.0).sqrt());
-    let r = r2.sqrt().max(horizon_r + 0.02);
-
-    let cos_theta = (y / r).clamp(-1.0, 1.0);
-    let sin2_theta = (1.0 - cos_theta * cos_theta).max(0.0);
-
-    let sigma = r * r + a2 * cos_theta * cos_theta;
-    let delta = (r * r - 2.0 * r + a2).max(1e-5);
-    let big_a = (r * r + a2) * (r * r + a2) - a2 * delta * sin2_theta;
-
-    let alpha_zamo = ((sigma * delta) / big_a.max(1e-6)).clamp(1e-6, 1.0).sqrt();
-    let time_dilation = 1.0 / alpha_zamo;
-
-    let r_orb = r.max(photon_prograde_r + 1e-3);
-    let r_orb2 = r_orb * r_orb;
-    let delta_eq = (r_orb2 - 2.0 * r_orb + a2).max(1e-6);
-    let a_eq = (r_orb2 + a2) * (r_orb2 + a2) - a2 * delta_eq;
-    let omega_kepler = 1.0 / (r_orb.powf(1.5) + a);
-    let omega_frame = (2.0 * a * r_orb) / a_eq.max(1e-6);
-    let orbital_velocity_c =
-        ((a_eq / (r_orb2 * delta_eq.sqrt())) * (omega_kepler - omega_frame)).clamp(0.0, 0.9999);
-
-    let b_crit_mean = 3.0 * 3.0_f64.sqrt() * (1.0 - 0.065 * a2);
-    let sin_half_shadow = ((b_crit_mean * alpha_zamo) / r).clamp(0.0, 1.0);
-    let mut half_angle_rad = sin_half_shadow.asin();
-    if r < 3.0 && a < 0.5 {
-        half_angle_rad = std::f64::consts::PI - half_angle_rad;
-    }
-    let shadow_angular_deg = 2.0 * half_angle_rad * (180.0 / std::f64::consts::PI);
-
-    KerrTelemetry {
-        r_over_m: r,
-        r_over_rs: r * 0.5,
-        isco_r,
-        horizon_r,
-        photon_prograde_r,
-        photon_retrograde_r,
-        time_dilation,
-        orbital_velocity_c,
-        shadow_angular_deg,
-    }
 }
 
 pub struct BlackholeSim {
@@ -457,66 +135,40 @@ impl BlackholeSim {
         let tex_b = make_mri_tex("bh-mri-disk-b");
         let view_a = tex_a.create_view(&wgpu::TextureViewDescriptor::default());
         let view_b = tex_b.create_view(&wgpu::TextureViewDescriptor::default());
-        let bg_a = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bh-disk-sim-bg-0"),
-            layout: &pipelines.disk_sim_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: disk_sim_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view_a),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&pipelines.s_disk_wrap),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&assets.volume_noise_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&assets.s_volume_repeat),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&view_b),
-                },
-            ],
-        });
-        let bg_b = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bh-disk-sim-bg-1"),
-            layout: &pipelines.disk_sim_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: disk_sim_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view_b),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&pipelines.s_disk_wrap),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&assets.volume_noise_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&assets.s_volume_repeat),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&view_a),
-                },
-            ],
-        });
+        let make_disk_sim_bg = |label: &str, read_view: &wgpu::TextureView, write_view: &wgpu::TextureView| {
+            assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.disk_sim_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: disk_sim_ubo.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(read_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&pipelines.s_disk_wrap),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&assets.volume_noise_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&assets.s_volume_repeat),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(write_view),
+                    },
+                ],
+            })
+        };
+        let bg_a = make_disk_sim_bg("bh-disk-sim-bg-0", &view_a, &view_b);
+        let bg_b = make_disk_sim_bg("bh-disk-sim-bg-1", &view_b, &view_a);
 
         let mut sim = Self {
             active_preset: Some(0),
@@ -562,14 +214,7 @@ impl BlackholeSim {
     }
 
     fn build_disk_sim_uniforms(&self, dt: f32, reset: bool) -> DiskSimUniforms {
-        let a = self.spin.clamp(0.0, 0.998);
-        let a2 = a * a;
-        let r_plus = 1.0 + (1.0 - a2).max(1e-6).sqrt();
-        let c1 = (1.0 - a2).max(1e-7).cbrt();
-        let c2 = (1.0 + a).cbrt() + (1.0 - a).max(1e-7).cbrt();
-        let z1 = 1.0 + c1 * c2;
-        let z2 = (3.0 * a2 + z1 * z1).sqrt();
-        let r_isco = 3.0 + z2 - ((3.0 - z1) * (3.0 + z1 + 2.0 * z2)).max(0.0).sqrt();
+        let (a, r_plus, r_isco) = compute_kerr_radii_f32(self.spin);
         let r_outer = self.disk_outer_radius.max(r_plus + 4.0);
         DiskSimUniforms {
             spin_rplus_risco_router: [a, r_plus, r_isco, r_outer],
@@ -621,16 +266,9 @@ impl BlackholeSim {
     ) -> BlackholeUniforms {
         let basis = self.camera.basis;
         let pos = self.camera.pos;
-        let a = self.spin.clamp(0.0, 0.998);
+        let (a, r_plus, r_isco) = compute_kerr_radii_f32(self.spin);
         let a2 = a * a;
         let lensing = self.lensing.clamp(0.0, 1.0);
-        let r_plus = 1.0 + (1.0 - a2).max(1e-6).sqrt();
-
-        let c1 = (1.0 - a2).max(1e-7).cbrt();
-        let c2 = (1.0 + a).cbrt() + (1.0 - a).max(1e-7).cbrt();
-        let z1 = 1.0 + c1 * c2;
-        let z2 = (3.0 * a2 + z1 * z1).sqrt();
-        let r_isco = 3.0 + z2 - ((3.0 - z1) * (3.0 + z1 + 2.0 * z2)).max(0.0).sqrt();
         let r_outer = self.disk_outer_radius.max(r_isco + 2.5);
         let tan_half_fov = (self.camera.fov.clamp(0.1, 2.8) * 0.5).tan();
 
@@ -810,15 +448,7 @@ impl Simulation for BlackholeSim {
     }
 
     fn presets(&self) -> &'static [PresetMeta] {
-        const METAS: [PresetMeta; 6] = [
-            PRESETS[0].meta,
-            PRESETS[1].meta,
-            PRESETS[2].meta,
-            PRESETS[3].meta,
-            PRESETS[4].meta,
-            PRESETS[5].meta,
-        ];
-        &METAS
+        &PRESET_METAS
     }
 
     fn active_preset_index(&self) -> Option<usize> {
@@ -849,206 +479,7 @@ impl Simulation for BlackholeSim {
     }
 
     fn control_sections(&self) -> &'static [ControlSection] {
-        const SECTIONS: &[ControlSection] = &[
-            ControlSection {
-                id: "spacetime",
-                title: "SPACETIME PHYSICS",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "spin",
-                        label: "Kerr Spin (a/M)",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 0.998,
-                            step: 0.002,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "relativisticMode",
-                        label: "Relativistic Mode",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.0,
-                            step: 0.01,
-                            hints: Some(["Cinematic", "Physical Exact"]),
-                        },
-                    },
-                    ControlItem {
-                        key: "lensingStrength",
-                        label: "Gravitational Lensing",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.0,
-                            step: 0.01,
-                            hints: None,
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "accretion",
-                title: "ACCRETION DISK & CORONA",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: "diskTemp",
-                        label: "Inner Temperature",
-                        kind: ControlKind::Range {
-                            min: 2500.0,
-                            max: 18000.0,
-                            step: 100.0,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "diskDensity",
-                        label: "Plasma Density",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "diskThickness",
-                        label: "Disk Scale Height",
-                        kind: ControlKind::Range {
-                            min: 0.25,
-                            max: 2.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "diskOuterRadius",
-                        label: "Outer Radius",
-                        kind: ControlKind::Range {
-                            min: 10.0,
-                            max: 40.0,
-                            step: 0.5,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "turbulence",
-                        label: "Filament Turbulence",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 2.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "orbitSpeed",
-                        label: "Keplerian Orbit Speed",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "jetIntensity",
-                        label: "Relativistic Polar Jets",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: "polarizationMode",
-                        label: "Synchrotron Polarization (EHT)",
-                        kind: ControlKind::Select {
-                            options: &[
-                                (0, "Off (Thermal Continuum)"),
-                                (1, "B-Field Ticks Overlay"),
-                                (2, "Stokes EVPA + B-Ticks"),
-                            ],
-                        },
-                    },
-                ],
-            },
-            ControlSection {
-                id: "optics",
-                title: "OPTICS, SKY & QUALITY",
-                default_open: true,
-                items: &[
-                    ControlItem {
-                        key: control_keys::EXPOSURE,
-                        label: "Exposure",
-                        kind: ControlKind::Range {
-                            min: 0.3,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: control_keys::BLOOM_INTENSITY,
-                        label: "HDR Bloom",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.5,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: control_keys::ANAMORPHIC_INTENSITY,
-                        label: "Anamorphic Streak",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 1.2,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: control_keys::SKY_INTENSITY,
-                        label: "Sky Brightness",
-                        kind: ControlKind::Range {
-                            min: 0.0,
-                            max: 3.0,
-                            step: 0.05,
-                            hints: None,
-                        },
-                    },
-                    ControlItem {
-                        key: control_keys::SKY_MODE,
-                        label: "Background Sky Source",
-                        kind: ControlKind::Select {
-                            options: &[
-                                (0, "Hybrid 4K + Micro-Stars"),
-                                (1, "4K NASA/ESO Map"),
-                                (2, "Procedural Deep Field"),
-                            ],
-                        },
-                    },
-                    ControlItem {
-                        key: control_keys::QUALITY,
-                        label: "Ray-Trace Quality",
-                        kind: ControlKind::Segmented {
-                            options: &[(0, "Medium"), (1, "High"), (2, "Ultra Cinema")],
-                        },
-                    },
-                    ControlItem {
-                        key: control_keys::RESOLUTION_SCALE,
-                        label: "Render Resolution",
-                        kind: ControlKind::Segmented {
-                            options: &[(50, "0.5×"), (75, "0.75×"), (100, "1.0×")],
-                        },
-                    },
-                ],
-            },
-        ];
-        SECTIONS
+        CONTROL_SECTIONS
     }
 
     fn get_f32(&self, key: &str) -> f32 {
@@ -1340,9 +771,12 @@ impl BlackholeSim {
                 assets
                     .queue
                     .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&init_u));
+                let ts_mri = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("bh-mri-reinit"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts_mri,
                 });
                 pass.set_pipeline(&self.pipelines.disk_init_pipeline);
                 pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
@@ -1360,9 +794,12 @@ impl BlackholeSim {
                 assets
                     .queue
                     .write_buffer(&self.disk_sim_ubo, 0, bytemuck::bytes_of(&step_u));
+                let ts_mri = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.compute_timestamp_writes_for(PassCategory::Raymarch));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("bh-mri-step"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts_mri,
                 });
                 pass.set_pipeline(&self.pipelines.disk_step_pipeline);
                 pass.set_bind_group(0, &self.disk_sim_bgs[self.mri_read_idx], &[]);
@@ -1448,7 +885,7 @@ impl BlackholeSim {
                     .set_thresholds(&assets.queue, 0.42, 0.64, 0.28);
             } else {
                 self.adaptive_tiles
-                    .set_thresholds(&assets.queue, 0.72, 0.84, 0.50);
+                    .set_thresholds(&assets.queue, 0.88, 0.84, 0.72);
             }
 
             let ts_classify = profiler
@@ -1472,20 +909,4 @@ impl BlackholeSim {
             }
         }
     }
-}
-
-pub fn format_thousands(n: i32) -> String {
-    let neg = n < 0;
-    let s = n.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (idx, ch) in s.chars().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    if neg {
-        out.push('-');
-    }
-    out.chars().rev().collect()
 }

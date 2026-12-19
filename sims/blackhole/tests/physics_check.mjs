@@ -182,11 +182,11 @@ function traceRayCaptured(impactX, impactY, camZ, a, maxSteps = 2000, hybrid = f
 
     let h;
     if (hybrid) {
-      const qualScale = 0.96;
+      const qualScale = 1.00;
       const rAboveHor = Math.max(r - rPlus * 0.72, 0.06);
       const farOut = outbound && r > 25.0;
-      const mul = farOut ? 0.32 : 0.12;
-      const maxH = farOut ? 14.0 : 4.8;
+      const mul = farOut ? 0.50 : (outbound ? 0.38 : (r > 22.0 ? 0.20 : 0.125));
+      const maxH = farOut ? 18.0 : (outbound ? 14.0 : (r > 22.0 ? 10.0 : 5.2));
       h = Math.max(0.024 * qualScale, Math.min(maxH, mul * rAboveHor * qualScale));
       if (r < 4.8 * rPlus) {
         h = Math.min(h, (0.028 + 0.035 * Math.max(r - rPlus, 0.05)) * qualScale);
@@ -195,7 +195,7 @@ function traceRayCaptured(impactX, impactY, camZ, a, maxSteps = 2000, hybrid = f
       h = Math.max(0.015, Math.min(0.6, 0.07 * (r - 0.85 * rPlus)));
     }
 
-    if (hybrid && r >= 6.5 * rPlus) {
+    if (hybrid && r >= Math.max(5.2 * rPlus, 5.2)) {
       const x2 = [x[0] + 0.5 * h * k1.dx[0], x[1] + 0.5 * h * k1.dx[1], x[2] + 0.5 * h * k1.dx[2]];
       const p2 = [p[0] + 0.5 * h * k1.dp[0], p[1] + 0.5 * h * k1.dp[1], p[2] + 0.5 * h * k1.dp[2]];
       const k2 = geodesicRHS(x2, p2, a);
@@ -424,6 +424,120 @@ console.log('\n=== 3. Exact Schwarzschild & Kerr D-Shaped Shadow Geodesic Verifi
     'Hybrid RK4/RK2 conserves null Hamiltonian |H| < 5e-5',
     `max|H|=${hProbe.maxHamErr.toExponential(2)}`
   );
+
+  // Walker-Penrose complex constant kappa = kappa_1 + i*kappa_2 conservation along Kerr a=0.998 null geodesic
+  function evalWalkerPenroseKS(pos3, k4, f4, spinA) {
+    const [x, y, z] = pos3;
+    const a2 = spinA * spinA;
+    const r = kerrSchildR(x, y, z, spinA);
+    const r2 = r * r;
+    const R2 = r2 + a2;
+    const D = r2 * r2 + a2 * y * y;
+    const cosT = Math.max(-1.0, Math.min(1.0, y / r));
+    const sin2T = Math.max(1e-12, 1.0 - cosT * cosT);
+    const sinT = Math.sqrt(sin2T);
+    const rho2 = Math.max(x * x + z * z, 1e-12);
+    const toSph = (v) => {
+      const dr = (r2 * r * (x * v[1] + z * v[3]) + r * R2 * y * v[2]) / D;
+      const dtheta = (y * dr - r * v[2]) / (r2 * sinT);
+      const dphi = (z * v[1] - x * v[3]) / rho2;
+      return [v[0], dr, dtheta, dphi];
+    };
+    const ks = toSph(k4);
+    const fs = toSph(f4);
+    const bigA = (ks[0] * fs[1] - ks[1] * fs[0]) + spinA * sin2T * (ks[1] * fs[3] - ks[3] * fs[1]);
+    const bigB = (R2 * (ks[3] * fs[2] - ks[2] * fs[3]) - spinA * (ks[0] * fs[2] - ks[2] * fs[0])) * sinT;
+    return [r * bigA - spinA * cosT * bigB, -r * bigB - spinA * cosT * bigA];
+  }
+
+  function christoffelKerrFD(x, y, z, spinA) {
+    const eps = 1e-5;
+    const gInv = metricContravariant(x, y, z, spinA);
+    const dg = [Array.from({ length: 4 }, () => [0, 0, 0, 0]), null, null, null];
+    const base = [x, y, z];
+    for (let k = 0; k < 3; k++) {
+      const pp = [...base]; pp[k] += eps;
+      const pm = [...base]; pm[k] -= eps;
+      const gp = metricCovariant(pp[0], pp[1], pp[2], spinA);
+      const gm = metricCovariant(pm[0], pm[1], pm[2], spinA);
+      dg[k + 1] = Array.from({ length: 4 }, (_, i) =>
+        Array.from({ length: 4 }, (_, j) => (gp[i][j] - gm[i][j]) / (2 * eps))
+      );
+    }
+    const gam = Array.from({ length: 4 }, () => Array.from({ length: 4 }, () => [0, 0, 0, 0]));
+    for (let mu = 0; mu < 4; mu++) {
+      for (let al = 0; al < 4; al++) {
+        for (let be = 0; be < 4; be++) {
+          let sum = 0;
+          for (let si = 0; si < 4; si++) {
+            sum += 0.5 * gInv[mu][si] * (dg[al][be][si] + dg[be][al][si] - dg[si][al][be]);
+          }
+          gam[mu][al][be] = sum;
+        }
+      }
+    }
+    return gam;
+  }
+
+  let wpPos = [4.2, 0.35, 2.8];
+  const g0 = metricCovariant(wpPos[0], wpPos[1], wpPos[2], a);
+  const wpDir = [0.45, 0.28, 0.85];
+  let bQ = 0, cQ = 0;
+  for (let i = 0; i < 3; i++) {
+    bQ += 2 * g0[0][i + 1] * wpDir[i];
+    for (let j = 0; j < 3; j++) cQ += g0[i + 1][j + 1] * wpDir[i] * wpDir[j];
+  }
+  const ktFuture = (-bQ - Math.sqrt(bQ * bQ - 4 * g0[0][0] * cQ)) / (2 * g0[0][0]);
+  let wpK = [ktFuture, wpDir[0], wpDir[1], wpDir[2]];
+  let wpF = [0.0, -0.3, 0.85, 0.4];
+  const gDot4 = (gM, uV, vV) => {
+    let s = 0;
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) s += gM[i][j] * uV[i] * vV[j];
+    return s;
+  };
+  let e0k = 0;
+  for (let j = 0; j < 4; j++) e0k += g0[0][j] * wpK[j];
+  wpF[0] = -gDot4(g0, wpF, wpK) / e0k;
+  const fNorm0 = Math.sqrt(gDot4(g0, wpF, wpF));
+  wpF = wpF.map((v) => v / fNorm0);
+  const kappa0 = evalWalkerPenroseKS(wpPos, wpK, wpF, a);
+  let maxWpErr = 0.0;
+  const wpDt = 0.06;
+  for (let step = 0; step < 80; step++) {
+    const rhsPT = (p3, kv, fv) => {
+      const gam = christoffelKerrFD(p3[0], p3[1], p3[2], a);
+      const dk = [0, 0, 0, 0], df = [0, 0, 0, 0];
+      for (let mu = 0; mu < 4; mu++) {
+        let sk = 0, sf = 0;
+        for (let al = 0; al < 4; al++) {
+          for (let be = 0; be < 4; be++) {
+            sk -= gam[mu][al][be] * kv[al] * kv[be];
+            sf -= gam[mu][al][be] * kv[al] * fv[be];
+          }
+        }
+        dk[mu] = sk; df[mu] = sf;
+      }
+      return { dp: [kv[1], kv[2], kv[3]], dk, df };
+    };
+    const r1 = rhsPT(wpPos, wpK, wpF);
+    const r2 = rhsPT(wpPos.map((v, i) => v + 0.5 * wpDt * r1.dp[i]), wpK.map((v, i) => v + 0.5 * wpDt * r1.dk[i]), wpF.map((v, i) => v + 0.5 * wpDt * r1.df[i]));
+    const r3 = rhsPT(wpPos.map((v, i) => v + 0.5 * wpDt * r2.dp[i]), wpK.map((v, i) => v + 0.5 * wpDt * r2.dk[i]), wpF.map((v, i) => v + 0.5 * wpDt * r2.df[i]));
+    const r4 = rhsPT(wpPos.map((v, i) => v + wpDt * r3.dp[i]), wpK.map((v, i) => v + wpDt * r3.dk[i]), wpF.map((v, i) => v + wpDt * r3.df[i]));
+    for (let i = 0; i < 3; i++) wpPos[i] += (wpDt / 6) * (r1.dp[i] + 2 * r2.dp[i] + 2 * r3.dp[i] + r4.dp[i]);
+    for (let i = 0; i < 4; i++) {
+      wpK[i] += (wpDt / 6) * (r1.dk[i] + 2 * r2.dk[i] + 2 * r3.dk[i] + r4.dk[i]);
+      wpF[i] += (wpDt / 6) * (r1.df[i] + 2 * r2.df[i] + 2 * r3.df[i] + r4.df[i]);
+    }
+    if ((step + 1) % 20 === 0) {
+      const ks = evalWalkerPenroseKS(wpPos, wpK, wpF, a);
+      maxWpErr = Math.max(maxWpErr, Math.hypot(ks[0] - kappa0[0], ks[1] - kappa0[1]));
+    }
+  }
+  assert(
+    maxWpErr < 1e-5,
+    'Kerr a=0.998 Walker-Penrose constant kappa_1 + i*kappa_2 conserved under parallel transport',
+    `max|dkappa|=${maxWpErr.toExponential(2)}`
+  );
 }
 
 // ============================================================================
@@ -540,8 +654,9 @@ assert(
     g2Bindings.every((b, idx) => b === idx) &&
     bhWgsl.BLACKHOLE_WGSL.includes('fn cs_primary(') &&
     bhWgsl.BLACKHOLE_WGSL.includes('fn cs_refine(') &&
-    bhWgsl.BLACKHOLE_WGSL.includes('uMriDiskVol'),
-  'BLACKHOLE_WGSL exposes cs_primary + cs_refine with @group(2) indirect tiles & 3D MRI disk volume',
+    bhWgsl.BLACKHOLE_WGSL.includes('uMriDiskVol') &&
+    bhWgsl.BLACKHOLE_WGSL.includes('evalWalkerPenroseKS'),
+  'BLACKHOLE_WGSL exposes cs_primary + cs_refine with @group(2) indirect tiles, 3D MRI disk volume & Walker-Penrose polarization',
   `g2Bindings=[${g2Bindings.join(',')}]`
 );
 

@@ -443,7 +443,7 @@ export class Renderer extends BaseWebGPURenderer {
         if ((state?.quality | 0) >= 2) {
           this.adaptiveTiles?.setThresholds(0.42, 0.64, 0.28);
         } else {
-          this.adaptiveTiles?.setThresholds(0.72, 0.84, 0.50);
+          this.adaptiveTiles?.setThresholds(0.88, 0.84, 0.72);
         }
       }
 
