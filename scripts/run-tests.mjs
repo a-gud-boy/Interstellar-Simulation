@@ -7,8 +7,9 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SIMULATORS, resolveSimByAlias } from '../shared/simRegistry.js';
 
@@ -104,11 +105,15 @@ function hasNvidiaGpu() {
   }
 }
 
-function runStep(results, label, cmd, args) {
+function printStepHeader(label, cmd, args) {
   console.log(`\n============================================================`);
   console.log(`RUN: ${label}`);
   console.log(`CMD: ${cmd} ${args.join(' ')}`);
   console.log(`============================================================`);
+}
+
+function runStep(results, label, cmd, args) {
+  printStepHeader(label, cmd, args);
   const res = spawnSync(cmd, args, {
     cwd: REPO_ROOT,
     stdio: 'inherit',
@@ -123,12 +128,88 @@ function runStep(results, label, cmd, args) {
   return ok;
 }
 
+function runStepAsync(label, cmd, args) {
+  return new Promise((resolve) => {
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      resolve(outcome);
+    };
+
+    const child = spawn(cmd, args, {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    child.stdout.on('data', (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+
+    child.on('error', (error) => {
+      finish({
+        label,
+        cmd,
+        args,
+        status: null,
+        error,
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks),
+      });
+    });
+
+    child.on('close', (status) => {
+      finish({
+        label,
+        cmd,
+        args,
+        status,
+        error: null,
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks),
+      });
+    });
+  });
+}
+
+async function runStepsParallel(results, steps, concurrency) {
+  if (steps.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, steps.length));
+  const outcomes = new Array(steps.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= steps.length) return;
+      const step = steps[idx];
+      outcomes[idx] = await runStepAsync(step.label, step.cmd, step.args);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+
+  for (const outcome of outcomes) {
+    printStepHeader(outcome.label, outcome.cmd, outcome.args);
+    if (outcome.stdout.length > 0) process.stdout.write(outcome.stdout);
+    if (outcome.stderr.length > 0) process.stderr.write(outcome.stderr);
+    if (outcome.error) {
+      console.error(`[FAIL] ${outcome.label}: ${outcome.error.message}`);
+      results.push({ label: outcome.label, status: 'FAIL' });
+    } else {
+      const ok = outcome.status === 0;
+      results.push({ label: outcome.label, status: ok ? 'PASS' : 'FAIL' });
+    }
+  }
+}
+
 function skipStep(results, label, reason) {
   console.log(`\n[SKIP] ${label} — ${reason}`);
   results.push({ label, status: 'SKIP', reason });
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     printHelp();
@@ -157,13 +238,24 @@ function main() {
   const results = [];
 
   if (opts.physics) {
+    const physicsSteps = [];
     if (!scopedBySim) {
-      runStep(results, 'shared_check', process.execPath, ['shared/tests/shared_check.mjs']);
+      physicsSteps.push({
+        label: 'shared_check',
+        cmd: process.execPath,
+        args: ['shared/tests/shared_check.mjs'],
+      });
     }
     for (const sim of selectedSims) {
       const script = path.join(sim.dir, 'tests/physics_check.mjs');
-      runStep(results, `${sim.dir} physics_check`, process.execPath, [script]);
+      physicsSteps.push({
+        label: `${sim.dir} physics_check`,
+        cmd: process.execPath,
+        args: [script],
+      });
     }
+    const concurrency = Math.max(1, Math.min(os.cpus().length || 1, 6));
+    await runStepsParallel(results, physicsSteps, concurrency);
   }
 
   if (opts.desktop) {
@@ -268,4 +360,4 @@ function main() {
   process.exitCode = failCount > 0 ? 1 : 0;
 }
 
-main();
+await main();

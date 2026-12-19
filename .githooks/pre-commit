@@ -16,7 +16,7 @@ while IFS= read -r file; do
     if [[ -f "${sim}/tests/physics_check.mjs" ]]; then
       CHANGED_SIMS["$sim"]=1
     fi
-  elif [[ "$file" =~ ^shared/(shaders|assets|ui)/ ]] || [[ "$file" == "shared/simRegistry.js" ]] || [[ "$file" == "shared/sims.json" ]] || [[ "$file" == "scripts/run-tests.mjs" ]] || [[ "$file" == "scripts/sync-wgsl.mjs" ]] || [[ "$file" == "scripts/sync-metadata.mjs" ]]; then
+  elif [[ "$file" =~ ^shared/(shaders|assets|ui|engine)/ ]] || [[ "$file" == "shared/simRegistry.js" ]] || [[ "$file" == "shared/sims.json" ]] || [[ "$file" == "scripts/run-tests.mjs" ]] || [[ "$file" == "scripts/sync-wgsl.mjs" ]] || [[ "$file" == "scripts/sync-metadata.mjs" ]]; then
     SHARED_CHANGED=1
   fi
 
@@ -70,8 +70,8 @@ fi
 
 if [[ "$DESKTOP_CHANGED" -eq 1 ]]; then
   if command -v cargo >/dev/null 2>&1; then
-    echo "[pre-commit] Running cargo test (desktop physics_parity & shader_validation) ..."
-    if ! cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation; then
+    echo "[pre-commit] Running cargo test (desktop lib, physics_parity & shader_validation) ..."
+    if ! cargo test --manifest-path desktop/Cargo.toml --lib --test physics_parity --test shader_validation; then
       echo "[pre-commit] FAILED: desktop cargo tests" >&2
       failed=1
     fi

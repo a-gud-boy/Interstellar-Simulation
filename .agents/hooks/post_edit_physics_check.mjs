@@ -25,7 +25,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const SIM_EDIT_RE = /^(sims\/[a-z0-9-]+)\/src\/(engine|shaders)\//;
-const SHARED_EDIT_RE = /^shared\/(?:shaders\/|assets\/|ui\/|simRegistry\.js$|sims\.json$)/;
+const SHARED_EDIT_RE = /^shared\/(?:shaders\/|assets\/|ui\/|engine\/|simRegistry\.js$|sims\.json$)/;
 
 function readStdinUtf8() {
   try {

@@ -132,8 +132,8 @@ done
 
 if [[ "$DESKTOP_CHANGED" -eq 1 ]]; then
   if command -v cargo >/dev/null 2>&1; then
-    echo "[pre-push] Running cargo test (desktop physics_parity & shader_validation) ..."
-    if ! cargo test --manifest-path desktop/Cargo.toml --test physics_parity --test shader_validation; then
+    echo "[pre-push] Running cargo test (desktop lib, physics_parity & shader_validation) ..."
+    if ! cargo test --manifest-path desktop/Cargo.toml --lib --test physics_parity --test shader_validation; then
       echo "[pre-push] FAILED: desktop cargo tests" >&2
       failed=1
     fi

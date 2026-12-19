@@ -12,19 +12,6 @@ on:
           - universal
           - arm64
           - x86_64
-  push:
-    branches:
-      - main
-    paths:
-      - desktop/**
-      - home/previews/**
-      - shared/assets/milkyway_4k.jpg
-      - shared/assets/app-icon*
-      - shared/sims.json
-      - shared/shaders/*.wgsl
-      - "sims/*/src/shaders/*.wgsl"
-      - sims/starflight/assets/star_catalog.bin
-      - .github/workflows/build-macos.yml
 
 permissions:
   contents: read
