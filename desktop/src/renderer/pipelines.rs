@@ -111,12 +111,13 @@ impl SharedGpuAssets {
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
         let pipe = match kind {
-            SimBglKind::Standard => Arc::new(post::make_fs_pipe(
+            SimBglKind::Standard => Arc::new(post::make_fs_pipe_cached(
                 &self.device,
                 &format!("{label}-pipe"),
                 &self.standard_sim_bgl,
                 &shader,
                 self.scene_hdr_format,
+                self.wgpu_pipeline_cache(),
             )),
             SimBglKind::StandardWithProbe => {
                 let layout = self
@@ -157,7 +158,7 @@ impl SharedGpuAssets {
                             depth_stencil: None,
                             multisample: wgpu::MultisampleState::default(),
                             multiview_mask: None,
-                            cache: None,
+                            cache: self.wgpu_pipeline_cache(),
                         }),
                 )
             }
@@ -200,7 +201,7 @@ impl SharedGpuAssets {
                             depth_stencil: None,
                             multisample: wgpu::MultisampleState::default(),
                             multiview_mask: None,
-                            cache: None,
+                            cache: self.wgpu_pipeline_cache(),
                         }),
                 )
             }
@@ -303,7 +304,7 @@ impl SharedGpuAssets {
                 module: &disk_mod,
                 entry_point: Some("cs_init"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         let disk_step_pipeline = Arc::new(self.device.create_compute_pipeline(
@@ -313,7 +314,7 @@ impl SharedGpuAssets {
                 module: &disk_mod,
                 entry_point: Some("cs_step"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -384,7 +385,7 @@ impl SharedGpuAssets {
                 module: &bh_mod,
                 entry_point: Some("cs_primary"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         let refine_pipeline = Arc::new(self.device.create_compute_pipeline(
@@ -394,7 +395,7 @@ impl SharedGpuAssets {
                 module: &bh_mod,
                 entry_point: Some("cs_refine"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -466,7 +467,7 @@ impl SharedGpuAssets {
                 module: &shader,
                 entry_point: Some("cs_primary"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         let refine = Arc::new(self.device.create_compute_pipeline(
@@ -476,7 +477,7 @@ impl SharedGpuAssets {
                 module: &shader,
                 entry_point: Some("cs_refine"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         let bundle = WormholeComputePipelines {
@@ -565,7 +566,7 @@ impl SharedGpuAssets {
                 module: &tidal_mod,
                 entry_point: Some("cs_init"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         let tidal_pipeline = Arc::new(self.device.create_compute_pipeline(
@@ -575,7 +576,7 @@ impl SharedGpuAssets {
                 module: &tidal_mod,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         self.tidal_bgl = Some(tidal_bgl.clone());
@@ -662,7 +663,7 @@ impl SharedGpuAssets {
                 module: &bake_mod,
                 entry_point: Some("cs_bake_field"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -727,7 +728,7 @@ impl SharedGpuAssets {
                 module: &bake_mod,
                 entry_point: Some("cs_splat_caustics"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -782,7 +783,7 @@ impl SharedGpuAssets {
                 module: &bake_mod,
                 entry_point: Some("cs_resolve_caustics"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -883,7 +884,7 @@ impl SharedGpuAssets {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -975,7 +976,7 @@ impl SharedGpuAssets {
                 module: &bake_mod,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1040,7 +1041,7 @@ impl SharedGpuAssets {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1132,7 +1133,7 @@ impl SharedGpuAssets {
                 module: &mag_mod,
                 entry_point: Some("cs_bake"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1205,7 +1206,7 @@ impl SharedGpuAssets {
                         module: &pwn_mod,
                         entry_point: Some(entry),
                         compilation_options: Default::default(),
-                        cache: None,
+                        cache: self.wgpu_pipeline_cache(),
                     }),
             )
         };
@@ -1303,7 +1304,7 @@ impl SharedGpuAssets {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1385,7 +1386,7 @@ impl SharedGpuAssets {
                 module: &bake_mod,
                 entry_point: Some("cs_bake"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1466,7 +1467,7 @@ impl SharedGpuAssets {
                 module: &reduce_mod,
                 entry_point: Some("cs_reduce_tiles"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         let reduce_final_pipeline = Arc::new(self.device.create_compute_pipeline(
@@ -1476,7 +1477,7 @@ impl SharedGpuAssets {
                 module: &reduce_mod,
                 entry_point: Some("cs_reduce_final"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1568,7 +1569,7 @@ impl SharedGpuAssets {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1679,7 +1680,7 @@ impl SharedGpuAssets {
                 module: &cat_mod,
                 entry_point: Some("cs_transform_cull"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1756,7 +1757,7 @@ impl SharedGpuAssets {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1804,7 +1805,7 @@ impl SharedGpuAssets {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1910,7 +1911,7 @@ impl SharedGpuAssets {
                 module: &part_mod,
                 entry_point: Some("cs_init"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
         let particles_step_pipeline = Arc::new(self.device.create_compute_pipeline(
@@ -1920,7 +1921,7 @@ impl SharedGpuAssets {
                 module: &part_mod,
                 entry_point: Some("cs_step"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -1953,7 +1954,7 @@ impl SharedGpuAssets {
                 module: &splat_mod,
                 entry_point: Some("cs_clear_splat"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -2008,7 +2009,7 @@ impl SharedGpuAssets {
                 module: &splat_mod,
                 entry_point: Some("cs_splat_particles"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -2063,7 +2064,7 @@ impl SharedGpuAssets {
                 module: &splat_mod,
                 entry_point: Some("cs_resolve_voxels"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 
@@ -2138,7 +2139,7 @@ impl SharedGpuAssets {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: self.wgpu_pipeline_cache(),
             },
         ));
 

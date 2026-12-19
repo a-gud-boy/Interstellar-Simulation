@@ -14,7 +14,7 @@ use passes::{
 };
 pub use passes::{
     ExposureState, TaaCameraFrame, TaaUniforms, compute_taa_uniforms, halton, make_fs_pipe,
-    run_fs_pass, run_fs_pass_timed,
+    make_fs_pipe_cached, run_fs_pass, run_fs_pass_timed,
 };
 pub use targets::{FramePlan, RenderTarget};
 use targets::{
@@ -268,7 +268,7 @@ impl PostPipeline {
         max_render_dpr: f32,
         resolution_scale: f32,
     ) -> Self {
-        Self::new_with_f16(
+        Self::new_with_options(
             device,
             queue,
             s_linear_clamp,
@@ -279,6 +279,35 @@ impl PostPipeline {
             max_render_dpr,
             resolution_scale,
             None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_cache(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        s_linear_clamp: wgpu::Sampler,
+        target_format: wgpu::TextureFormat,
+        window_width: u32,
+        window_height: u32,
+        scale_factor: f32,
+        max_render_dpr: f32,
+        resolution_scale: f32,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        Self::new_with_options(
+            device,
+            queue,
+            s_linear_clamp,
+            target_format,
+            window_width,
+            window_height,
+            scale_factor,
+            max_render_dpr,
+            resolution_scale,
+            None,
+            pipeline_cache,
         )
     }
 
@@ -294,6 +323,35 @@ impl PostPipeline {
         max_render_dpr: f32,
         resolution_scale: f32,
         force_f16: Option<bool>,
+    ) -> Self {
+        Self::new_with_options(
+            device,
+            queue,
+            s_linear_clamp,
+            target_format,
+            window_width,
+            window_height,
+            scale_factor,
+            max_render_dpr,
+            resolution_scale,
+            force_f16,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        s_linear_clamp: wgpu::Sampler,
+        target_format: wgpu::TextureFormat,
+        window_width: u32,
+        window_height: u32,
+        scale_factor: f32,
+        max_render_dpr: f32,
+        resolution_scale: f32,
+        force_f16: Option<bool>,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let device_has_f16 = device.features().contains(wgpu::Features::SHADER_F16);
         let mut shader_f16 = match force_f16 {
@@ -418,7 +476,14 @@ impl PostPipeline {
             entries: &[tex2d_entry(0), sampler_entry(1)],
         });
 
-        let taa_pipeline = make_fs_pipe(device, "taa-pipe", &taa_bgl, &mod_taa, hdr_format);
+        let taa_pipeline = passes::make_fs_pipe_cached(
+            device,
+            "taa-pipe",
+            &taa_bgl,
+            &mod_taa,
+            hdr_format,
+            pipeline_cache,
+        );
         let build_f16_post_pipelines = |use_f16: bool| {
             let src_bloom_pre = shaders::apply_shader_f16(shaders::POST_BLOOM_PREFILTER, use_f16);
             let src_bloom_down = shaders::apply_shader_f16(shaders::POST_BLOOM_DOWNSAMPLE, use_f16);
@@ -436,6 +501,7 @@ impl PostPipeline {
                 &bloom_sampled_compute_bgl,
                 &mod_bloom_pre,
                 "cs_main",
+                pipeline_cache,
             );
             let bloom_down = make_cs_pipe(
                 device,
@@ -443,6 +509,7 @@ impl PostPipeline {
                 &bloom_sampled_compute_bgl,
                 &mod_bloom_down,
                 "cs_main",
+                pipeline_cache,
             );
             let bloom_up = make_cs_pipe(
                 device,
@@ -450,8 +517,16 @@ impl PostPipeline {
                 &bloom_up_compute_bgl,
                 &mod_bloom_up,
                 "cs_main",
+                pipeline_cache,
             );
-            let ana = make_cs_pipe(device, "ana-pipe", &ana_compute_bgl, &mod_ana, "cs_main");
+            let ana = make_cs_pipe(
+                device,
+                "ana-pipe",
+                &ana_compute_bgl,
+                &mod_ana,
+                "cs_main",
+                pipeline_cache,
+            );
             (bloom_pre, bloom_down, bloom_up, ana)
         };
 
@@ -471,31 +546,53 @@ impl PostPipeline {
             } else {
                 build_f16_post_pipelines(false)
             };
-        let comp_pipeline =
-            make_fs_pipe(device, "comp-pipe", &comp_bgl, &mod_comp, composite_format);
-        let glass_blur_pipeline = make_fs_pipe(
+        let comp_pipeline = passes::make_fs_pipe_cached(
+            device,
+            "comp-pipe",
+            &comp_bgl,
+            &mod_comp,
+            composite_format,
+            pipeline_cache,
+        );
+        let glass_blur_pipeline = passes::make_fs_pipe_cached(
             device,
             "glass-blur-pipe",
             &single_src_post_bgl,
             &mod_glass,
             composite_format,
+            pipeline_cache,
         );
-        let blit_pipeline = make_fs_pipe(device, "blit-pipe", &blit_bgl, &mod_blit, target_format);
+        let blit_pipeline = passes::make_fs_pipe_cached(
+            device,
+            "blit-pipe",
+            &blit_bgl,
+            &mod_blit,
+            target_format,
+            pipeline_cache,
+        );
         let histogram_pipeline = make_cs_pipe(
             device,
             "histogram-pipe",
             &histogram_bgl,
             &mod_hist,
             "cs_main",
+            pipeline_cache,
         );
-        let exposure_pipeline =
-            make_cs_pipe(device, "exposure-pipe", &exposure_bgl, &mod_exp, "cs_main");
+        let exposure_pipeline = make_cs_pipe(
+            device,
+            "exposure-pipe",
+            &exposure_bgl,
+            &mod_exp,
+            "cs_main",
+            pipeline_cache,
+        );
         let cinema_accum_pipeline = make_cs_pipe(
             device,
             "cinema-accum-pipe",
             &cinema_accum_bgl,
             &mod_cinema,
             "cs_main",
+            pipeline_cache,
         );
 
         let make_ubo = |label: &str, size: u64| {

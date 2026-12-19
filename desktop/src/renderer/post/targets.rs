@@ -119,10 +119,30 @@ pub(super) struct ScaledTargetBank {
     pub(super) histogram_bgs: [wgpu::BindGroup; 2],
 }
 
+fn encode_clear_views(encoder: &mut wgpu::CommandEncoder, views: &[&wgpu::TextureView]) {
+    for view in views {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear-rt"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn create_scaled_targets(
+fn create_scaled_targets_unsubmitted(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
     scene_hdr_format: wgpu::TextureFormat,
     scene_storage_required: bool,
     taa_hdr_format: wgpu::TextureFormat,
@@ -232,36 +252,6 @@ pub(super) fn create_scaled_targets(
         wgpu::TextureUsages::COPY_SRC,
     );
 
-    // Clear taa_rts, bloom_up_rts[0], ana_rt_b, composite_rt once on resize
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("clear-scaled-rts"),
-    });
-    for view in [
-        &taa_rts[0].view,
-        &taa_rts[1].view,
-        &bloom_up_rts[0].view,
-        &ana_rt_b.view,
-        &composite_rt.view,
-    ] {
-        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clear-rt"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-    }
-    queue.submit([encoder.finish()]);
-
     ScaledTargets {
         scene_rt,
         taa_rts,
@@ -271,6 +261,44 @@ pub(super) fn create_scaled_targets(
         ana_rt_b,
         composite_rt,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_scaled_targets(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene_hdr_format: wgpu::TextureFormat,
+    scene_storage_required: bool,
+    taa_hdr_format: wgpu::TextureFormat,
+    composite_format: wgpu::TextureFormat,
+    render_w: u32,
+    render_h: u32,
+) -> ScaledTargets {
+    let scaled = create_scaled_targets_unsubmitted(
+        device,
+        scene_hdr_format,
+        scene_storage_required,
+        taa_hdr_format,
+        composite_format,
+        render_w,
+        render_h,
+    );
+    // Clear taa_rts, bloom_up_rts[0], ana_rt_b, composite_rt once on resize
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("clear-scaled-rts"),
+    });
+    encode_clear_views(
+        &mut encoder,
+        &[
+            &scaled.taa_rts[0].view,
+            &scaled.taa_rts[1].view,
+            &scaled.bloom_up_rts[0].view,
+            &scaled.ana_rt_b.view,
+            &scaled.composite_rt.view,
+        ],
+    );
+    queue.submit([encoder.finish()]);
+    scaled
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -286,9 +314,8 @@ pub(super) fn create_targets(
     win_w: u32,
     win_h: u32,
 ) -> Targets {
-    let scaled = create_scaled_targets(
+    let scaled = create_scaled_targets_unsubmitted(
         device,
-        queue,
         scene_hdr_format,
         scene_storage_required,
         taa_hdr_format,
@@ -314,27 +341,21 @@ pub(super) fn create_targets(
         composite_format,
         wgpu::TextureUsages::empty(),
     );
+    // Coalesce all initial target clears into a single command encoder + submit
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("clear-glass-rt"),
+        label: Some("clear-post-targets"),
     });
-    {
-        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clear-glass-backdrop"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &glass_backdrop_rt.view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-    }
+    encode_clear_views(
+        &mut encoder,
+        &[
+            &scaled.taa_rts[0].view,
+            &scaled.taa_rts[1].view,
+            &scaled.bloom_up_rts[0].view,
+            &scaled.ana_rt_b.view,
+            &scaled.composite_rt.view,
+            &glass_backdrop_rt.view,
+        ],
+    );
     queue.submit([encoder.finish()]);
 
     Targets {

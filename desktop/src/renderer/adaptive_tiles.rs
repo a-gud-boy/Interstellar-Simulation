@@ -35,12 +35,21 @@ pub struct AdaptiveTilePass {
 
 impl AdaptiveTilePass {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        Self::with_thresholds(
+        Self::new_with_cache(device, queue, None)
+    }
+
+    pub fn new_with_cache(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        Self::with_thresholds_cached(
             device,
             queue,
             DEFAULT_CONTRAST_THRESHOLD,
             DEFAULT_CURVATURE_THRESHOLD,
             DEFAULT_GRAD_THRESHOLD,
+            pipeline_cache,
         )
     }
 
@@ -50,6 +59,24 @@ impl AdaptiveTilePass {
         contrast_threshold: f32,
         curvature_threshold: f32,
         grad_threshold: f32,
+    ) -> Self {
+        Self::with_thresholds_cached(
+            device,
+            queue,
+            contrast_threshold,
+            curvature_threshold,
+            grad_threshold,
+            None,
+        )
+    }
+
+    pub fn with_thresholds_cached(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        contrast_threshold: f32,
+        curvature_threshold: f32,
+        grad_threshold: f32,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tile-classify-wgsl"),
@@ -114,7 +141,7 @@ impl AdaptiveTilePass {
             module: &shader,
             entry_point: Some("cs_main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pipeline_cache,
         });
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {

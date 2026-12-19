@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use interstellar_desktop::renderer::post::PostPipeline;
 use interstellar_desktop::renderer::{
-    SharedGpuAssets, readback_rgba8_texture, request_device_with_fallback,
+    SharedGpuAssets, encode_rgba8_readback_into, map_rgba8_readback_buffer,
+    request_device_with_fallback,
 };
 use interstellar_desktop::sims::{SimId, SimInput, create_simulation};
 
@@ -59,7 +60,7 @@ pub fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
         SimId::ALL.to_vec()
     };
 
-    let mut post = PostPipeline::new(
+    let mut post = PostPipeline::new_with_cache(
         &assets.device,
         &assets.queue,
         assets.s_linear_clamp.clone(),
@@ -69,6 +70,7 @@ pub fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
         1.0,
         1.5,
         1.0,
+        assets.wgpu_pipeline_cache(),
     );
 
     let mut manifest_entries = Vec::new();
@@ -120,15 +122,21 @@ pub fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
         post.set_camera_frame(sim.taa_camera_frame());
         post.encode_taa(&assets.device, &assets.queue, &mut encoder, &plan);
         post.encode_post_and_composite(&assets.queue, &mut encoder, &post_params, false);
-        assets.queue.submit([encoder.finish()]);
-        let _ = assets.device.poll(wgpu::PollType::wait_indefinitely());
-
-        let rgba = readback_rgba8_texture(
+        let (staging, padded_bpr) = encode_rgba8_readback_into(
             &assets.device,
-            &assets.queue,
+            &mut encoder,
             &post.composite_rt.texture,
             post.render_width,
             post.render_height,
+        );
+        assets.queue.submit([encoder.finish()]);
+
+        let rgba = map_rgba8_readback_buffer(
+            &assets.device,
+            &staging,
+            post.render_width,
+            post.render_height,
+            padded_bpr,
         );
         let filename = format!("{}.png", sim_id.cli_name());
         image::save_buffer(
@@ -155,6 +163,7 @@ pub fn run_export_parity(cli: &CliArgs, out_dir: &std::path::Path) {
         ));
     }
 
+    assets.save_pipeline_cache();
     let manifest = format!("[\n{}\n]\n", manifest_entries.join(",\n"));
     std::fs::write(out_dir.join("manifest.json"), manifest)
         .expect("Failed to write parity manifest.json");

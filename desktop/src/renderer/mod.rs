@@ -18,8 +18,9 @@ use device::{make_standard_sim_bgl, make_wormhole_sim_bgl};
 use sky_bake::{bake_volume_noise, upload_rgba8_sky_with_mips};
 
 pub use device::{
-    format_adapter_label, optional_device_features, readback_rgba8_texture,
-    request_device_with_fallback,
+    AsyncRgbaReadbackRing, PersistentPipelineCache, encode_rgba8_readback_into,
+    format_adapter_label, map_rgba8_readback_buffer, optional_device_features,
+    readback_rgba8_texture, request_device_with_fallback,
 };
 pub use pipelines::*;
 
@@ -39,6 +40,7 @@ pub struct SharedGpuAssets {
     pub adapter_label: String,
     pub scene_hdr_format: wgpu::TextureFormat,
     pub shader_f16: bool,
+    pub pipeline_cache: Option<PersistentPipelineCache>,
 
     pub s_linear_clamp: wgpu::Sampler,
     pub s_volume_repeat: wgpu::Sampler,
@@ -101,6 +103,8 @@ impl SharedGpuAssets {
     ) -> Self {
         let adapter_label = format_adapter_label(&adapter_info);
         let shader_f16 = device.features().contains(wgpu::Features::SHADER_F16);
+        let pipeline_cache = PersistentPipelineCache::load_or_create(&device, &adapter_info);
+        let pipeline_cache_ref = pipeline_cache.as_ref().map(|c| c.cache());
         let scene_hdr_format = if device
             .features()
             .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
@@ -170,16 +174,18 @@ impl SharedGpuAssets {
                 },
             ],
         });
-        let mipmap_pipeline = post::make_fs_pipe(
+        let mipmap_pipeline = post::make_fs_pipe_cached(
             &device,
             "mipmap-pipe",
             &mipmap_bgl,
             &mipmap_mod,
             wgpu::TextureFormat::Rgba8Unorm,
+            pipeline_cache_ref,
         );
 
         // Bake 128^3 3D volume noise via GPU compute shader
-        let (volume_noise_tex, volume_noise_view) = bake_volume_noise(&device, &queue);
+        let (volume_noise_tex, volume_noise_view) =
+            bake_volume_noise(&device, &queue, pipeline_cache_ref);
 
         // Static physical LUTs
         let (blackbody_tex, blackbody_view) =
@@ -215,6 +221,7 @@ impl SharedGpuAssets {
             adapter_label,
             scene_hdr_format,
             shader_f16,
+            pipeline_cache,
             s_linear_clamp,
             s_volume_repeat,
             s_sky_aniso,
@@ -273,6 +280,22 @@ impl SharedGpuAssets {
         }
 
         assets
+    }
+
+    pub fn wgpu_pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref().map(|c| c.cache())
+    }
+
+    pub fn save_pipeline_cache(&self) {
+        if let Some(cache) = &self.pipeline_cache {
+            let _ = cache.save();
+        }
+    }
+
+    pub fn save_pipeline_cache_async(&self) {
+        if let Some(cache) = &self.pipeline_cache {
+            cache.save_async();
+        }
     }
 
     pub fn is_sky_loading(&self) -> bool {

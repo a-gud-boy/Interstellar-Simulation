@@ -11,6 +11,7 @@ impl SharedGpuAssets {
     ) -> (wgpu::Texture, wgpu::TextureView) {
         use wgpu::util::DeviceExt;
 
+        let pipeline_cache = self.pipeline_cache.as_ref().map(|c| c.cache());
         let (sky_bake_bgl, sky_bake_pipeline) = self.sky_bake.get_or_insert_with(|| {
             let shader = self
                 .device
@@ -33,12 +34,13 @@ impl SharedGpuAssets {
                         count: None,
                     }],
                 });
-            let pipeline = post::make_fs_pipe(
+            let pipeline = post::make_fs_pipe_cached(
                 &self.device,
                 "sky-bake-pipe",
                 &bgl,
                 &shader,
                 wgpu::TextureFormat::Rgba8Unorm,
+                pipeline_cache,
             );
             (bgl, pipeline)
         });
@@ -171,6 +173,7 @@ impl SharedGpuAssets {
 pub(super) fn bake_volume_noise(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("volume-noise-3d"),
@@ -216,7 +219,7 @@ pub(super) fn bake_volume_noise(
         module: &noise_mod,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache: pipeline_cache,
     });
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("noise-bake-bg"),

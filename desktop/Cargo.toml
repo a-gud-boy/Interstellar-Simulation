@@ -13,10 +13,10 @@ name = "interstellar-desktop"
 path = "src/main.rs"
 
 [dependencies]
-wgpu = "30.0"
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl"] }
 winit = "0.30.13"
 egui = "0.37.0"
-egui-wgpu = "0.37.0"
+egui-wgpu = { version = "0.37.0", default-features = false, features = ["macos-window-resize-jitter-fix"] }
 egui-winit = "0.37.0"
 bytemuck = { version = "1.25", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -27,7 +27,7 @@ naga = { version = "30.0", features = ["wgsl-in"] }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"

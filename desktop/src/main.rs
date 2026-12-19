@@ -19,7 +19,8 @@ use interstellar_desktop::recorder::{CinemaRecorder, RecorderMode};
 use interstellar_desktop::renderer::post::{MAX_PROGRESSIVE_SAMPLES, PostPipeline};
 use interstellar_desktop::renderer::profiler::GpuPassProfiler;
 use interstellar_desktop::renderer::{
-    SharedGpuAssets, format_adapter_label, readback_rgba8_texture, request_device_with_fallback,
+    AsyncRgbaReadbackRing, SharedGpuAssets, format_adapter_label, readback_rgba8_texture,
+    request_device_with_fallback,
 };
 use interstellar_desktop::settings::DesktopSettings;
 use interstellar_desktop::sims::{SimId, Simulation, create_simulation};
@@ -88,6 +89,7 @@ struct RuntimeState {
     hud: HudState,
     settings: DesktopSettings,
     recorder: Option<CinemaRecorder>,
+    recorder_ring: AsyncRgbaReadbackRing,
     cinema_capture: Option<CinemaCaptureState>,
     input: InputTracker,
     frame_interval: Duration,
@@ -242,6 +244,7 @@ impl RuntimeState {
             },
             settings,
             recorder: None,
+            recorder_ring: AsyncRgbaReadbackRing::new(),
             cinema_capture: None,
             input: InputTracker::default(),
             frame_interval: Duration::from_secs_f64(1.0 / cli.max_fps.max(15) as f64),
@@ -320,7 +323,7 @@ impl RuntimeState {
                 sim.rebuild_bind_groups(&mut assets);
             }
             let res_scale = (sim.get_i32("resolutionScale") as f32 / 100.0).clamp(0.5, 1.0);
-            let mut post = PostPipeline::new(
+            let mut post = PostPipeline::new_with_cache(
                 &assets.device,
                 &assets.queue,
                 assets.s_linear_clamp.clone(),
@@ -330,7 +333,9 @@ impl RuntimeState {
                 scale_factor,
                 max_dpr,
                 res_scale,
+                assets.wgpu_pipeline_cache(),
             );
+            assets.save_pipeline_cache_async();
             post.set_scene_storage_required(&assets.device, sim.requires_scene_storage());
             post.set_auto_exposure(self.hud.auto_exposure);
             post.set_exposure_ev_bias(self.hud.exposure_ev_bias);
@@ -350,6 +355,7 @@ impl RuntimeState {
         } else if let Some(sr) = &mut self.sim_rt {
             if sr.sim.id() != sim_id {
                 sr.sim = create_simulation(sim_id, &mut sr.assets);
+                sr.assets.save_pipeline_cache_async();
                 self.hud.open_sections.clear();
             }
             sr.post
@@ -523,6 +529,12 @@ impl RuntimeState {
         let Some(rec) = self.recorder.take() else {
             return;
         };
+        self.recorder_ring.flush_all(
+            &self.device,
+            |len| rec.take_buffer(len),
+            |idx, w, h, rgba| rec.push_numbered_frame(idx, w, h, rgba),
+        );
+        self.recorder_ring.release_buffers();
         let (out_dir, count) = rec.finish();
         self.hud.recording_active = false;
         self.hud.recording_frame = 0;
@@ -627,7 +639,11 @@ impl RuntimeState {
                 image::ColorType::Rgba8,
             ) {
                 Ok(()) => {
-                    let mode_tag = if lossless_f32 { "rgba32float" } else { "TAA" };
+                    let mode_tag = if lossless_f32 {
+                        "f32-accum→PNG8"
+                    } else {
+                        "TAA"
+                    };
                     let msg = format!(
                         "Cinema Capture ({}x {mode_tag}) -> {}",
                         cc.target_samples,
@@ -1199,10 +1215,6 @@ impl RuntimeState {
         let mut cmd_bufs = extra_cmds;
         cmd_bufs.push(encoder.finish());
         self.queue.submit(cmd_bufs);
-        if let Some(sr) = &mut self.sim_rt {
-            sr.profiler.after_submit();
-            sr.assets.cursor_probe.after_submit();
-        }
         self.queue.present(frame);
 
         if suboptimal {
@@ -1324,6 +1336,7 @@ impl RuntimeState {
             sky_loaded_now,
             cancel_cinema_moved,
             cinema_ready_to_finish,
+            rec_done,
         ) = {
             let sr = self
                 .sim_rt
@@ -1475,11 +1488,16 @@ impl RuntimeState {
                     &sr.assets.queue,
                     &mut encoder,
                     &plan,
-                    Some(&mut sr.profiler),
+                    if prof_active {
+                        Some(&mut sr.profiler)
+                    } else {
+                        None
+                    },
                 );
             } else if probe_supported
                 && sr.assets.cursor_probe.has_active_target()
                 && sr.assets.cursor_probe.is_dirty()
+                && !sr.assets.cursor_probe.has_in_flight()
             {
                 sr.sim.encode_frame_timed(
                     &sr.assets,
@@ -1489,7 +1507,7 @@ impl RuntimeState {
                     sr.post.render_height,
                     sr.post.frame_index,
                     [0.0, 0.0],
-                    step_dt,
+                    0.0,
                     false,
                     None,
                 );
@@ -1504,10 +1522,34 @@ impl RuntimeState {
                     &mut encoder,
                     &post_params,
                     show_glass,
-                    Some(&mut sr.profiler),
+                    if prof_active {
+                        Some(&mut sr.profiler)
+                    } else {
+                        None
+                    },
                 );
             } else if show_glass && sr.post.glass_blur_dirty {
                 sr.post.encode_glass_blur(&mut encoder);
+            }
+
+            let mut rec_done = false;
+            if let Some(rec) = &mut self.recorder {
+                let (frame_number, done) = rec.next_capture_slot();
+                let w = sr.post.composite_rt.width;
+                let h = sr.post.composite_rt.height;
+                self.recorder_ring.encode_capture(
+                    &sr.assets.device,
+                    &mut encoder,
+                    &sr.post.composite_rt.texture,
+                    w,
+                    h,
+                    frame_number,
+                    |len| rec.take_buffer(len),
+                    |idx, fw, fh, rgba| rec.push_numbered_frame(idx, fw, fh, rgba),
+                );
+                self.hud.recording_frame = rec.frame_index;
+                self.hud.recording_total_frames = rec.total_frames;
+                rec_done = done;
             }
 
             if prof_active {
@@ -1610,9 +1652,13 @@ impl RuntimeState {
             let mut cmd_bufs = extra_cmds;
             cmd_bufs.push(encoder.finish());
 
+            let probe_pending_dirty = probe_supported
+                && sr.assets.cursor_probe.has_active_target()
+                && sr.assets.cursor_probe.is_dirty();
             let sim_idle_ready = !plan.run_raytrace
                 && !plan.run_post
                 && !probe_ran
+                && !probe_pending_dirty
                 && !sr.assets.cursor_probe.has_in_flight()
                 && !outcome.camera_moved
                 && !sr.assets.is_sky_loading();
@@ -1629,6 +1675,7 @@ impl RuntimeState {
                 sky_loaded_now,
                 cancel_cinema_moved,
                 cinema_ready_to_finish,
+                rec_done,
             )
         };
 
@@ -1637,6 +1684,7 @@ impl RuntimeState {
             sr.profiler.after_submit();
             sr.assets.cursor_probe.after_submit();
         }
+        self.recorder_ring.after_submit();
         self.queue.present(frame);
 
         if cancel_cinema_moved {
@@ -1645,23 +1693,6 @@ impl RuntimeState {
             self.finish_cinema_capture();
         }
 
-        let mut rec_done = false;
-        if let Some(rec) = &mut self.recorder
-            && let Some(sr) = &self.sim_rt
-        {
-            let w = sr.post.composite_rt.width;
-            let h = sr.post.composite_rt.height;
-            let rgba = readback_rgba8_texture(
-                &sr.assets.device,
-                &sr.assets.queue,
-                &sr.post.composite_rt.texture,
-                w,
-                h,
-            );
-            rec_done = rec.push_frame(w, h, rgba);
-            self.hud.recording_frame = rec.frame_index;
-            self.hud.recording_total_frames = rec.total_frames;
-        }
         if rec_done {
             self.stop_recording(true);
         }
@@ -1820,7 +1851,23 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
         };
 
         let egui_resp = rt.egui_state.on_window_event(&rt.window, &event);
-        if !matches!(event, WindowEvent::RedrawRequested) {
+        let idle_hidden_cursor_noop = matches!(event, WindowEvent::CursorMoved { .. })
+            && rt.screen == AppScreen::Sim
+            && rt.last_sim_idle
+            && rt.hud.hud_hidden
+            && !rt.hud.cursor_probe_open
+            && !rt.input.is_dragging();
+        let is_noop_event = matches!(
+            event,
+            WindowEvent::RedrawRequested
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::AxisMotion { .. }
+                | WindowEvent::Moved(_)
+                | WindowEvent::Focused(true)
+                | WindowEvent::Occluded(true)
+                | WindowEvent::CursorEntered { .. }
+        ) || idle_hidden_cursor_noop;
+        if !is_noop_event || egui_resp.consumed {
             rt.needs_redraw = true;
             rt.last_sim_idle = false;
         }
@@ -2017,6 +2064,9 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(mut rt) = self.runtime.take() {
             rt.stop_recording(false);
+            if let Some(sr) = &rt.sim_rt {
+                sr.assets.save_pipeline_cache();
+            }
             let _ = rt.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }

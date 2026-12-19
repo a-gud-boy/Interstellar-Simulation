@@ -1,5 +1,10 @@
 pub const BLACKBODY_T_MIN: f32 = 800.0;
 pub const BLACKBODY_T_MAX: f32 = 40000.0;
+pub const PREBAKED_BLACKBODY_SIZE: u32 = 512;
+pub const PREBAKED_BLUE_NOISE_SIZE: u32 = 128;
+
+pub const PREBAKED_BLACKBODY_512_F16: &[u8] = include_bytes!("blackbody_512.bin");
+pub const PREBAKED_BLUE_NOISE_128_RGBA: &[u8] = include_bytes!("blue_noise_128.bin");
 
 // Standard CIE 1931 2-degree color matching functions from 380 nm to 780 nm (5 nm step, 81 samples)
 const CIE_1931_2DEG_5NM: [[f64; 3]; 81] = [
@@ -150,6 +155,33 @@ pub fn compute_blackbody_linear_rgb(temperature_k: f64) -> [f32; 3] {
 pub struct BlackbodyLutData {
     pub half_data: Vec<u16>,
     pub byte_data: Vec<u8>,
+}
+
+pub fn generate_blackbody_half_data(size: usize) -> Vec<u16> {
+    let t_min = BLACKBODY_T_MIN as f64;
+    let t_max = BLACKBODY_T_MAX as f64;
+    let log_ratio = (t_max / t_min).ln();
+
+    let mut half_data = vec![0u16; size * 4];
+    let one_half = f32_to_f16_bits(1.0);
+
+    for i in 0..size {
+        let u = if size > 1 {
+            i as f64 / (size - 1) as f64
+        } else {
+            0.0
+        };
+        let temp_k = t_min * (u * log_ratio).exp();
+        let [r, g, b] = compute_blackbody_linear_rgb(temp_k);
+
+        let base = i * 4;
+        half_data[base] = f32_to_f16_bits(r);
+        half_data[base + 1] = f32_to_f16_bits(g);
+        half_data[base + 2] = f32_to_f16_bits(b);
+        half_data[base + 3] = one_half;
+    }
+
+    half_data
 }
 
 pub fn generate_blackbody_data(size: usize) -> BlackbodyLutData {
@@ -520,7 +552,13 @@ pub fn create_blackbody_lut_texture(
     queue: &wgpu::Queue,
     size: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let data = generate_blackbody_data(size as usize);
+    let owned_half;
+    let bytes: &[u8] = if size == PREBAKED_BLACKBODY_SIZE && cfg!(target_endian = "little") {
+        PREBAKED_BLACKBODY_512_F16
+    } else {
+        owned_half = generate_blackbody_half_data(size as usize);
+        bytemuck::cast_slice(&owned_half)
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("blackbody-lut"),
         size: wgpu::Extent3d {
@@ -543,7 +581,7 @@ pub fn create_blackbody_lut_texture(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        bytemuck::cast_slice(&data.half_data),
+        bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(size * 8),
@@ -565,7 +603,13 @@ pub fn create_blue_noise_texture(
     queue: &wgpu::Queue,
     size: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let rgba = generate_blue_noise_rgba(size as usize);
+    let owned_rgba;
+    let bytes: &[u8] = if size == PREBAKED_BLUE_NOISE_SIZE {
+        PREBAKED_BLUE_NOISE_128_RGBA
+    } else {
+        owned_rgba = generate_blue_noise_rgba(size as usize);
+        &owned_rgba
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("blue-noise-lut"),
         size: wgpu::Extent3d {
@@ -588,7 +632,7 @@ pub fn create_blue_noise_texture(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &rgba,
+        bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(size * 4),
@@ -603,4 +647,28 @@ pub fn create_blue_noise_texture(
 
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prebaked_blackbody_512_matches_generator() {
+        let half_data = generate_blackbody_half_data(PREBAKED_BLACKBODY_SIZE as usize);
+        let expected: Vec<u8> = half_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(PREBAKED_BLACKBODY_512_F16.len(), 512 * 4 * 2);
+        assert_eq!(PREBAKED_BLACKBODY_512_F16, expected.as_slice());
+
+        // Also verify generate_blackbody_half_data agrees with generate_blackbody_data
+        let full = generate_blackbody_data(PREBAKED_BLACKBODY_SIZE as usize);
+        assert_eq!(half_data, full.half_data);
+    }
+
+    #[test]
+    fn prebaked_blue_noise_128_matches_generator() {
+        let expected = generate_blue_noise_rgba(PREBAKED_BLUE_NOISE_SIZE as usize);
+        assert_eq!(PREBAKED_BLUE_NOISE_128_RGBA.len(), 128 * 128 * 4);
+        assert_eq!(PREBAKED_BLUE_NOISE_128_RGBA, expected.as_slice());
+    }
 }

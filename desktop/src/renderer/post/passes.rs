@@ -382,6 +382,17 @@ pub fn make_fs_pipe(
     module: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
+    make_fs_pipe_cached(device, label, bgl, module, target_format, None)
+}
+
+pub fn make_fs_pipe_cached(
+    device: &wgpu::Device,
+    label: &str,
+    bgl: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(&format!("{label}-layout")),
         bind_group_layouts: &[Some(bgl)],
@@ -413,7 +424,7 @@ pub fn make_fs_pipe(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -423,6 +434,7 @@ pub(super) fn make_cs_pipe(
     bgl: &wgpu::BindGroupLayout,
     module: &wgpu::ShaderModule,
     entry_point: &str,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(&format!("{label}-layout")),
@@ -435,6 +447,6 @@ pub(super) fn make_cs_pipe(
         module,
         entry_point: Some(entry_point),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     })
 }

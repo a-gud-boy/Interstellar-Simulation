@@ -49,6 +49,7 @@ pub struct CursorProbe {
     last_px: i32,
     last_py: i32,
     dirty: bool,
+    uploaded_enabled: bool,
 
     bgl: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
@@ -143,6 +144,7 @@ impl CursorProbe {
             last_px: -1,
             last_py: -1,
             dirty: false,
+            uploaded_enabled: false,
             bgl,
             bind_group,
             req_buf,
@@ -221,6 +223,15 @@ impl CursorProbe {
         frame_index: u32,
         force_disable: bool,
     ) {
+        let effective_enabled = self.enabled && self.active && !force_disable;
+        if !effective_enabled {
+            if !self.uploaded_enabled {
+                return;
+            }
+            self.uploaded_enabled = false;
+            queue.write_buffer(&self.req_buf, 0, bytemuck::bytes_of(&CursorProbeReq::default()));
+            return;
+        }
         let w = width.max(1) as i32;
         let h = height.max(1) as i32;
         let px = ((self.nx * w as f32).floor() as i32).clamp(0, w - 1);
@@ -228,22 +239,12 @@ impl CursorProbe {
         if px != self.last_px || py != self.last_py {
             self.last_px = px;
             self.last_py = py;
-            if self.enabled && self.active {
-                self.dirty = true;
-            }
+            self.dirty = true;
         }
         let req = CursorProbeReq {
-            xy_enabled_frame: [
-                px as f32,
-                py as f32,
-                if self.enabled && self.active && !force_disable {
-                    1.0
-                } else {
-                    0.0
-                },
-                frame_index as f32,
-            ],
+            xy_enabled_frame: [px as f32, py as f32, 1.0, frame_index as f32],
         };
+        self.uploaded_enabled = true;
         queue.write_buffer(&self.req_buf, 0, bytemuck::bytes_of(&req));
     }
 

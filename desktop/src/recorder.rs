@@ -1,8 +1,13 @@
 use std::fs;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use image::ImageEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RecorderMode {
@@ -44,6 +49,15 @@ struct FrameJob {
     rgba: Vec<u8>,
 }
 
+fn write_fast_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let file = fs::File::create(path).map_err(|e| e.to_string())?;
+    let writer = BufWriter::with_capacity(64 * 1024, file);
+    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())
+}
+
 pub struct CinemaRecorder {
     pub mode: RecorderMode,
     pub fps: u32,
@@ -52,7 +66,8 @@ pub struct CinemaRecorder {
     pub total_frames: u32,
     pub output_dir: PathBuf,
     tx: Option<SyncSender<FrameJob>>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
+    buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl CinemaRecorder {
@@ -85,23 +100,52 @@ impl CinemaRecorder {
         );
         fs::write(output_dir.join("manifest.txt"), manifest)?;
 
-        let (tx, rx) = mpsc::sync_channel::<FrameJob>(4);
-        let worker = std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                if let Err(err) = image::save_buffer(
-                    &job.path,
-                    &job.rgba,
-                    job.width,
-                    job.height,
-                    image::ColorType::Rgba8,
-                ) {
-                    eprintln!(
-                        "[interstellar-desktop] Failed writing {}: {err}",
-                        job.path.display()
-                    );
-                }
-            }
-        });
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        let max_pooled_buffers = num_workers + 4;
+        let (tx, rx) = mpsc::sync_channel::<FrameJob>((num_workers * 2).max(4));
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let buffer_pool: Arc<Mutex<Vec<Vec<u8>>>> =
+            Arc::new(Mutex::new(Vec::with_capacity(max_pooled_buffers)));
+
+        let mut workers = Vec::with_capacity(num_workers);
+        for worker_idx in 0..num_workers {
+            let rx_clone = Arc::clone(&shared_rx);
+            let pool_clone = Arc::clone(&buffer_pool);
+            let handle = std::thread::Builder::new()
+                .name(format!("cinema-png-{worker_idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = match rx_clone.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            match guard.recv() {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            }
+                        };
+                        if let Err(err) =
+                            write_fast_png(&job.path, job.width, job.height, &job.rgba)
+                        {
+                            eprintln!(
+                                "[interstellar-desktop] Failed writing {}: {err}",
+                                job.path.display()
+                            );
+                        }
+                        if let Ok(mut pool) = pool_clone.lock()
+                            && pool.len() < max_pooled_buffers
+                        {
+                            pool.push(job.rgba);
+                        }
+                    }
+                })
+                .expect("Failed to spawn cinema recorder PNG worker thread");
+            workers.push(handle);
+        }
 
         Ok(Self {
             mode,
@@ -111,7 +155,8 @@ impl CinemaRecorder {
             total_frames,
             output_dir,
             tx: Some(tx),
-            worker: Some(worker),
+            workers,
+            buffer_pool,
         })
     }
 
@@ -131,11 +176,35 @@ impl CinemaRecorder {
         (std::f32::consts::TAU / 3.0) * min_dim / self.total_frames.max(1) as f32
     }
 
-    pub fn push_frame(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> bool {
+    /// Borrows a reusable RGBA frame buffer from the worker pool (or allocates on first use).
+    pub fn take_buffer(&self, byte_len: usize) -> Vec<u8> {
+        if let Ok(mut pool) = self.buffer_pool.lock()
+            && let Some(mut buf) = pool.pop()
+        {
+            buf.resize(byte_len, 0);
+            return buf;
+        }
+        vec![0u8; byte_len]
+    }
+
+    /// Reserves the next 1-based frame index for an asynchronous GPU readback capture.
+    /// Returns `(frame_number, reached_total_frames)`.
+    pub fn next_capture_slot(&mut self) -> (u32, bool) {
         self.frame_index += 1;
+        (self.frame_index, self.frame_index >= self.total_frames)
+    }
+
+    /// Enqueues a completed readback buffer for parallel fast PNG encoding at `frame_{:04}.png`.
+    pub fn push_numbered_frame(
+        &self,
+        frame_number: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) {
         let path = self
             .output_dir
-            .join(format!("frame_{:04}.png", self.frame_index));
+            .join(format!("frame_{:04}.png", frame_number));
         if let Some(tx) = &self.tx {
             let _ = tx.send(FrameJob {
                 path,
@@ -144,12 +213,17 @@ impl CinemaRecorder {
                 rgba,
             });
         }
-        self.frame_index >= self.total_frames
+    }
+
+    pub fn push_frame(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> bool {
+        let (frame_number, done) = self.next_capture_slot();
+        self.push_numbered_frame(frame_number, width, height, rgba);
+        done
     }
 
     pub fn finish(mut self) -> (PathBuf, u32) {
         self.tx.take();
-        if let Some(handle) = self.worker.take() {
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
         (self.output_dir.clone(), self.frame_index)
@@ -159,7 +233,7 @@ impl CinemaRecorder {
 impl Drop for CinemaRecorder {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(handle) = self.worker.take() {
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
     }
@@ -179,7 +253,8 @@ mod tests {
             total_frames: 120,
             output_dir: PathBuf::from("."),
             tx: None,
-            worker: None,
+            workers: Vec::new(),
+            buffer_pool: Arc::new(Mutex::new(Vec::new())),
         };
         let dx = rec.turntable_drag_delta(1280.0, 720.0);
         let scale = 1.0 / 720.0;
@@ -188,5 +263,33 @@ mod tests {
         assert!((rec.fixed_dt() - 1.0 / 30.0).abs() < 1e-5);
         assert!(!rec.push_frame(2, 2, vec![0; 16]));
         assert_eq!(rec.frame_index, 1);
+    }
+
+    #[test]
+    fn recorder_parallel_fast_png_writes_exact_rgba_and_reuses_buffers() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "interstellar_rec_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_base);
+        let mut rec =
+            CinemaRecorder::start(&tmp_base, "testsim", RecorderMode::Live, 15, 2).unwrap();
+        let pixels = vec![12u8, 34, 56, 255, 200, 150, 100, 255, 0, 0, 0, 255, 255, 255, 255, 255];
+        for _ in 0..4 {
+            let mut buf = rec.take_buffer(pixels.len());
+            buf.copy_from_slice(&pixels);
+            let (idx, _) = rec.next_capture_slot();
+            rec.push_numbered_frame(idx, 2, 2, buf);
+        }
+        let (out_dir, count) = rec.finish();
+        assert_eq!(count, 4);
+        for idx in 1..=4 {
+            let decoded = image::open(out_dir.join(format!("frame_{idx:04}.png")))
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), (2, 2));
+            assert_eq!(decoded.into_raw(), pixels);
+        }
+        let _ = fs::remove_dir_all(&tmp_base);
     }
 }
