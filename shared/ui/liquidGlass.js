@@ -116,9 +116,7 @@ function createRefractionFilter({
   id,
   bezelX,
   bezelY,
-  scaleR,
-  scaleG,
-  scaleB,
+  scale,
   blurStd = 0,
 }) {
   const filter = createSvgNode('filter', {
@@ -177,67 +175,18 @@ function createRefractionFilter({
     sourceName = 'preBlur';
   }
 
-  // Chromatic dispersion: subtle RGB wavelength-dependent lens refraction on the bevel
-  const dispR = createSvgNode('feDisplacementMap', {
+  // Single-pass bevel displacement (replaces 3x RGB displacement + 3x color matrix + 2x blend)
+  // to keep HUD compositor cost low over the live WebGPU canvas.
+  const disp = createSvgNode('feDisplacementMap', {
     in: sourceName,
     in2: 'dispMap',
-    scale: scaleR,
+    scale,
     xChannelSelector: 'R',
     yChannelSelector: 'G',
-    result: 'dispR',
-  });
-  const dispG = createSvgNode('feDisplacementMap', {
-    in: sourceName,
-    in2: 'dispMap',
-    scale: scaleG,
-    xChannelSelector: 'R',
-    yChannelSelector: 'G',
-    result: 'dispG',
-  });
-  const dispB = createSvgNode('feDisplacementMap', {
-    in: sourceName,
-    in2: 'dispMap',
-    scale: scaleB,
-    xChannelSelector: 'R',
-    yChannelSelector: 'G',
-    result: 'dispB',
-  });
-
-  // Isolate R, G, B with intact alpha (avoids premultiplied-alpha zeroing in Skia/Chromium)
-  // and recombine via exact disjoint screen blend: screen((R,0,0),(0,G,0),(0,0,B)) = (R,G,B).
-  const chR = createSvgNode('feColorMatrix', {
-    in: 'dispR',
-    type: 'matrix',
-    values: '1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0',
-    result: 'rOnly',
-  });
-  const chG = createSvgNode('feColorMatrix', {
-    in: 'dispG',
-    type: 'matrix',
-    values: '0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0',
-    result: 'gOnly',
-  });
-  const chB = createSvgNode('feColorMatrix', {
-    in: 'dispB',
-    type: 'matrix',
-    values: '0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0',
-    result: 'bOnly',
-  });
-
-  const sumRG = createSvgNode('feBlend', {
-    in: 'rOnly',
-    in2: 'gOnly',
-    mode: 'screen',
-    result: 'rgOnly',
-  });
-  const sumRGB = createSvgNode('feBlend', {
-    in: 'rgOnly',
-    in2: 'bOnly',
-    mode: 'screen',
     result: 'refracted',
   });
 
-  filter.append(dispR, dispG, dispB, chR, chG, chB, sumRG, sumRGB);
+  filter.append(disp);
   return filter;
 }
 
@@ -264,6 +213,11 @@ export function supportsSvgBackdropRefraction() {
 export function mountLiquidGlassFilters() {
   if (typeof document === 'undefined' || !document.body) return null;
 
+  if (!supportsSvgBackdropRefraction()) {
+    document.documentElement.setAttribute('data-lg-refract', 'frost');
+    return null;
+  }
+
   let svg = document.getElementById(FILTER_HOST_ID);
   if (!svg) {
     svg = createSvgNode('svg', {
@@ -286,29 +240,20 @@ export function mountLiquidGlassFilters() {
         id: 'lg-refract-pill',
         bezelX: 12,
         bezelY: 24,
-        scaleR: 15,
-        scaleG: 12,
-        scaleB: 9,
+        scale: 12,
       }),
       createRefractionFilter({
         id: 'lg-refract-sheet',
         bezelX: 6,
         bezelY: 8,
-        scaleR: 10,
-        scaleG: 8,
-        scaleB: 6,
+        scale: 8,
       })
     );
     svg.appendChild(defs);
     document.body.appendChild(svg);
   }
 
-  if (supportsSvgBackdropRefraction()) {
-    document.documentElement.setAttribute('data-lg-refract', 'svg');
-  } else {
-    document.documentElement.setAttribute('data-lg-refract', 'frost');
-  }
-
+  document.documentElement.setAttribute('data-lg-refract', 'svg');
   return svg;
 }
 
@@ -344,31 +289,54 @@ export function attachLiquidGlassSpecular() {
 
   pointerSpecularWired = true;
   let activeEl = null;
+  let cachedRect = null;
+  let pendingRaf = 0;
+  let pendingX = 0;
+  let pendingY = 0;
+  let pendingTarget = null;
+
+  const invalidateRect = () => {
+    cachedRect = null;
+  };
+  window.addEventListener('resize', invalidateRect, { passive: true });
+  window.addEventListener('scroll', invalidateRect, { passive: true, capture: true });
+
+  const flushPointer = () => {
+    pendingRaf = 0;
+    const target = pendingTarget;
+    if (activeEl && activeEl !== target) {
+      activeEl.removeAttribute('data-lg-hover');
+      activeEl = null;
+      cachedRect = null;
+    }
+    if (!target) return;
+
+    if (!cachedRect || activeEl !== target) {
+      cachedRect = target.getBoundingClientRect();
+    }
+    if (cachedRect.width <= 0 || cachedRect.height <= 0) return;
+    const mx = Math.max(0, Math.min(100, ((pendingX - cachedRect.left) / cachedRect.width) * 100));
+    const my = Math.max(0, Math.min(100, ((pendingY - cachedRect.top) / cachedRect.height) * 100));
+    target.style.setProperty('--lg-mx', `${mx.toFixed(1)}%`);
+    target.style.setProperty('--lg-my', `${my.toFixed(1)}%`);
+    if (activeEl !== target) {
+      target.setAttribute('data-lg-hover', 'true');
+      activeEl = target;
+    }
+  };
 
   document.addEventListener(
     'pointermove',
     (event) => {
       if (document.body?.classList.contains('reduced-glass')) return;
-      const target =
+      pendingTarget =
         event.target && typeof event.target.closest === 'function'
           ? event.target.closest(SPECULAR_SELECTOR)
           : null;
-
-      if (activeEl && activeEl !== target) {
-        activeEl.removeAttribute('data-lg-hover');
-        activeEl = null;
-      }
-      if (!target) return;
-
-      const rect = target.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const mx = Math.max(0, Math.min(100, ((event.clientX - rect.left) / rect.width) * 100));
-      const my = Math.max(0, Math.min(100, ((event.clientY - rect.top) / rect.height) * 100));
-      target.style.setProperty('--lg-mx', `${mx.toFixed(1)}%`);
-      target.style.setProperty('--lg-my', `${my.toFixed(1)}%`);
-      if (activeEl !== target) {
-        target.setAttribute('data-lg-hover', 'true');
-        activeEl = target;
+      pendingX = event.clientX;
+      pendingY = event.clientY;
+      if (!pendingRaf) {
+        pendingRaf = requestAnimationFrame(flushPointer);
       }
     },
     { passive: true }
@@ -377,6 +345,12 @@ export function attachLiquidGlassSpecular() {
   document.addEventListener(
     'pointerleave',
     () => {
+      if (pendingRaf) {
+        cancelAnimationFrame(pendingRaf);
+        pendingRaf = 0;
+      }
+      pendingTarget = null;
+      cachedRect = null;
       if (activeEl) {
         activeEl.removeAttribute('data-lg-hover');
         activeEl = null;

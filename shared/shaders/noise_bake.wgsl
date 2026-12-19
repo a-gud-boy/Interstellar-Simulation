@@ -18,22 +18,30 @@ fn hash33u(cell: vec3u, seed: u32) -> vec3f {
   return vec3f(h) * (1.0 / 4294967295.0);
 }
 
+// Fast 1D integer hash (PCG finalizer) for gradient index selection
+fn hash1u(cell: vec3u, seed: u32) -> u32 {
+  var h = cell.x * 374761393u + cell.y * 668265263u + cell.z * 2147483647u + seed * 747796405u + 2891336453u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return h ^ (h >> 16u);
+}
+
 // 12-edge Perlin gradient lookup from integer hash (branchless bit-packed vectors)
 fn gradFromHash(cell: vec3u, seed: u32) -> vec3f {
-  let h = pcg3d(cell ^ vec3u(seed * 747796405u + 2891336453u, seed * 277803737u, seed * 1597334677u)).x;
+  let h = hash1u(cell, seed);
   let shift = (h & 15u) << 1u;
   let bits = (vec3u(0x52552222u, 0x0a22550au, 0x250a0a55u) >> vec3u(shift)) & vec3u(3u);
   return (vec3f(bits) - vec3f(1.0)) * 0.70710678;
 }
 
 // Wrap signed integer lattice coordinate into [0, period - 1]
+// All baked octave periods (4, 8, 16, 32, 64) are powers of 2, so two's-complement
+// bitmasking is exact for negative coordinates and eliminates signed integer modulo.
 fn wrapCell(c: vec3i, period: i32) -> vec3u {
-  let p = vec3i(period);
-  let w = ((c % p) + p) % p;
-  return vec3u(w);
+  let mask = u32(period - 1);
+  return bitcast<vec3u>(c) & vec3u(mask);
 }
 
-// Exact tileable 3D Perlin gradient noise with integer lattice period in [-1, 1]
+// Exact tileable 3D Perlin gradient noise with power-of-2 integer lattice period in [-1, 1]
 fn perlinPeriodic3D(uvw: vec3f, period: i32, seed: u32) -> f32 {
   let p = uvw * f32(period);
   let i0 = vec3i(floor(p));
@@ -42,23 +50,18 @@ fn perlinPeriodic3D(uvw: vec3f, period: i32, seed: u32) -> f32 {
   // C2-continuous quintic Hermite fade
   let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
 
-  let c000 = wrapCell(i0 + vec3i(0, 0, 0), period);
-  let c100 = wrapCell(i0 + vec3i(1, 0, 0), period);
-  let c010 = wrapCell(i0 + vec3i(0, 1, 0), period);
-  let c110 = wrapCell(i0 + vec3i(1, 1, 0), period);
-  let c001 = wrapCell(i0 + vec3i(0, 0, 1), period);
-  let c101 = wrapCell(i0 + vec3i(1, 0, 1), period);
-  let c011 = wrapCell(i0 + vec3i(0, 1, 1), period);
-  let c111 = wrapCell(i0 + vec3i(1, 1, 1), period);
+  let mask = u32(period - 1);
+  let b0 = bitcast<vec3u>(i0) & vec3u(mask);
+  let b1 = (b0 + vec3u(1u)) & vec3u(mask);
 
-  let n000 = dot(gradFromHash(c000, seed), f - vec3f(0.0, 0.0, 0.0));
-  let n100 = dot(gradFromHash(c100, seed), f - vec3f(1.0, 0.0, 0.0));
-  let n010 = dot(gradFromHash(c010, seed), f - vec3f(0.0, 1.0, 0.0));
-  let n110 = dot(gradFromHash(c110, seed), f - vec3f(1.0, 1.0, 0.0));
-  let n001 = dot(gradFromHash(c001, seed), f - vec3f(0.0, 0.0, 1.0));
-  let n101 = dot(gradFromHash(c101, seed), f - vec3f(1.0, 0.0, 1.0));
-  let n011 = dot(gradFromHash(c011, seed), f - vec3f(0.0, 1.0, 1.0));
-  let n111 = dot(gradFromHash(c111, seed), f - vec3f(1.0, 1.0, 1.0));
+  let n000 = dot(gradFromHash(vec3u(b0.x, b0.y, b0.z), seed), f - vec3f(0.0, 0.0, 0.0));
+  let n100 = dot(gradFromHash(vec3u(b1.x, b0.y, b0.z), seed), f - vec3f(1.0, 0.0, 0.0));
+  let n010 = dot(gradFromHash(vec3u(b0.x, b1.y, b0.z), seed), f - vec3f(0.0, 1.0, 0.0));
+  let n110 = dot(gradFromHash(vec3u(b1.x, b1.y, b0.z), seed), f - vec3f(1.0, 1.0, 0.0));
+  let n001 = dot(gradFromHash(vec3u(b0.x, b0.y, b1.z), seed), f - vec3f(0.0, 0.0, 1.0));
+  let n101 = dot(gradFromHash(vec3u(b1.x, b0.y, b1.z), seed), f - vec3f(1.0, 0.0, 1.0));
+  let n011 = dot(gradFromHash(vec3u(b0.x, b1.y, b1.z), seed), f - vec3f(0.0, 1.0, 1.0));
+  let n111 = dot(gradFromHash(vec3u(b1.x, b1.y, b1.z), seed), f - vec3f(1.0, 1.0, 1.0));
 
   let nx00 = mix(n000, n100, u.x);
   let nx10 = mix(n010, n110, u.x);

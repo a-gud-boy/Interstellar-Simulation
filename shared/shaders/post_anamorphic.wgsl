@@ -56,11 +56,7 @@ fn pass0SymPair(
   baseX: i32,
   maxIdx: i32,
   w: Half,
-  af: Half,
-  tintInner: Half3,
-  edgeStart: Half,
-  tintOuter: Half3,
-  mixWeight: Half,
+  tintWeighted: Half3,
   sum: ptr<function, Half3>,
   weightSum: ptr<function, Half>
 ) {
@@ -77,8 +73,7 @@ fn pass0SymPair(
     tapW += w;
   }
   if (tapW > Half(0.0)) {
-    let tint = mix(tintInner, tintOuter, smoothstep(edgeStart, Half(1.0), af) * mixWeight);
-    *sum += tapSum * (tint * w);
+    *sum += tapSum * tintWeighted;
     *weightSum += tapW;
   }
 }
@@ -172,18 +167,32 @@ fn cs_main(
       weightSum = Half(1.22);
 
       // Symmetric +/-i taps with precomputed Lorentzian + Gaussian optical weights
-      pass0SymPair(baseUvX, stride *  1.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.979397), Half(1.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  2.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.772506), Half(2.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  3.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.601504), Half(3.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  4.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.465819), Half(4.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  5.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.360666), Half(5.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  6.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.279940), Half(6.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  7.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.218081), Half(7.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  8.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.170607), Half(8.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride *  9.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.134072), Half(9.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride * 10.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.105867), Half(10.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride * 11.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.084022), Half(11.0 / 12.0), tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
-      pass0SymPair(baseUvX, stride * 12.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.067049), Half(1.0),        tintInner, edgeStart, tintOuter, mixWeight, &sum, &weightSum);
+      // Fold smoothstep(edgeStart, 1.0, af) * mixWeight and tint*w once per tap
+      let tintDelta = (tintOuter - tintInner) * mixWeight;
+      let invEdgeSpan = Half(1.0) / max(Half(1.0) - edgeStart, Half(1e-4));
+      let t01 = clamp((Half(1.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t02 = clamp((Half(2.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t03 = clamp((Half(3.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t04 = clamp((Half(4.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t05 = clamp((Half(5.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t06 = clamp((Half(6.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t07 = clamp((Half(7.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t08 = clamp((Half(8.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t09 = clamp((Half(9.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t10 = clamp((Half(10.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      let t11 = clamp((Half(11.0 / 12.0) - edgeStart) * invEdgeSpan, Half(0.0), Half(1.0));
+      pass0SymPair(baseUvX, stride *  1.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.979397), (tintInner + tintDelta * (t01 * t01 * (Half(3.0) - Half(2.0) * t01))) * Half(0.979397), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  2.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.772506), (tintInner + tintDelta * (t02 * t02 * (Half(3.0) - Half(2.0) * t02))) * Half(0.772506), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  3.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.601504), (tintInner + tintDelta * (t03 * t03 * (Half(3.0) - Half(2.0) * t03))) * Half(0.601504), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  4.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.465819), (tintInner + tintDelta * (t04 * t04 * (Half(3.0) - Half(2.0) * t04))) * Half(0.465819), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  5.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.360666), (tintInner + tintDelta * (t05 * t05 * (Half(3.0) - Half(2.0) * t05))) * Half(0.360666), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  6.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.279940), (tintInner + tintDelta * (t06 * t06 * (Half(3.0) - Half(2.0) * t06))) * Half(0.279940), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  7.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.218081), (tintInner + tintDelta * (t07 * t07 * (Half(3.0) - Half(2.0) * t07))) * Half(0.218081), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  8.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.170607), (tintInner + tintDelta * (t08 * t08 * (Half(3.0) - Half(2.0) * t08))) * Half(0.170607), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride *  9.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.134072), (tintInner + tintDelta * (t09 * t09 * (Half(3.0) - Half(2.0) * t09))) * Half(0.134072), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride * 10.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.105867), (tintInner + tintDelta * (t10 * t10 * (Half(3.0) - Half(2.0) * t10))) * Half(0.105867), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride * 11.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.084022), (tintInner + tintDelta * (t11 * t11 * (Half(3.0) - Half(2.0) * t11))) * Half(0.084022), &sum, &weightSum);
+      pass0SymPair(baseUvX, stride * 12.0, srcWF, srcMaxX, baseX, maxIdx, Half(0.067049), (tintInner + tintDelta) * Half(0.067049), &sum, &weightSum);
     } else {
       let stride = texelSize.x * spread * 5.2;
 

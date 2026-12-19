@@ -43,6 +43,8 @@ export function createCursorProbe(device) {
 
   const latest = createEmptyReading();
   const reqF32 = new Float32Array(4);
+  let lastReqEnabled = false;
+  let lastReqZeroed = true;
 
   let reqBuf = null;
   let outBuf = null;
@@ -159,10 +161,16 @@ export function createCursorProbe(device) {
           dirty = true;
         }
       }
+      const isActive = enabled && active && !forceDisable;
+      if (!isActive && lastReqZeroed && !lastReqEnabled) {
+        return;
+      }
       reqF32[0] = px;
       reqF32[1] = py;
-      reqF32[2] = enabled && active && !forceDisable ? 1.0 : 0.0;
+      reqF32[2] = isActive ? 1.0 : 0.0;
       reqF32[3] = Number(frameIndex) || 0;
+      lastReqEnabled = isActive;
+      lastReqZeroed = !isActive;
       device.queue.writeBuffer(reqBuf, 0, reqF32);
     },
     encodeReadback(encoder) {

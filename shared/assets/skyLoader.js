@@ -701,8 +701,10 @@ async function decodeImageSource(url) {
       throw new Error(`Non-image content-type (${contentType}) for ${url}`);
     }
     blob = await response.blob();
-    cachedSkyBlobs.set(url, blob);
   }
+
+  // Decode and allow the multi-MB JPEG Blob to be GC'd (GPU texture + HTTP cache keep it).
+  cachedSkyBlobs.delete(url);
 
   if (typeof createImageBitmap === 'function') {
     return createImageBitmap(blob, {

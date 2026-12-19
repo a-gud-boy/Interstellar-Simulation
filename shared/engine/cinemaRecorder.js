@@ -44,13 +44,15 @@ export function crc32(bytes) {
 }
 
 /**
- * Builds an uncompressed (STORE method 0) PKZIP archive in memory.
+ * Builds PKZIP STORE (method 0) archive parts without copying payload bytes
+ * into one contiguous buffer, cutting peak memory in half when wrapped in Blob.
  * @param {Array<{ name: string, data: Uint8Array }>} entries
- * @returns {Uint8Array}
+ * @returns {{ parts: Uint8Array[], totalSize: number }}
  */
-export function buildStoreZip(entries) {
+function buildStoreZipParts(entries) {
   const encoder = new TextEncoder();
   const prepared = [];
+  const parts = [];
   let localTotal = 0;
   let centralTotal = 0;
 
@@ -58,33 +60,32 @@ export function buildStoreZip(entries) {
     const nameBytes = encoder.encode(String(entry.name || 'file.bin'));
     const data = entry.data instanceof Uint8Array ? entry.data : new Uint8Array(entry.data || 0);
     const crc = crc32(data);
-    prepared.push({ nameBytes, data, crc, offset: localTotal });
-    localTotal += 30 + nameBytes.length + data.length;
+    const offset = localTotal;
+    prepared.push({ nameBytes, data, crc, offset });
+
+    const localHdr = new Uint8Array(30 + nameBytes.length);
+    const view = new DataView(localHdr.buffer);
+    view.setUint32(0, 0x04034b50, true); // Local file header signature
+    view.setUint16(4, 20, true); // Version needed
+    view.setUint16(6, 0x0800, true); // UTF-8 flag
+    view.setUint16(8, 0, true); // Compression: STORE
+    view.setUint16(10, 0, true); // Mod time
+    view.setUint16(12, 0x5421, true); // Mod date
+    view.setUint32(14, crc, true);
+    view.setUint32(18, data.length, true);
+    view.setUint32(22, data.length, true);
+    view.setUint16(26, nameBytes.length, true);
+    view.setUint16(28, 0, true);
+    localHdr.set(nameBytes, 30);
+
+    parts.push(localHdr, data);
+    localTotal += localHdr.length + data.length;
     centralTotal += 46 + nameBytes.length;
   }
 
-  const out = new Uint8Array(localTotal + centralTotal + 22);
-  const view = new DataView(out.buffer);
+  const centralBuf = new Uint8Array(centralTotal + 22);
+  const view = new DataView(centralBuf.buffer);
   let pos = 0;
-
-  for (const item of prepared) {
-    view.setUint32(pos, 0x04034b50, true); // Local file header signature
-    view.setUint16(pos + 4, 20, true); // Version needed
-    view.setUint16(pos + 6, 0x0800, true); // UTF-8 flag
-    view.setUint16(pos + 8, 0, true); // Compression: STORE
-    view.setUint16(pos + 10, 0, true); // Mod time
-    view.setUint16(pos + 12, 0x5421, true); // Mod date
-    view.setUint32(pos + 14, item.crc, true);
-    view.setUint32(pos + 18, item.data.length, true);
-    view.setUint32(pos + 22, item.data.length, true);
-    view.setUint16(pos + 26, item.nameBytes.length, true);
-    view.setUint16(pos + 28, 0, true);
-    out.set(item.nameBytes, pos + 30);
-    out.set(item.data, pos + 30 + item.nameBytes.length);
-    pos += 30 + item.nameBytes.length + item.data.length;
-  }
-
-  const centralStart = pos;
   for (const item of prepared) {
     view.setUint32(pos, 0x02014b50, true); // Central directory signature
     view.setUint16(pos + 4, 20, true); // Version made by
@@ -103,7 +104,7 @@ export function buildStoreZip(entries) {
     view.setUint16(pos + 36, 0, true);
     view.setUint32(pos + 38, 0, true);
     view.setUint32(pos + 42, item.offset, true);
-    out.set(item.nameBytes, pos + 46);
+    centralBuf.set(item.nameBytes, pos + 46);
     pos += 46 + item.nameBytes.length;
   }
 
@@ -114,9 +115,37 @@ export function buildStoreZip(entries) {
   view.setUint16(pos + 8, prepared.length, true);
   view.setUint16(pos + 10, prepared.length, true);
   view.setUint32(pos + 12, centralTotal, true);
-  view.setUint32(pos + 16, centralStart, true);
+  view.setUint32(pos + 16, localTotal, true);
   view.setUint16(pos + 20, 0, true);
 
+  parts.push(centralBuf);
+  return { parts, totalSize: localTotal + centralTotal + 22 };
+}
+
+/**
+ * Builds an uncompressed (STORE method 0) PKZIP archive Blob without
+ * duplicating payload bytes into a single contiguous Uint8Array.
+ * @param {Array<{ name: string, data: Uint8Array }>} entries
+ * @returns {Blob}
+ */
+export function buildStoreZipBlob(entries) {
+  const { parts } = buildStoreZipParts(entries);
+  return new Blob(parts, { type: 'application/zip' });
+}
+
+/**
+ * Builds an uncompressed (STORE method 0) PKZIP archive in memory.
+ * @param {Array<{ name: string, data: Uint8Array }>} entries
+ * @returns {Uint8Array}
+ */
+export function buildStoreZip(entries) {
+  const { parts, totalSize } = buildStoreZipParts(entries);
+  const out = new Uint8Array(totalSize);
+  let pos = 0;
+  for (const part of parts) {
+    out.set(part, pos);
+    pos += part.length;
+  }
   return out;
 }
 
@@ -198,6 +227,7 @@ export function createCinemaRecorder({
   let startCamera = null;
   let savedAutoOrbit = false;
   let savedPaused = false;
+  let lastEmitMs = 0;
 
   function snapshotState() {
     return {
@@ -347,8 +377,7 @@ export function createCinemaRecorder({
           data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
         });
 
-        const zipBytes = buildStoreZip(entries);
-        const zipBlob = new Blob([zipBytes], { type: 'application/zip' });
+        const zipBlob = buildStoreZipBlob(entries);
         const filename = `${screenshotPrefix}-${mode}-${getState()?.presetId || 'custom'}-${makeTimestamp()}.zip`;
         downloadBlob(zipBlob, filename);
         onToast(`Saved ${entries.length - 1} PNG frames → ${filename}`);
@@ -478,8 +507,13 @@ export function createCinemaRecorder({
       frameIndex = Math.min(totalFrames, Math.round(elapsedSec * fps));
       const u = durationSec > 0 ? Math.min(1, elapsedSec / durationSec) : 1;
       applyScriptedStep(u);
-      emitState();
-      if (elapsedSec >= durationSec) {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const done = elapsedSec >= durationSec;
+      if (done || nowMs - lastEmitMs >= 100) {
+        lastEmitMs = nowMs;
+        emitState();
+      }
+      if (done) {
         this.stop();
       }
     },

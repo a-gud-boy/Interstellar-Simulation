@@ -147,19 +147,21 @@ fn evalStarGrid(dir: vec3f, freq: f32, density: f32, gain: f32, salt: i32, warmB
   return tint * (bright * w);
 }
 
-fn bakeUniverseA(dir: vec3f) -> vec3f {
-  let tilt = 60.0 * PI / 180.0;
-  let cosTilt = cos(tilt);
-  let sinTilt = sin(tilt);
-  let yaw = 0.55;
-  let cosYaw = cos(yaw);
-  let sinYaw = sin(yaw);
+const SKY_A_COS_TILT: f32 = 0.5;
+const SKY_A_SIN_TILT: f32 = 0.86602540;
+const SKY_A_COS_YAW: f32 = 0.85252452;
+const SKY_A_SIN_YAW: f32 = 0.52268723;
 
-  let rx = dir.x * cosYaw - dir.z * sinYaw;
-  let rz = dir.x * sinYaw + dir.z * cosYaw;
+const SKY_B_F: vec3f = vec3f(-0.88638256, -0.17107383, -0.43018567);
+const SKY_B_R_AXIS: vec3f = vec3f(-0.45826096, 0.45618960, 0.76281580);
+const SKY_B_U_AXIS: vec3f = vec3f(0.06574840, 0.87328391, -0.48275496);
+
+fn bakeUniverseA(dir: vec3f) -> vec3f {
+  let rx = dir.x * SKY_A_COS_YAW - dir.z * SKY_A_SIN_YAW;
+  let rz = dir.x * SKY_A_SIN_YAW + dir.z * SKY_A_COS_YAW;
   let gx = rx;
-  let gy = dir.y * cosTilt - rz * sinTilt;
-  let gz = dir.y * sinTilt + rz * cosTilt;
+  let gy = dir.y * SKY_A_COS_TILT - rz * SKY_A_SIN_TILT;
+  let gz = dir.y * SKY_A_SIN_TILT + rz * SKY_A_COS_TILT;
 
   let bandDist2 = gy * gy;
   let bandProfile = exp(-bandDist2 * 26.0);
@@ -205,14 +207,9 @@ fn bakeUniverseA(dir: vec3f) -> vec3f {
 }
 
 fn bakeUniverseB(dir: vec3f) -> vec3f {
-  let f = normalize(vec3f(-0.886, -0.171, -0.430));
-  let upRef = vec3f(0.36, 0.88, -0.31);
-  let rAxis = normalize(cross(upRef, f));
-  let uAxis = cross(f, rAxis);
-
-  let nx = dot(dir, rAxis);
-  let ny = dot(dir, uAxis);
-  let nz = dot(dir, f);
+  let nx = dot(dir, SKY_B_R_AXIS);
+  let ny = dot(dir, SKY_B_U_AXIS);
+  let nz = dot(dir, SKY_B_F);
 
   let warpA = fbm3D_3(vec3f(nx * 2.8 + 1.3, ny * 2.8 - 0.8, nz * 2.8 + 3.1)) - 0.5;
   let wx = nx + warpA * 0.48;
@@ -271,10 +268,11 @@ fn bakeUniverseB(dir: vec3f) -> vec3f {
 
 fn linearToSrgb(lin: vec3f) -> vec3f {
   let c = clamp(lin, vec3f(0.0), vec3f(1.0));
+  let safe = max(c, vec3f(1e-6));
   var s: vec3f;
-  s.x = select(1.055 * pow(c.x, 1.0 / 2.4) - 0.055, 12.92 * c.x, c.x <= 0.0031308);
-  s.y = select(1.055 * pow(c.y, 1.0 / 2.4) - 0.055, 12.92 * c.y, c.y <= 0.0031308);
-  s.z = select(1.055 * pow(c.z, 1.0 / 2.4) - 0.055, 12.92 * c.z, c.z <= 0.0031308);
+  s.x = select(1.055 * pow(safe.x, 1.0 / 2.4) - 0.055, 12.92 * c.x, c.x <= 0.0031308);
+  s.y = select(1.055 * pow(safe.y, 1.0 / 2.4) - 0.055, 12.92 * c.y, c.y <= 0.0031308);
+  s.z = select(1.055 * pow(safe.z, 1.0 / 2.4) - 0.055, 12.92 * c.z, c.z <= 0.0031308);
   return clamp(s, vec3f(0.0), vec3f(1.0));
 }
 

@@ -348,14 +348,13 @@ export function createSonificationEngine({ simId, onStateChange = null } = {}) {
   }
 
   function update(payload = {}) {
-    if (disposed) return;
+    if (disposed || !enabled || !nodes || !audioCtx) return;
 
     if (simId === 'pulsar') {
       const p = computePulsarAudioParams(payload.pulsarTel, payload.state, payload.camData);
       lastReadout = p.active
         ? `Sweep ${p.sweepRateHz.toFixed(2)} Hz · Carrier ${Math.round(p.carrierHz)} Hz · Beam ${(p.peakPulse * 100).toFixed(0)}%`
         : 'Paused · Sweep muted';
-      if (!enabled || !nodes || !audioCtx) return;
       const now = audioCtx.currentTime;
       const vol = volume * 0.9;
       nodes.filter.frequency.setTargetAtTime(p.filterCutoffHz, now, 0.025);
@@ -373,7 +372,6 @@ export function createSonificationEngine({ simId, onStateChange = null } = {}) {
     lastReadout = b.active
       ? `Chirp ${Math.round(b.freqHz)} Hz · d=${b.separationM.toFixed(2)}M · f_GW ${b.fGwHz.toFixed(0)} Hz`
       : 'Paused · Chirp muted';
-    if (!enabled || !nodes || !audioCtx) return;
     const now = audioCtx.currentTime;
     const vol = volume;
     nodes.oscFund.frequency.setTargetAtTime(b.freqHz, now, 0.03);

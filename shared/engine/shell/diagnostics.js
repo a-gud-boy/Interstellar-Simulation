@@ -209,6 +209,8 @@ export function buildShellDiagnostics({
   runtimeErrors,
   getDiagnosticsExtra,
 }) {
+  const rendererDiag =
+    typeof renderer?.getDiagnostics === 'function' ? renderer.getDiagnostics() : null;
   const base = {
     webgpuSupported: typeof navigator !== 'undefined' && Boolean(navigator.gpu),
     shaderStatus: renderer ? { ...renderer.shaderStatus } : {},
@@ -243,11 +245,7 @@ export function buildShellDiagnostics({
     ...(audioEngine ? { audio: audioEngine.getState() } : {}),
     runtimeErrors: [...runtimeErrors],
     errors: [...runtimeErrors, ...(renderer?.errors || [])],
-    ...(typeof renderer?.getDiagnostics === 'function' &&
-    renderer.getDiagnostics() &&
-    typeof renderer.getDiagnostics() === 'object'
-      ? { rendererDiag: renderer.getDiagnostics() }
-      : {}),
+    ...(rendererDiag && typeof rendererDiag === 'object' ? { rendererDiag } : {}),
   };
   if (typeof getDiagnosticsExtra === 'function') {
     Object.assign(base, getDiagnosticsExtra(ctx));

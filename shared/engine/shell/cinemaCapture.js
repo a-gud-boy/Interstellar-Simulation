@@ -36,6 +36,8 @@ export function createCinemaCaptureController({
     prevAutoOrbit: false,
     resolve: null,
   };
+  let lastUiCount = -1;
+  let lastUiFinalizing = false;
 
   async function handleScreenshot() {
     const renderer = getRenderer();
@@ -55,6 +57,8 @@ export function createCinemaCaptureController({
     const active = cinemaCapture.active;
     const count = cinemaCapture.collectedSamples;
     const target = cinemaCapture.targetSamples;
+    lastUiCount = active ? count : -1;
+    lastUiFinalizing = active ? cinemaCapture.finalizing : false;
     if (cinemaBtn) {
       cinemaBtn.classList.toggle('is-capturing', active);
       cinemaBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
@@ -222,15 +226,17 @@ export function createCinemaCaptureController({
     },
     onFrameStep(renderer) {
       if (cinemaCapture.active && !cinemaCapture.finalizing) {
-        cinemaCapture.collectedSamples = Math.min(
+        const nextCount = Math.min(
           cinemaCapture.targetSamples,
           Number(renderer.sampleCount) || 0
         );
-        syncCinemaCaptureUi();
-        if (cinemaCapture.collectedSamples >= cinemaCapture.targetSamples) {
+        cinemaCapture.collectedSamples = nextCount;
+        if (nextCount >= cinemaCapture.targetSamples) {
           cinemaCapture.finalizing = true;
           syncCinemaCaptureUi();
           void finalizeCinemaCapture();
+        } else if (nextCount !== lastUiCount || lastUiFinalizing) {
+          syncCinemaCaptureUi();
         }
       }
     },

@@ -99,32 +99,79 @@ export async function launchChromeCDP({
   }
 
   const pageTarget = targets.find((t) => t.type === 'page');
+  if (!pageTarget) {
+    if (chrome.exitCode === null && chrome.signalCode === null) chrome.kill('SIGKILL');
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    throw new Error('Chrome CDP started without a page target.');
+  }
   const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = reject;
+    const timer = setTimeout(() => {
+      try {
+        ws.close();
+      } catch {
+        // ignore close error on timeout
+      }
+      reject(new Error('Chrome CDP WebSocket connection timed out after 10s.'));
+    }, 10000);
+    ws.onopen = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    ws.onerror = (err) => {
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error('Chrome CDP WebSocket error.'));
+    };
   });
 
   let nextId = 1;
   const pending = new Map();
   const listeners = new Map();
+  let wsClosed = false;
+
+  const rejectAllPending = (err) => {
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(err);
+    }
+    pending.clear();
+  };
 
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
+      const { resolve, reject, timer } = pending.get(msg.id);
       pending.delete(msg.id);
+      clearTimeout(timer);
       if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
       else resolve(msg.result);
     } else if (msg.method && listeners.has(msg.method)) {
       for (const fn of listeners.get(msg.method)) fn(msg.params);
     }
   });
+  ws.addEventListener('close', () => {
+    wsClosed = true;
+    rejectAllPending(new Error('Chrome CDP WebSocket closed.'));
+  });
+  ws.addEventListener('error', () => {
+    wsClosed = true;
+    rejectAllPending(new Error('Chrome CDP WebSocket error.'));
+  });
 
-  const send = (method, params = {}) =>
+  const send = (method, params = {}, timeoutMs = 30000) =>
     new Promise((resolve, reject) => {
+      if (wsClosed) {
+        reject(new Error(`CDP send(${method}) called after WebSocket closed.`));
+        return;
+      }
       const id = nextId++;
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms.`));
+        }
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
       ws.send(JSON.stringify({ id, method, params }));
     });
 
@@ -134,14 +181,20 @@ export async function launchChromeCDP({
   };
 
   const close = async () => {
+    wsClosed = true;
+    rejectAllPending(new Error('Chrome CDP closed.'));
     try {
       ws.close();
     } catch {
       // ignore websocket close error
     }
-    chrome.kill('SIGTERM');
-    await sleep(300);
-    if (!chrome.killed) chrome.kill('SIGKILL');
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      chrome.kill('SIGTERM');
+      await sleep(300);
+      if (chrome.exitCode === null && chrome.signalCode === null) {
+        chrome.kill('SIGKILL');
+      }
+    }
     fs.rmSync(userDataDir, { recursive: true, force: true });
   };
 

@@ -482,7 +482,7 @@ export async function createSimApp(config) {
 
   function selectPreset(presetId, rawOptions = {}) {
     const opts = typeof rawOptions === 'boolean' ? { instant: rawOptions } : (rawOptions || {});
-    const { instant = false, preserveDisplayPrefs = false } = opts;
+    const { instant = false, preserveDisplayPrefs = false, render = true } = opts;
     const preset = getPresetById(presetId);
     if (!preset) return false;
 
@@ -531,7 +531,7 @@ export async function createSimApp(config) {
     }
     syncAutoExposureUi?.();
 
-    if (instant && renderer && camera) {
+    if (render && instant && renderer && camera) {
       ctx.renderImmediate({ dt: 0, isMotion: false });
       ctx.pushTelemetry();
     }
@@ -1386,8 +1386,9 @@ export async function createSimApp(config) {
       });
     },
 
-    setState(patch = {}) {
+    setState(patch = {}, opts = {}) {
       if (!patch || typeof patch !== 'object') return api.getState();
+      const render = opts?.render !== false;
       let cameraUpdated = false;
       if (typeof setStateCustom === 'function') {
         cameraUpdated = Boolean(setStateCustom(patch, { applyParamChange, camera }, ctx));
@@ -1405,8 +1406,10 @@ export async function createSimApp(config) {
         if (cameraUpdated) {
           resetRendererAccumulationCompat(renderer, true);
         }
-        ctx.renderImmediate({ dt: 0, isMotion: false });
-        ctx.pushTelemetry();
+        if (render) {
+          ctx.renderImmediate({ dt: 0, isMotion: false });
+          ctx.pushTelemetry();
+        }
       }
       return api.getState();
     },
@@ -1415,12 +1418,15 @@ export async function createSimApp(config) {
       return selectPreset(id, { instant: Boolean(instant) });
     },
 
-    setCamera(camPatch = {}) {
+    setCamera(camPatch = {}, opts = {}) {
+      const render = opts?.render !== false;
       applyCameraPoseCompat(camera, camPatch, 0);
       if (renderer && camera) {
         resetRendererAccumulationCompat(renderer, true);
-        ctx.renderImmediate({ dt: 0, isMotion: false });
-        ctx.pushTelemetry();
+        if (render) {
+          ctx.renderImmediate({ dt: 0, isMotion: false });
+          ctx.pushTelemetry();
+        }
       }
       return camera ? camera.getState() : null;
     },
@@ -1519,18 +1525,29 @@ export async function createSimApp(config) {
   }
 
   // Apply deep-linked URL state (?preset=, ?tour=, #s=<base64url>) after renderer + extraApi boot
+  // Batched so startup triggers at most 1 full raymarch frame instead of 3–4 back-to-back.
   if (urlState.hasState) {
+    let needsDeepLinkRender = false;
     if (urlState.presetId && getPresetById(urlState.presetId)) {
       selectPreset(urlState.presetId, {
         instant: true,
         preserveDisplayPrefs: graphicsPrefs.hasStoredPrefs,
+        render: false,
       });
+      needsDeepLinkRender = true;
     }
     if (urlState.params) {
-      api.setState(urlState.params);
+      api.setState(urlState.params, { render: false });
+      needsDeepLinkRender = true;
     }
     if (urlState.camera) {
-      api.setCamera(urlState.camera);
+      api.setCamera(urlState.camera, { render: false });
+      needsDeepLinkRender = true;
+    }
+    if (needsDeepLinkRender && renderer && camera) {
+      resetRendererAccumulationCompat(renderer, true);
+      ctx.renderImmediate({ dt: 0, isMotion: false });
+      ctx.pushTelemetry();
     }
     if (urlState.tour === true) {
       physicsTour.setOpen(true);
@@ -1579,12 +1596,9 @@ export async function createSimApp(config) {
     ) {
       cinemaCtrl.cancelCinemaCapture('Cinema Capture cancelled (camera moved)');
     }
-    if (audioEngine) {
+    if (audioEngine && audioEngine.getState().enabled) {
       const audioPayload = sonification?.getFramePayload?.(ctx, camData) || { state, camData };
       audioEngine.update(audioPayload);
-      if (audioStatusEl && audioEngine.getState().enabled) {
-        audioStatusEl.textContent = audioEngine.getState().readout;
-      }
     }
     const baseScale = Number(state.resolutionScale) || 1.0;
     const effectiveResolutionScale =
@@ -1616,6 +1630,12 @@ export async function createSimApp(config) {
     if (now - lastTelemetryPush >= TELEMETRY_INTERVAL_MS) {
       lastTelemetryPush = now;
       ctx.pushTelemetry();
+      if (audioStatusEl && audioEngine) {
+        const audioState = audioEngine.getState();
+        if (audioState.enabled) {
+          audioStatusEl.textContent = audioState.readout;
+        }
+      }
       if (profilerOpen && renderer?.getProfilerMetrics) {
         profilerOverlay.update(renderer.getProfilerMetrics());
       }

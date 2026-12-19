@@ -31,7 +31,9 @@ fn cs_main(
   let width = u32(max(u.dims_logRange.x, 1.0));
   let height = u32(max(u.dims_logRange.y, 1.0));
 
-  if (gid.x < width && gid.y < height) {
+  // 2x2 strided luminance histogram: 4x fewer texture loads & shared atomics
+  // while preserving representative full-frame CDF weighting (even at small sizes).
+  if (((gid.x | gid.y) & 1u) == 0u && gid.x < width && gid.y < height) {
     let raw = textureLoad(uSceneTex, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
     let rgb = max(sanitizeVec3Zero(raw), vec3f(0.0));
     let luma = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));

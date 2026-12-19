@@ -12,7 +12,6 @@ function buildInjectedScript(config) {
   const {
     debugHandle,
     switchCamera,
-    secondSwitchCamera = null,
     roundTripPreset,
     roundTripPngName = 'firefox_webgpu_after_switch.png',
     waitSamples = null,
@@ -24,14 +23,12 @@ function buildInjectedScript(config) {
     : 'null';
   const extraCfg = extraPresetStep ? JSON.stringify(extraPresetStep) : 'null';
   const cam1Json = JSON.stringify(switchCamera);
-  const cam2Json = JSON.stringify(secondSwitchCamera);
 
   return `
 (async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const SAMPLE_CFG = ${sampleCfg};
   const EXTRA_STEP = ${extraCfg};
-  const SECOND_CAM = ${cam2Json};
   const getApi = () => window['${debugHandle}'];
 
   const postPng = async (name) => {
@@ -220,7 +217,6 @@ export async function runSimFirefoxQA(config) {
     requireSharedTextureWord = false,
     cameraKind = 'radius',
     extraPresetStep = null,
-    secondSwitchCamera = null,
     roundTripLabel = 'Firefox WebGPU preset render & PNG readback succeeded cleanly',
   } = config;
 

@@ -162,6 +162,7 @@ function buildCatalogCard(sim) {
   img.className = 'sim-card-thumb';
   img.src = meta.preview;
   img.alt = meta.previewAlt || sim.title;
+  img.loading = 'lazy';
   img.decoding = 'async';
   selectBtn.appendChild(img);
 

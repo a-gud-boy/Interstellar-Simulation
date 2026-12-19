@@ -326,12 +326,26 @@ export class BaseWebGPURenderer {
   }
 
   async _calibrateQueueBackpressure() {
-    await this.device.queue.onSubmittedWorkDone();
-    const syncStart = performance.now();
-    const probeEnc = this.device.createCommandEncoder({ label: 'sync-probe' });
-    this.device.queue.submit([probeEnc.finish()]);
-    await this.device.queue.onSubmittedWorkDone();
-    this._useQueueBackpressure = performance.now() - syncStart < 20.0;
+    // Default optimistically and run the sync-probe non-blockingly so Frame 1
+    // is never stalled behind the initial 3D noise bake submission.
+    this._useQueueBackpressure = true;
+    const dev = this.device;
+    if (!dev?.queue?.onSubmittedWorkDone || this._disposed || this._deviceLost) return;
+    void (async () => {
+      try {
+        await dev.queue.onSubmittedWorkDone();
+        if (this._disposed || this._deviceLost) return;
+        const syncStart = performance.now();
+        const probeEnc = dev.createCommandEncoder({ label: 'sync-probe' });
+        dev.queue.submit([probeEnc.finish()]);
+        await dev.queue.onSubmittedWorkDone();
+        if (!this._disposed && !this._deviceLost) {
+          this._useQueueBackpressure = performance.now() - syncStart < 20.0;
+        }
+      } catch {
+        // Keep safe default if device shuts down mid-probe
+      }
+    })();
   }
 
   async _compileBaseCommonShaders() {
@@ -735,30 +749,56 @@ export class BaseWebGPURenderer {
       this.device.queue.submit([encoder.finish()]);
 
       await stagingBuf.mapAsync(GPUMapMode.READ);
-      const mapped = new Uint8Array(stagingBuf.getMappedRange());
+      const mappedRange = stagingBuf.getMappedRange();
       const rgba = new Uint8ClampedArray(w * h * 4);
       const isBgra = this.canvasFormat.startsWith('bgra');
+      const isLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
-      for (let y = 0; y < h; y++) {
-        const srcRow = y * bytesPerRow;
-        const dstRow = y * w * 4;
-        if (isBgra) {
-          for (let x = 0; x < w; x++) {
-            const si = srcRow + x * 4;
-            const di = dstRow + x * 4;
-            rgba[di + 0] = mapped[si + 2];
-            rgba[di + 1] = mapped[si + 1];
-            rgba[di + 2] = mapped[si + 0];
-            rgba[di + 3] = 255;
+      if (isLittleEndian && (bytesPerRow & 3) === 0) {
+        const src32 = new Uint32Array(mappedRange);
+        const dst32 = new Uint32Array(rgba.buffer);
+        const srcStride32 = bytesPerRow >>> 2;
+        for (let y = 0; y < h; y++) {
+          const srcRow = y * srcStride32;
+          const dstRow = y * w;
+          if (isBgra) {
+            for (let x = 0; x < w; x++) {
+              const p = src32[srcRow + x];
+              dst32[dstRow + x] =
+                ((p & 0x00ff0000) >>> 16) |
+                (p & 0x0000ff00) |
+                ((p & 0x000000ff) << 16) |
+                0xff000000;
+            }
+          } else {
+            for (let x = 0; x < w; x++) {
+              dst32[dstRow + x] = (src32[srcRow + x] & 0x00ffffff) | 0xff000000;
+            }
           }
-        } else {
-          for (let x = 0; x < w; x++) {
-            const si = srcRow + x * 4;
-            const di = dstRow + x * 4;
-            rgba[di + 0] = mapped[si + 0];
-            rgba[di + 1] = mapped[si + 1];
-            rgba[di + 2] = mapped[si + 2];
-            rgba[di + 3] = 255;
+        }
+      } else {
+        const mapped = new Uint8Array(mappedRange);
+        for (let y = 0; y < h; y++) {
+          const srcRow = y * bytesPerRow;
+          const dstRow = y * w * 4;
+          if (isBgra) {
+            for (let x = 0; x < w; x++) {
+              const si = srcRow + x * 4;
+              const di = dstRow + x * 4;
+              rgba[di + 0] = mapped[si + 2];
+              rgba[di + 1] = mapped[si + 1];
+              rgba[di + 2] = mapped[si + 0];
+              rgba[di + 3] = 255;
+            }
+          } else {
+            for (let x = 0; x < w; x++) {
+              const si = srcRow + x * 4;
+              const di = dstRow + x * 4;
+              rgba[di + 0] = mapped[si + 0];
+              rgba[di + 1] = mapped[si + 1];
+              rgba[di + 2] = mapped[si + 2];
+              rgba[di + 3] = 255;
+            }
           }
         }
       }

@@ -107,9 +107,13 @@ user_pref("dom.webgpu.allow-present-without-readback", false);
     if (checkNvidiaSmiFirefox()) sawFirefoxOnNvidia = true;
   } finally {
     clearInterval(smiTimer);
-    ff.kill('SIGTERM');
-    await new Promise((r) => setTimeout(r, 900));
-    if (!ff.killed) ff.kill('SIGKILL');
+    if (ff.exitCode === null && ff.signalCode === null) {
+      ff.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 900));
+      if (ff.exitCode === null && ff.signalCode === null) {
+        ff.kill('SIGKILL');
+      }
+    }
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
 

@@ -24,6 +24,7 @@ export const MIME = Object.freeze({
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json',
 });
 
 /**

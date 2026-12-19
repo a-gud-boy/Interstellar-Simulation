@@ -3,6 +3,8 @@
  * (1-6 presets, Space, H, O, P/Shift+P, R, I, V, L, M, G, X, [/], ?/F1, Escape).
  */
 
+import { createCanvasRectCache } from '../BaseCamera.js';
+
 export function isEditableTarget(target) {
   if (!target) return false;
   const tag = target.tagName;
@@ -31,12 +33,13 @@ export function bindShellInputHandlers({
   handleAction,
 }) {
   if (typeof canvas?.addEventListener === 'function') {
+    const getCanvasRect = createCanvasRectCache(() => canvas);
     canvas.addEventListener(
       'pointermove',
       (ev) => {
         const renderer = getRenderer();
         if (!isCursorProbeOpen() || !renderer || getContextLost()) return;
-        const rect = canvas.getBoundingClientRect();
+        const rect = getCanvasRect();
         if (!rect || rect.width <= 0 || rect.height <= 0) return;
         const nx = (ev.clientX - rect.left) / rect.width;
         const ny = (ev.clientY - rect.top) / rect.height;

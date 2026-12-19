@@ -40,10 +40,21 @@ export function collectOptionalDeviceFeatures(adapter, { allowShaderF16 = true }
 
 export async function requestDeviceWithOptionalFeatures(adapter, { allowShaderF16 = true } = {}) {
   const requiredFeatures = collectOptionalDeviceFeatures(adapter, { allowShaderF16 });
+  const maxStorageBuf = Number(adapter?.limits?.maxStorageBufferBindingSize);
+  const requiredLimits =
+    Number.isFinite(maxStorageBuf) && maxStorageBuf > 0
+      ? { maxStorageBufferBindingSize: maxStorageBuf }
+      : undefined;
+
+  const makeDesc = (features, limits) => {
+    const desc = {};
+    if (features.length > 0) desc.requiredFeatures = features;
+    if (limits) desc.requiredLimits = limits;
+    return Object.keys(desc).length > 0 ? desc : undefined;
+  };
+
   try {
-    return await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures } : undefined
-    );
+    return await adapter.requestDevice(makeDesc(requiredFeatures, requiredLimits));
   } catch (err) {
     if (allowShaderF16 && requiredFeatures.includes('shader-f16')) {
       console.warn(
@@ -51,9 +62,19 @@ export async function requestDeviceWithOptionalFeatures(adapter, { allowShaderF1
         err
       );
       const fallbackFeatures = requiredFeatures.filter((f) => f !== 'shader-f16');
-      return await adapter.requestDevice(
-        fallbackFeatures.length > 0 ? { requiredFeatures: fallbackFeatures } : undefined
-      );
+      try {
+        return await adapter.requestDevice(makeDesc(fallbackFeatures, requiredLimits));
+      } catch (err2) {
+        if (requiredLimits) {
+          console.warn('[Renderer] Retrying requestDevice with default limits:', err2);
+          return await adapter.requestDevice(makeDesc(fallbackFeatures, undefined));
+        }
+        throw err2;
+      }
+    }
+    if (requiredLimits) {
+      console.warn('[Renderer] requestDevice with raised limits failed; retrying defaults:', err);
+      return await adapter.requestDevice(makeDesc(requiredFeatures, undefined));
     }
     throw err;
   }
@@ -1250,8 +1271,8 @@ export class SharedPostPipeline {
     ef[11] = 0.0;
     this.device.queue.writeBuffer(this.exposureUniformBuf, 0, ef);
 
-    encoder.clearBuffer(this.histogramBuf, 0, 256 * 4);
-
+    // Note: histogramBuf is zero-initialized by WebGPU on creation and cleared by
+    // post_exposure.wgsl (histogram[idx] = 0u) at the end of every adaptation step.
     const tsHist = this.profiler?.timestampWritesFor('composite');
     const histPass = encoder.beginComputePass({
       label: 'auto-exposure-histogram',

@@ -480,12 +480,15 @@ const postContractOk =
   postWgDefault.COMPOSITE_WGSL.includes('r2 > 0.04') &&
   !postWgDefault.BLOOM_DOWNSAMPLE_WGSL.includes('isBadFloat');
 const workgroupPostKeys = [
-  'BLOOM_PREFILTER_WGSL',
   'BLOOM_DOWNSAMPLE_WGSL',
   'BLOOM_UPSAMPLE_WGSL',
   'ANAMORPHIC_WGSL',
 ];
-const workgroupPostOk = workgroupPostKeys.every((k) => {
+const workgroupPostOk =
+  postWgDefault.BLOOM_PREFILTER_WGSL.includes('@compute') &&
+  postWgDefault.BLOOM_PREFILTER_WGSL.includes('@workgroup_size(8, 8, 1)') &&
+  postWgDefault.BLOOM_PREFILTER_WGSL.includes('texture_storage_2d<rgba16float, write>') &&
+  workgroupPostKeys.every((k) => {
   const s = postWgDefault[k];
   return (
     typeof s === 'string' &&

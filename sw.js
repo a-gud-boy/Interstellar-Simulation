@@ -104,8 +104,13 @@ async function cacheFirstAsset(request) {
 
 async function networkFirstShell(request) {
   const cache = await caches.open(SHELL_CACHE);
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 3000) : null;
   try {
-    const response = await fetch(request);
+    const response = await fetch(
+      request,
+      controller ? { signal: controller.signal } : undefined
+    );
     if (response && response.ok && response.status === 200) {
       await cache.put(request, response.clone());
     }
@@ -118,6 +123,8 @@ async function networkFirstShell(request) {
       if (fallback) return fallback;
     }
     throw err;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
 }
 
