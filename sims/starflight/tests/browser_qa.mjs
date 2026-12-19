@@ -3,399 +3,60 @@
  * Relativistic Starflight (WebGPU) — Automated Hardware NVIDIA Chrome QA & E2E Capture Suite
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, angleDiffDeg, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { launchSimBrowserQA } from '../../../shared/testing/browserQaRunner.mjs';
 import { SIMULATORS } from '../../../shared/simRegistry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
 
-const VIEWPORT_W = 1440;
-const VIEWPORT_H = 810;
+launchSimBrowserQA({
+  shotDir: SHOT_DIR,
+  simId: 'starflight',
+  debugHandle: '__STARFLIGHT__',
+  preferredPort: 8787,
+  profilePrefix: 'starflight-qa-',
+  banner: '=== AUTOMATED STARFLIGHT CHROME QA ASSERTIONS ===',
+  ignoreCanceledRequests: false,
+  logErrorsOnThrow: true,
+  async run(ctx) {
+    const {
+      cdp, port, baseUrl, evalJS, sleep, angleDiffDeg, waitFrames, waitForReady,
+      waitForSamples, captureShot, analyzePng, capturePngSize, pressKey,
+      imageMeanAbsDiff, checkDrawerClosedInitially, checkBackendToggleAbsent,
+      measureLiveFps, testHudLayout, testHotkeyH, testSpaceAccumulation,
+      capturePreset, verifySwitcherLinks, clickSimLink, getSkyRequestCount,
+      getErrors, check, runCommonAssertions, writeReport, finishReport,
+    } = ctx;
 
-async function main() {
-  fs.mkdirSync(SHOT_DIR, { recursive: true });
-
-  const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8787 });
-  const debugPort = 9550 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeCDP({
-    debugPort,
-    viewportW: VIEWPORT_W,
-    viewportH: VIEWPORT_H,
-    profilePrefix: 'starflight-qa-',
-  });
-
-  const consoleErrors = [];
-  const consoleWarnings = [];
-  const exceptions = [];
-  const failedRequests = [];
-
-  try {
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Log.enable');
-    await cdp.send('Network.enable');
-
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: VIEWPORT_W,
-      height: VIEWPORT_H,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-
-    cdp.on('Runtime.consoleAPICalled', (p) => {
-      const text = (p.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
-      if (p.type === 'error') consoleErrors.push(text);
-      else if (p.type === 'warning') consoleWarnings.push(text);
-    });
-    cdp.on('Runtime.exceptionThrown', (p) => {
-      const ex = p.exceptionDetails;
-      exceptions.push(ex?.exception?.description || ex?.text || JSON.stringify(ex));
-    });
-    cdp.on('Log.entryAdded', (p) => {
-      if (p.entry?.level === 'error') consoleErrors.push(`[Log] ${p.entry.text}`);
-    });
-    cdp.on('Network.responseReceived', (p) => {
-      if (p.response.status >= 400) {
-        failedRequests.push(`${p.response.status} ${p.response.url}`);
-      }
-    });
-    cdp.on('Network.loadingFailed', (p) => {
-      if (p.canceled) return;
-      failedRequests.push(`FAILED: ${p.errorText}`);
-    });
-
-    const evalJS = async (expression, awaitPromise = false) => {
-      const res = await cdp.send('Runtime.evaluate', {
-        expression,
-        returnByValue: true,
-        awaitPromise,
-      });
-      if (res.exceptionDetails) {
-        throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
-      }
-      return res.result?.value;
-    };
-
-    const waitFrames = async (count = 15) => {
-      await evalJS(
-        `new Promise(resolve => {
-          let n = 0;
-          function tick() { if (++n >= ${count}) resolve(); else requestAnimationFrame(tick); }
-          requestAnimationFrame(tick);
-        })`,
-        true
-      );
-    };
-
-    const waitForReady = async (
-      globalVar = '__STARFLIGHT__',
-      expectedPath = '/sims/starflight/',
-      maxMs = 15000
-    ) => {
-      const start = Date.now();
-      while (Date.now() - start < maxMs) {
-        const res = await evalJS(`(() => {
-          const api = window['${globalVar}'];
-          const d = api?.getDiagnostics?.();
-          return { path: window.location.pathname, d };
-        })()`);
-        if (
-          res?.path?.includes(expectedPath) &&
-          res?.d &&
-          res.d.allShadersCompiled === true &&
-          res.d.skyMapLoaded === true &&
-          res.d.volumeBaked === true
-        ) {
-          return res.d;
-        }
-        await sleep(120);
-      }
-      return await evalJS(`window['${globalVar}']?.getDiagnostics?.()`);
-    };
-
-    const waitForSamples = async (targetSamples = 20, maxMs = 8000) => {
-      const start = Date.now();
-      while (Date.now() - start < maxMs) {
-        const d = await evalJS(`window.__STARFLIGHT__?.getDiagnostics?.()`);
-        if (d && (d.samples ?? 0) >= targetSamples) return d;
-        await sleep(100);
-      }
-      return await evalJS(`window.__STARFLIGHT__?.getDiagnostics?.()`);
-    };
-
-    const captureShot = async (filename) => {
-      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
-      const outPath = path.join(SHOT_DIR, filename);
-      fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
-      return { outPath, base64: data };
-    };
-
-    const analyzePng = async (base64) => {
-      return await evalJS(
-        `(async () => {
-          const img = new Image();
-          img.src = "data:image/png;base64,${base64}";
-          await img.decode();
-          const c = document.createElement("canvas");
-          c.width = img.width;
-          c.height = img.height;
-          const ctx = c.getContext("2d");
-          ctx.drawImage(img, 0, 0);
-          const { data, width, height } = ctx.getImageData(0, 0, c.width, c.height);
-
-          const cx = width * 0.5;
-          const cy = height * 0.5;
-          let sumLuma = 0, sumLuma2 = 0, maxLuma = 0;
-          let sumR = 0, sumG = 0, sumB = 0;
-          let sceneSumR = 0, sceneSumG = 0, sceneSumB = 0, sceneCount = 0;
-          let nonBlackPixels = 0, centerSumLuma = 0, centerCount = 0;
-          let cyanBluePixels = 0, warmRedPixels = 0;
-          let sceneCyanBluePixels = 0, sceneWarmRedPixels = 0;
-          const thumb = [];
-
-          for (let y = 0; y < height; y++) {
-            const inSceneBand = y >= 150 && y <= height - 130;
-            for (let x = 0; x < width; x++) {
-              const i = (y * width + x) * 4;
-              const r = data[i], g = data[i + 1], b = data[i + 2];
-              const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-              sumLuma += luma;
-              sumLuma2 += luma * luma;
-              sumR += r;
-              sumG += g;
-              sumB += b;
-              if (luma > maxLuma) maxLuma = luma;
-              if (luma > 10) nonBlackPixels++;
-
-              if (b > r + 15 && luma > 25) cyanBluePixels++;
-              if (r > b + 20 && luma > 25) warmRedPixels++;
-
-              if (inSceneBand) {
-                sceneCount++;
-                sceneSumR += r;
-                sceneSumG += g;
-                sceneSumB += b;
-                if (b > r + 12 && luma > 16) sceneCyanBluePixels++;
-                if (r > b + 12 && luma > 12) sceneWarmRedPixels++;
-              }
-
-              const dx = (x - cx) / height;
-              const dy = (y - cy) / height;
-              if (dx * dx + dy * dy < 0.16 * 0.16) {
-                centerCount++;
-                centerSumLuma += luma;
-              }
-            }
-          }
-
-          const total = Math.max(width * height, 1);
-          const mean = sumLuma / total;
-          const variance = Math.max(sumLuma2 / total - mean * mean, 0);
-          const meanR = sumR / total;
-          const meanG = sumG / total;
-          const meanB = sumB / total;
-
-          for (let gy = 0; gy < 9; gy++) {
-            for (let gx = 0; gx < 16; gx++) {
-              const sx = Math.floor(((gx + 0.5) / 16) * width);
-              const sy = Math.floor(((gy + 0.5) / 9) * height);
-              const idx = (sy * width + sx) * 4;
-              thumb.push(data[idx], data[idx + 1], data[idx + 2]);
-            }
-          }
-
-          return {
-            width,
-            height,
-            meanLuma: +mean.toFixed(2),
-            stdLuma: +Math.sqrt(variance).toFixed(2),
-            maxLuma: +maxLuma.toFixed(1),
-            centerMeanLuma: +(centerSumLuma / Math.max(centerCount, 1)).toFixed(2),
-            meanR: +meanR.toFixed(2),
-            meanG: +meanG.toFixed(2),
-            meanB: +meanB.toFixed(2),
-            redOverBlue: +(sumR / Math.max(sumB, 1)).toFixed(3),
-            sceneRedOverBlue: +(sceneSumR / Math.max(sceneSumB, 1)).toFixed(3),
-            sceneMeanR: +(sceneSumR / Math.max(sceneCount, 1)).toFixed(2),
-            sceneMeanB: +(sceneSumB / Math.max(sceneCount, 1)).toFixed(2),
-            nonBlackPixels,
-            cyanBluePixels,
-            warmRedPixels,
-            sceneCyanBluePixels,
-            sceneWarmRedPixels,
-            thumb,
-          };
-        })()`,
-        true
-      );
-    };
-
-    const imageMeanAbsDiff = (statsA, statsB) => {
-      const a = statsA?.thumb || [];
-      const b = statsB?.thumb || [];
-      const n = Math.min(a.length, b.length);
-      if (!n) return 0;
-      let diff = 0;
-      for (let i = 0; i < n; i++) diff += Math.abs(a[i] - b[i]);
-      return +(diff / n).toFixed(2);
-    };
-
-    const pressKey = async (key, code, keyCode) => {
-      const payload = {
-        type: 'keyDown',
-        key,
-        code,
-        windowsVirtualKeyCode: keyCode,
-        nativeVirtualKeyCode: keyCode,
-      };
-      if (key.length === 1) payload.text = key;
-      await cdp.send('Input.dispatchKeyEvent', payload);
-      await cdp.send('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key,
-        code,
-        windowsVirtualKeyCode: keyCode,
-        nativeVirtualKeyCode: keyCode,
-      });
-      await sleep(220);
-    };
-
-    const baseUrl = `http://127.0.0.1:${port}/sims/starflight/`;
     console.log(`1. Navigating to ${baseUrl} (WebGPU boot)...`);
     await cdp.send('Page.navigate', { url: baseUrl });
 
-    const diagWebGPU = await waitForReady('__STARFLIGHT__', '/sims/starflight/');
+    const diagWebGPU = await waitForReady('__STARFLIGHT__', '/sims/starflight/', { maxMs: 15000 });
     await waitFrames(30);
     const skyRequests = getSkyRequestCount();
-    const liveFpsWebGPU = await evalJS(`window.__STARFLIGHT__.getTelemetry().fps`);
-    const pngBytesWebGPU = await evalJS(`(async () => {
-      const b = await window.__STARFLIGHT__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-
-    const drawerClosedInitially = await evalJS(`(() => {
-      const drawer = document.getElementById('controls-drawer');
-      return !!drawer && drawer.getAttribute('aria-hidden') === 'true' && drawer.inert === true && !drawer.classList.contains('is-open');
-    })()`);
-
-    // Check HUD top-right compact switcher trigger + categorized dropdown popover at 1440px
-    const hudLayoutCheck = await (async () => {
-      const closedState = await evalJS(`(() => {
-        const nav = document.querySelector('nav[aria-label="Simulation switcher"]');
-        const trigger = document.getElementById('sim-switch-trigger');
-        const popover = document.getElementById('sim-switch-popover');
-        const ctrlBtn = document.getElementById('controls-toggle');
-        const hideBtn = document.getElementById('btn-hide-ui');
-        const header = document.querySelector('.hud-top-left');
-        const navRect = nav?.getBoundingClientRect();
-        const hdrRect = header?.getBoundingClientRect();
-        const ctrlRect = ctrlBtn?.getBoundingClientRect();
-        const hideRect = hideBtn?.getBoundingClientRect();
-        const rectsOverlap = (a, b, pad = 2) => Boolean(a && b && a.left < b.right + pad && b.left < a.right + pad && a.top < b.bottom + pad && b.top < a.bottom + pad);
-        return {
-          hasTrigger: Boolean(trigger),
-          hasPopover: Boolean(popover),
-          initiallyClosed: trigger?.getAttribute('aria-expanded') === 'false' && popover?.getAttribute('aria-hidden') === 'true',
-          navHeight: Math.round(navRect?.height ?? 0),
-          navWidth: Math.round(navRect?.width ?? 0),
-          hdrNavOverlap: rectsOverlap(hdrRect, navRect, 4),
-          ctrlOverlap: rectsOverlap(navRect, ctrlRect, 1) || rectsOverlap(navRect, hideRect, 1) || rectsOverlap(hdrRect, ctrlRect, 2),
-        };
-      })()`);
-
-      await evalJS(`document.getElementById('sim-switch-trigger')?.click()`);
-      await sleep(240);
-
-      const openState = await evalJS(`(() => {
-        const trigger = document.getElementById('sim-switch-trigger');
-        const popover = document.getElementById('sim-switch-popover');
-        const search = document.getElementById('sim-switch-search');
-        const groups = Array.from(popover?.querySelectorAll('.sim-switch-group') || []);
-        const items = Array.from(popover?.querySelectorAll('a[data-sim-href]') || []);
-        const itemRects = items.map(a => {
-          const r = a.getBoundingClientRect();
-          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
-        });
-        let overlap = false;
-        for (let i = 1; i < itemRects.length; i++) {
-          if (itemRects[i].top < itemRects[i - 1].bottom - 1) overlap = true;
-        }
-        let filteredCount = -1;
-        if (search) {
-          search.value = 'pulsar';
-          search.dispatchEvent(new Event('input', { bubbles: true }));
-          filteredCount = items.filter(a => !a.classList.contains('is-filtered-out')).length;
-        }
-        return {
-          opened: trigger?.getAttribute('aria-expanded') === 'true' && popover?.getAttribute('aria-hidden') === 'false',
-          groupCount: groups.length,
-          pillCount: items.length,
-          overlap,
-          filteredCount,
-        };
-      })()`);
-
-      await pressKey('Escape', 'Escape', 27);
-      await sleep(220);
-
-      const closedAfterEsc = await evalJS(`(() => {
-        const trigger = document.getElementById('sim-switch-trigger');
-        const popover = document.getElementById('sim-switch-popover');
-        return trigger?.getAttribute('aria-expanded') === 'false' && popover?.getAttribute('aria-hidden') === 'true';
-      })()`);
-
-      return { ...closedState, ...openState, closedAfterEsc };
-    })();
+    const liveFpsWebGPU = await measureLiveFps({ mode: 'telemetry' });
+    const pngBytesWebGPU = await capturePngSize();
+    const drawerClosedInitially = await checkDrawerClosedInitially(true);
+    const hudLayoutCheck = await testHudLayout({ filterQuery: 'pulsar', useEscKey: true });
 
     const s1 = await captureShot('01_webgpu_default_hud.png');
     const statsWebGPUInit = await analyzePng(s1.base64);
-    console.log('Captured 01_webgpu_default_hud.png', {
-      liveFpsWebGPU,
-      meanLuma: statsWebGPUInit.meanLuma,
-      cyanBluePixels: statsWebGPUInit.cyanBluePixels,
-      warmRedPixels: statsWebGPUInit.warmRedPixels,
-      hudLayoutCheck,
-    });
+    const backendControlRemoved = await checkBackendToggleAbsent({ drawerShotName: '02_controls_drawer_webgpu.png' });
 
-    // Open Controls drawer and verify backend selector is removed
-    await evalJS(`document.getElementById('controls-toggle')?.click()`);
-    await sleep(350);
-    const backendControlRemoved = await evalJS(`document.getElementById('ctrl-backend') === null`);
-    await captureShot('02_controls_drawer_webgpu.png');
-    await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(300);
-
-    // 2. Capture all 6 presets in WebGPU
     console.log('2. Capturing all 6 Starflight presets in WebGPU...');
     const presetIds = ['sub_rel', 'headlight_90', 'uv_milkyway', 'cmb_glow', 'aft_redshift', 'brachistochrone'];
-    const capturePreset = async (presetId, filename, targetSamples = 20) => {
-      await evalJS(`
-        (window.__STARFLIGHT__.selectPreset ? window.__STARFLIGHT__.selectPreset('${presetId}', true) : window.__STARFLIGHT__.applyPreset('${presetId}', true));
-        window.__STARFLIGHT__.setState({ paused: true, autoOrbit: false, flightPosZ: 0.0 });
-      `);
-      await waitFrames(6);
-      const d = await waitForSamples(targetSamples, 7000);
-      await waitFrames(4);
-      const tel = await evalJS(`window.__STARFLIGHT__.getTelemetry()`);
-      const shot = await captureShot(filename);
-      const stats = await analyzePng(shot.base64);
-      console.log(
-        `Captured ${filename} (samples=${d?.samples}, meanLuma=${stats.meanLuma}, std=${stats.stdLuma}, beta=${tel?.beta?.toFixed?.(5)}, gamma=${tel?.gamma?.toFixed?.(2)}, T_cmb=${tel?.cmbPeakTempK?.toFixed?.(1)}K)`
-      );
-      return { file: shot.outPath, samples: d?.samples, tel, stats };
-    };
-
+    const logPreset = ({ filename, d, tel, stats }) =>
+      console.log(`Captured ${filename} (samples=${d?.samples}, meanLuma=${stats.meanLuma}, std=${stats.stdLuma}, beta=${tel?.beta?.toFixed?.(5)}, gamma=${tel?.gamma?.toFixed?.(2)}, T_cmb=${tel?.cmbPeakTempK?.toFixed?.(1)}K)`);
     const webgpuShots = {};
     for (let i = 0; i < presetIds.length; i++) {
       const id = presetIds[i];
-      webgpuShots[id] = await capturePreset(id, `gpu_${String(i + 1).padStart(2, '0')}_${id}.png`, 20);
+      webgpuShots[id] = await capturePreset(id, `gpu_${String(i + 1).padStart(2, '0')}_${id}.png`, {
+        targetSamples: 20, maxMs: 7000, extraState: { flightPosZ: 0.0 }, includeTelemetry: true, logFn: logPreset,
+      });
     }
 
-    // 3. Test Aberration Toggle: Exact SR (1) vs Rest Frame (0) on 0.90c Headlight Cone
     console.log('3. Testing Exact SR (#ctrl-aberrationMode-1) vs Rest Frame (#ctrl-aberrationMode-0)...');
     await evalJS(`
       (window.__STARFLIGHT__.selectPreset ? window.__STARFLIGHT__.selectPreset('headlight_90', true) : window.__STARFLIGHT__.applyPreset('headlight_90', true));
@@ -419,16 +80,11 @@ async function main() {
     })`);
     await evalJS(`document.getElementById('controls-close')?.click()`);
     await sleep(250);
-    const restDiag = await waitForSamples(20, 6000);
+    await waitForSamples(20, 6000);
     await waitFrames(4);
-    const sAberrationOff = await captureShot('03_aberration_off_webgpu.png');
-    const statsAberrationOff = await analyzePng(sAberrationOff.base64);
+    const statsAberrationOff = await analyzePng((await captureShot('03_aberration_off_webgpu.png')).base64);
     const aberrationDiff = imageMeanAbsDiff(webgpuShots.headlight_90.stats, statsAberrationOff);
-    console.log(
-      `Captured 03_aberration_off_webgpu.png (samples=${restDiag?.samples}, effEta: ${exactSrCheck.effectiveRapidity?.toFixed?.(3)} -> ${restFrameCheck.effectiveRapidity?.toFixed?.(3)}, diff=${aberrationDiff})`
-    );
 
-    // Restore Exact SR
     await evalJS(`document.getElementById('controls-toggle')?.click()`);
     await sleep(200);
     await evalJS(`document.getElementById('ctrl-aberrationMode-1')?.click()`);
@@ -436,7 +92,6 @@ async function main() {
     await evalJS(`document.getElementById('controls-close')?.click()`);
     await sleep(200);
 
-    // 4. Test 'T' hotkey toggling Forward <-> Aft (lookYawDeg changes by ~180 deg + color shift)
     console.log('4. Testing T hotkey (KeyT) Forward <-> Aft flip...');
     await evalJS(`
       document.activeElement?.blur?.();
@@ -445,12 +100,8 @@ async function main() {
     `);
     await waitForSamples(16, 6000);
     await waitFrames(4);
-    const beforeT = await evalJS(`({
-      lookYawDeg: window.__STARFLIGHT__.getState().camera?.lookYawDeg ?? 0,
-      tel: window.__STARFLIGHT__.getTelemetry(),
-    })`);
-    const shotBeforeT = await cdp.send('Page.captureScreenshot', { format: 'png' });
-    const statsBeforeT = await analyzePng(shotBeforeT.data);
+    const beforeT = await evalJS(`({ lookYawDeg: window.__STARFLIGHT__.getState().camera?.lookYawDeg ?? 0, tel: window.__STARFLIGHT__.getTelemetry() })`);
+    const statsBeforeT = await analyzePng((await cdp.send('Page.captureScreenshot', { format: 'png' })).data);
 
     const waitYawSettled = async (targetYaw, timeoutMs = 3000) => {
       const start = Date.now();
@@ -466,41 +117,20 @@ async function main() {
     await waitYawSettled((beforeT.lookYawDeg + 180) % 360);
     await waitForSamples(16, 6000);
     await waitFrames(4);
-    const afterT1 = await evalJS(`({
-      lookYawDeg: window.__STARFLIGHT__.getState().camera?.lookYawDeg ?? 0,
-    })`);
-    const shotAfterT1 = await captureShot('04_aft_flip_webgpu.png');
-    const statsAfterT1 = await analyzePng(shotAfterT1.base64);
+    const afterT1 = await evalJS(`({ lookYawDeg: window.__STARFLIGHT__.getState().camera?.lookYawDeg ?? 0 })`);
+    const statsAfterT1 = await analyzePng((await captureShot('04_aft_flip_webgpu.png')).base64);
     const visualDiffFwdVsAft = imageMeanAbsDiff(statsBeforeT, statsAfterT1);
 
     await pressKey('t', 'KeyT', 84);
     await waitYawSettled(beforeT.lookYawDeg);
-    const afterT2 = await evalJS(`({
-      lookYawDeg: window.__STARFLIGHT__.getState().camera?.lookYawDeg ?? 0,
-    })`);
-    console.log(
-      `Hotkey T flip: yaw ${beforeT.lookYawDeg.toFixed(1)} -> ${afterT1.lookYawDeg.toFixed(1)} -> ${afterT2.lookYawDeg.toFixed(1)}, diff=${visualDiffFwdVsAft}, cyan=[${statsBeforeT.cyanBluePixels}->${statsAfterT1.cyanBluePixels}], warm=[${statsBeforeT.warmRedPixels}->${statsAfterT1.warmRedPixels}], red/blue=[${statsBeforeT.redOverBlue}->${statsAfterT1.redOverBlue}]`
-    );
+    const afterT2 = await evalJS(`({ lookYawDeg: window.__STARFLIGHT__.getState().camera?.lookYawDeg ?? 0 })`);
 
-    // 5. Test Space 128-sample progressive accumulation & resume
     console.log('5. Testing Space 128-sample progressive accumulation...');
-    await evalJS(`
-      document.activeElement?.blur?.();
-      (window.__STARFLIGHT__.selectPreset ? window.__STARFLIGHT__.selectPreset('headlight_90', true) : window.__STARFLIGHT__.applyPreset('headlight_90', true));
-      window.__STARFLIGHT__.setState({ paused: false, autoOrbit: false });
-    `);
-    await waitFrames(10);
-    await pressKey(' ', 'Space', 32);
-    const pausedAfterSpace = await evalJS(`window.__STARFLIGHT__.getState().paused`);
-    const diag128 = await waitForSamples(128, 15000);
-    const samplesReached = diag128?.samples ?? 0;
-    const s128 = await captureShot('05_headlight_128x_webgpu.png');
-    const stats128 = await analyzePng(s128.base64);
-    await pressKey(' ', 'Space', 32);
-    const resumedAfterSpace = await evalJS(`!window.__STARFLIGHT__.getState().paused`);
-    console.log(`Space 128x check: paused=${pausedAfterSpace}, samplesReached=${samplesReached}, resumed=${resumedAfterSpace}`);
+    const { pausedAfterSpace, samplesReached, resumedAfterSpace, stats: stats128 } = await testSpaceAccumulation({
+      presetId: 'headlight_90', preState: { paused: false, autoOrbit: false }, targetSamples: 128, maxMs: 15000,
+      shotName: '05_headlight_128x_webgpu.png', preFrames: 10, pollMs: 100,
+    });
 
-    // 6. Live slider (#ctrl-rapidity), camera pose update, and H HUD toggle
     console.log('6. Testing live slider (#ctrl-rapidity), camera pose state, and H HUD toggle...');
     const sliderTest = await evalJS(`(() => {
       const target = document.getElementById('ctrl-rapidity');
@@ -515,106 +145,47 @@ async function main() {
       return { ok: Math.abs(after - 3.20) < 0.02 && Math.abs(before - after) > 0.5, before, after };
     })()`);
 
-    await evalJS(`window.__STARFLIGHT__.setState({
-      paused: true,
-      autoOrbit: false,
-      camera: { lookYawDeg: 42.0, lookPitchDeg: -14.0, rollDeg: 8.0, fovDeg: 44.0 }
-    })`);
+    await evalJS(`window.__STARFLIGHT__.setState({ paused: true, autoOrbit: false, camera: { lookYawDeg: 42.0, lookPitchDeg: -14.0, rollDeg: 8.0, fovDeg: 44.0 } })`);
     await waitFrames(4);
     const cameraPoseCheck = await evalJS(`window.__STARFLIGHT__.getState().camera`);
+    const { hidden: hudHiddenAfterH, restored: hudRestoredAfterH } = await testHotkeyH({ blurFirst: true, postFrames: 4 });
 
-    await evalJS(`document.activeElement?.blur?.()`);
-    await pressKey('h', 'KeyH', 72);
-    const hudHiddenAfterH = await evalJS(`!!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
-    await pressKey('h', 'KeyH', 72);
-    const hudRestoredAfterH = await evalJS(`!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
-    await waitFrames(4);
-
-    // 6b. Real Astronomical 3D Star Catalog toggle (Real Catalog <-> Procedural)
     console.log('6b. Verifying Real 3D Star Catalog diagnostics and mode toggle...');
     const rawCatalogDiag = await evalJS(`window.__STARFLIGHT__.getDiagnostics()`);
     const catalogDiag = rawCatalogDiag?.rendererDiag || rawCatalogDiag;
     await evalJS(`window.__STARFLIGHT__.setState({ paused: true, catalogMode: 0 })`);
     await waitFrames(6);
-    const sCatOff = await captureShot('05b_procedural_stars_webgpu.png');
-    const statsCatOff = await analyzePng(sCatOff.base64);
+    const statsCatOff = await analyzePng((await captureShot('05b_procedural_stars_webgpu.png')).base64);
     await evalJS(`window.__STARFLIGHT__.setState({ paused: true, catalogMode: 1 })`);
     await waitFrames(6);
-    const sCatOn = await captureShot('05c_real_catalog_webgpu.png');
-    const statsCatOn = await analyzePng(sCatOn.base64);
+    const statsCatOn = await analyzePng((await captureShot('05c_real_catalog_webgpu.png')).base64);
     const catalogToggleDiff = imageMeanAbsDiff(statsCatOn, statsCatOff);
-    console.log(`Catalog check: loaded=${catalogDiag?.catalogLoaded}, stars=${catalogDiag?.catalogStarCount}, toggleDiff=${catalogToggleDiff}`);
 
-    // 7. Cross-Simulator Switcher E2E Loop + Root ?sim=starflight redirect
     console.log(`7. Testing ${SIMULATORS.length}-simulator switcher E2E loop & root redirect...`);
-    const switcherCheck = await evalJS(`(() => {
-      const nav = document.querySelector('nav[aria-label="Simulation switcher"]');
-      const cur = nav?.querySelector('[aria-current="page"]');
-      const links = Array.from(nav?.querySelectorAll('a[data-sim-href]') || []);
-      const findHref = (sub) => links.find(a => a.getAttribute('data-sim-href')?.includes(sub))?.getAttribute('href');
-      return {
-        hasNav: Boolean(nav),
-        count: links.length,
-        noTabRole: nav?.getAttribute('role') !== 'tab' && links.every(a => a.getAttribute('role') !== 'tab'),
-        currentId: cur?.id,
-        noBackendParams: links.every(a => !String(a.getAttribute('href') || '').includes('backend=')),
-        bhHref: findHref('sims/blackhole'),
-        whHref: findHref('sims/wormhole'),
-        binHref: findHref('sims/binary'),
-        warpHref: findHref('sims/warp'),
-        snHref: findHref('sims/supernova'),
-        pulHref: findHref('sims/pulsar'),
-        lensHref: findHref('sims/lens-cluster'),
-        tdeHref: findHref('sims/tde'),
-      };
-    })()`);
-
-    const clickSimLink = async (substr) => {
-      await evalJS(`document.querySelector('nav[aria-label="Simulation switcher"] a[data-sim-href*="${substr}"]')?.click()`);
-    };
-
-    await clickSimLink('sims/blackhole');
-    const diagBlackholeSwitch = await waitForReady('__GARGANTUA__', '/sims/blackhole/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/wormhole');
-    const diagWormholeSwitch = await waitForReady('__WORMHOLE__', '/sims/wormhole/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/binary');
-    const diagBinarySwitch = await waitForReady('__BINARY_BH__', '/sims/binary/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/warp');
-    const diagWarpSwitch = await waitForReady('__WARP_DRIVE__', '/sims/warp/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/supernova');
-    const diagSupernovaSwitch = await waitForReady('__SUPERNOVA__', '/sims/supernova/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/pulsar');
-    const diagPulsarSwitch = await waitForReady('__PULSAR__', '/sims/pulsar/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/lens-cluster');
-    const diagLensClusterSwitch = await waitForReady('__LENS_CLUSTER__', '/sims/lens-cluster/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/tde');
-    const diagTdeSwitch = await waitForReady('__TDE__', '/sims/tde/');
-    await waitFrames(10);
-
-    await clickSimLink('sims/starflight');
-    const diagStarflightReturn = await waitForReady('__STARFLIGHT__', '/sims/starflight/');
-    await waitFrames(10);
+    const switcherCheck = await verifySwitcherLinks('sim-switch-starflight');
+    const e2eSwitchChain = {};
+    for (const [key, sub, handle, expectedPath] of [
+      ['diagBlackholeSwitch', 'sims/blackhole', '__GARGANTUA__', '/sims/blackhole/'],
+      ['diagWormholeSwitch', 'sims/wormhole', '__WORMHOLE__', '/sims/wormhole/'],
+      ['diagBinarySwitch', 'sims/binary', '__BINARY_BH__', '/sims/binary/'],
+      ['diagWarpSwitch', 'sims/warp', '__WARP_DRIVE__', '/sims/warp/'],
+      ['diagSupernovaSwitch', 'sims/supernova', '__SUPERNOVA__', '/sims/supernova/'],
+      ['diagPulsarSwitch', 'sims/pulsar', '__PULSAR__', '/sims/pulsar/'],
+      ['diagLensClusterSwitch', 'sims/lens-cluster', '__LENS_CLUSTER__', '/sims/lens-cluster/'],
+      ['diagTdeSwitch', 'sims/tde', '__TDE__', '/sims/tde/'],
+      ['diagStarflightReturn', 'sims/starflight', '__STARFLIGHT__', '/sims/starflight/'],
+    ]) {
+      await clickSimLink(sub);
+      e2eSwitchChain[key] = await waitForReady(handle, expectedPath, { maxMs: 15000 });
+      await waitFrames(10);
+    }
     await captureShot('06_e2e_starflight_after_sim_loop.png');
 
-    // Root index.html ?sim=starflight redirect
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?sim=starflight` });
-    const diagRootRedirect = await waitForReady('__STARFLIGHT__', '/sims/starflight/');
+    const diagRootRedirect = await waitForReady('__STARFLIGHT__', '/sims/starflight/', { maxMs: 15000 });
 
-    const report = {
+    const { hrefBySim } = switcherCheck;
+    writeReport({
       diagWebGPU,
       diagRootRedirect,
       liveFpsWebGPU,
@@ -626,116 +197,61 @@ async function main() {
       pngBytesWebGPU,
       statsWebGPUInit,
       webgpuShots,
-      aberrationToggle: {
-        exactSrCheck,
-        restFrameCheck,
-        statsAberrationOff,
-        aberrationDiff,
-      },
-      hotkeyT: {
-        beforeT: { lookYawDeg: beforeT.lookYawDeg },
-        afterT1,
-        afterT2,
-        statsBeforeT,
-        statsAfterT1,
-        visualDiffFwdVsAft,
-      },
-      accumulation128: {
-        pausedAfterSpace,
-        samplesReached,
-        resumedAfterSpace,
-        stats128,
-      },
+      aberrationToggle: { exactSrCheck, restFrameCheck, statsAberrationOff, aberrationDiff },
+      hotkeyT: { beforeT: { lookYawDeg: beforeT.lookYawDeg }, afterT1, afterT2, statsBeforeT, statsAfterT1, visualDiffFwdVsAft },
+      accumulation128: { pausedAfterSpace, samplesReached, resumedAfterSpace, stats128 },
       sliderTest,
       hudHiddenAfterH,
       hudRestoredAfterH,
-      switcherCheck,
-      e2eSwitchChain: {
-        diagBlackholeSwitch,
-        diagWormholeSwitch,
-        diagBinarySwitch,
-        diagWarpSwitch,
-        diagSupernovaSwitch,
-        diagPulsarSwitch,
-        diagLensClusterSwitch,
-        diagTdeSwitch,
-        diagStarflightReturn,
+      switcherCheck: {
+        hasNav: switcherCheck.hasNav,
+        count: switcherCheck.count,
+        noTabRole: switcherCheck.noTabRole,
+        currentId: switcherCheck.currentId,
+        noBackendParams: switcherCheck.noBackendParams,
+        bhHref: hrefBySim.blackhole,
+        whHref: hrefBySim.wormhole,
+        binHref: hrefBySim.binary,
+        warpHref: hrefBySim.warp,
+        snHref: hrefBySim.supernova,
+        pulHref: hrefBySim.pulsar,
+        lensHref: hrefBySim['lens-cluster'],
+        tdeHref: hrefBySim.tde,
       },
-      errors: { consoleErrors, consoleWarnings, exceptions, failedRequests },
-    };
+      e2eSwitchChain,
+      errors: getErrors(),
+    });
 
-    fs.writeFileSync(path.join(SHOT_DIR, 'qa_report.json'), JSON.stringify(report, null, 2));
+    runCommonAssertions({
+      diagWebGPU,
+      drawerClosedInitially,
+      backendToggleAbsent: backendControlRemoved,
+      skyRequests,
+      liveFps: liveFpsWebGPU,
+      pngBytes: pngBytesWebGPU,
+    });
 
-    console.log('\n=== AUTOMATED STARFLIGHT CHROME QA ASSERTIONS ===');
-    let qaFail = 0;
-    const check = (cond, msg, detail = '') => {
-      if (cond) console.log(`  [PASS] ${msg}${detail ? ` — ${detail}` : ''}`);
-      else {
-        qaFail++;
-        console.error(`  [FAIL] ${msg}${detail ? ` — ${detail}` : ''}`);
-      }
-    };
-
-    check(consoleErrors.length === 0, 'Zero JS console errors', consoleErrors.join(' | '));
-    check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
-    check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
-
-    check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
-    check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
     check(
-      catalogDiag?.catalogLoaded === true &&
-        catalogDiag?.catalogStarCount === 65536 &&
-        catalogToggleDiff > 0.2 &&
-        statsCatOn.meanLuma > 2.5 &&
-        statsCatOff.meanLuma > 2.5,
+      catalogDiag?.catalogLoaded === true && catalogDiag?.catalogStarCount === 65536 &&
+        catalogToggleDiff > 0.2 && statsCatOn.meanLuma > 2.5 && statsCatOff.meanLuma > 2.5,
       'Real 3D Astronomical Star Catalog (65,536 Hipparcos/Gaia stars) loaded and toggles cleanly',
       `stars=${catalogDiag?.catalogStarCount}, diff=${catalogToggleDiff}`
     );
-    check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
-    check(skyRequests === 1, '4K Milky Way sky fetched once', `skyRequests=${skyRequests}`);
     check(
-      diagWebGPU?.adapterInfo?.isFallbackAdapter === false &&
-        /nvidia|blackwell|rtx|geforce/i.test(String(diagWebGPU?.gpuRenderer || '')),
-      'WebGPU running on hardware NVIDIA GPU (not SwiftShader)',
-      diagWebGPU?.gpuRenderer
-    );
-    check(liveFpsWebGPU >= 20, 'WebGPU runs smoothly (>= 20 FPS)', `fps=${liveFpsWebGPU}`);
-    check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
-    check(backendControlRemoved === true, 'Backend switcher control (#ctrl-backend) removed from Controls drawer');
-    check(
-      hudLayoutCheck?.hasTrigger &&
-        hudLayoutCheck?.hasPopover &&
-        hudLayoutCheck?.initiallyClosed &&
-        hudLayoutCheck?.navHeight <= 42 &&
-        hudLayoutCheck?.navWidth <= 260 &&
-        !hudLayoutCheck?.hdrNavOverlap &&
-        !hudLayoutCheck?.ctrlOverlap &&
-        hudLayoutCheck?.opened &&
-        hudLayoutCheck?.groupCount === 4 &&
-        hudLayoutCheck?.pillCount === SIMULATORS.length &&
-        !hudLayoutCheck?.overlap &&
-        hudLayoutCheck?.filteredCount === 1 &&
-        hudLayoutCheck?.closedAfterEsc,
+      hudLayoutCheck?.hasTrigger && hudLayoutCheck?.hasPopover && hudLayoutCheck?.initiallyClosed &&
+        hudLayoutCheck?.navHeight <= 42 && hudLayoutCheck?.navWidth <= 260 &&
+        !hudLayoutCheck?.hdrNavOverlap && !hudLayoutCheck?.ctrlOverlap &&
+        hudLayoutCheck?.opened && hudLayoutCheck?.groupCount === 4 && hudLayoutCheck?.pillCount === SIMULATORS.length &&
+        !hudLayoutCheck?.overlap && hudLayoutCheck?.filteredCount === 1 && hudLayoutCheck?.closedAfterEsc,
       'Compact switcher trigger + categorized dropdown popover fit cleanly, filter live, and close on Escape',
       JSON.stringify(hudLayoutCheck)
     );
-
-    check(
-      statsWebGPUInit.meanLuma > 2.5 && statsWebGPUInit.maxLuma > 75,
-      'Default WebGPU viewport renders bright non-blank starflight scene',
-      `meanLuma=${statsWebGPUInit.meanLuma}, maxLuma=${statsWebGPUInit.maxLuma}`
-    );
-
+    check(statsWebGPUInit.meanLuma > 2.5 && statsWebGPUInit.maxLuma > 75, 'Default WebGPU viewport renders bright non-blank starflight scene', `meanLuma=${statsWebGPUInit.meanLuma}, maxLuma=${statsWebGPUInit.maxLuma}`);
     for (const id of presetIds) {
       const gpuShot = webgpuShots[id];
-      check(
-        gpuShot.stats.meanLuma > 2.5 && gpuShot.stats.maxLuma > 75 && gpuShot.stats.stdLuma > 2.0,
-        `WebGPU preset '${id}' renders bright non-blank image`,
-        `meanLuma=${gpuShot.stats.meanLuma}, maxLuma=${gpuShot.stats.maxLuma}, std=${gpuShot.stats.stdLuma}`
-      );
+      check(gpuShot.stats.meanLuma > 2.5 && gpuShot.stats.maxLuma > 75 && gpuShot.stats.stdLuma > 2.0, `WebGPU preset '${id}' renders bright non-blank image`, `meanLuma=${gpuShot.stats.meanLuma}, maxLuma=${gpuShot.stats.maxLuma}, std=${gpuShot.stats.stdLuma}`);
     }
 
-    // Relativistic physics ordering checks across presets
     const gSub = webgpuShots.sub_rel.tel?.gamma ?? 0;
     const gHead = webgpuShots.headlight_90.tel?.gamma ?? 0;
     const gUv = webgpuShots.uv_milkyway.tel?.gamma ?? 0;
@@ -747,14 +263,10 @@ async function main() {
       'Relativistic gamma, CMB forward temperature, and aft Doppler redshift scale monotonically across presets',
       `gamma=[${gSub.toFixed(2)}, ${gHead.toFixed(2)}, ${gUv.toFixed(2)}, ${gCmb.toFixed(2)}], T_cmb=${tCmbGlow.toFixed(1)}K, D_aft=${dAft.toFixed(3)}`
     );
-
     check(
-      exactSrCheck?.aberrationMode === 1 &&
-        exactSrCheck?.effectiveRapidity > 1.4 &&
-        restFrameCheck?.aberrationMode === 0 &&
-        restFrameCheck?.effectiveRapidity === 0 &&
-        statsAberrationOff.meanLuma > 2.5 &&
-        aberrationDiff > 4.0,
+      exactSrCheck?.aberrationMode === 1 && exactSrCheck?.effectiveRapidity > 1.4 &&
+        restFrameCheck?.aberrationMode === 0 && restFrameCheck?.effectiveRapidity === 0 &&
+        statsAberrationOff.meanLuma > 2.5 && aberrationDiff > 4.0,
       'Aberration toggle (Exact SR <-> Rest Frame) updates effectiveRapidity to 0 and produces large visual diff',
       `effEta: ${exactSrCheck?.effectiveRapidity?.toFixed?.(3)} -> ${restFrameCheck?.effectiveRapidity}, diff=${aberrationDiff}`
     );
@@ -765,87 +277,32 @@ async function main() {
       statsAfterT1.sceneRedOverBlue > statsBeforeT.sceneRedOverBlue * 1.15 ||
       statsAfterT1.sceneWarmRedPixels > statsBeforeT.sceneWarmRedPixels;
     check(
-      Math.abs(yawDelta1 - 180) < 3.0 &&
-        yawDelta2 < 3.0 &&
-        visualDiffFwdVsAft > 4.0 &&
-        colorShiftedToWarm,
+      Math.abs(yawDelta1 - 180) < 3.0 && yawDelta2 < 3.0 && visualDiffFwdVsAft > 4.0 && colorShiftedToWarm,
       'Hotkey T flips Forward <-> Aft (~180 deg) with blue/cyan forward -> warm/red aft color shift',
       `delta1=${yawDelta1.toFixed(1)}deg, delta2=${yawDelta2.toFixed(1)}deg, diff=${visualDiffFwdVsAft}, sceneRed/Blue: ${statsBeforeT.sceneRedOverBlue}->${statsAfterT1.sceneRedOverBlue}`
     );
-
-    check(
-      pausedAfterSpace && samplesReached >= 128 && resumedAfterSpace && stats128.meanLuma > 2.5,
-      'Space pauses flight & accumulates 128 progressive samples cleanly, then resumes',
-      `samples=${samplesReached}`
-    );
-
+    check(pausedAfterSpace && samplesReached >= 128 && resumedAfterSpace && stats128.meanLuma > 2.5, 'Space pauses flight & accumulates 128 progressive samples cleanly, then resumes', `samples=${samplesReached}`);
     check(sliderTest?.ok === true, 'Live #ctrl-rapidity slider updates simulator state cleanly', JSON.stringify(sliderTest));
-    const camPoseOk =
-      cameraPoseCheck &&
-      angleDiffDeg(cameraPoseCheck.lookYawDeg, 42.0) < 0.5 &&
-      Math.abs(cameraPoseCheck.lookPitchDeg - -14.0) < 0.5 &&
-      Math.abs(cameraPoseCheck.rollDeg - 8.0) < 0.5 &&
-      Math.abs((cameraPoseCheck.fovDeg ?? 56) - 44.0) < 0.5;
     check(
-      camPoseOk,
+      cameraPoseCheck && angleDiffDeg(cameraPoseCheck.lookYawDeg, 42.0) < 0.5 &&
+        Math.abs(cameraPoseCheck.lookPitchDeg - -14.0) < 0.5 && Math.abs(cameraPoseCheck.rollDeg - 8.0) < 0.5 &&
+        Math.abs((cameraPoseCheck.fovDeg ?? 56) - 44.0) < 0.5,
       'Camera pose (lookYawDeg, lookPitchDeg, rollDeg, fovDeg) updates cleanly via setState()',
       JSON.stringify(cameraPoseCheck)
     );
     check(hudHiddenAfterH === true && hudRestoredAfterH === true, 'Hotkey H cleanly toggles HUD visibility');
+    check(diagRootRedirect?.allShadersCompiled === true && diagRootRedirect?.skyMapLoaded === true, 'Root /?sim=starflight routes cleanly into WebGPU starflight simulator');
     check(
-      pngBytesWebGPU > 50000,
-      'capturePNG() produces a valid WebGPU PNG Blob',
-      `bytes=${pngBytesWebGPU}`
-    );
-    check(
-      diagRootRedirect?.allShadersCompiled === true && diagRootRedirect?.skyMapLoaded === true,
-      'Root /?sim=starflight routes cleanly into WebGPU starflight simulator'
-    );
-    check(
-      switcherCheck?.hasNav &&
-        switcherCheck?.count === SIMULATORS.length &&
-        switcherCheck?.noTabRole &&
-        switcherCheck?.currentId === 'sim-switch-starflight' &&
-        switcherCheck?.noBackendParams &&
-        switcherCheck?.bhHref === '../../sims/blackhole/' &&
-        switcherCheck?.whHref === '../../sims/wormhole/' &&
-        switcherCheck?.binHref === '../../sims/binary/' &&
-        switcherCheck?.warpHref === '../../sims/warp/' &&
-        switcherCheck?.snHref === '../../sims/supernova/' &&
-        switcherCheck?.pulHref === '../../sims/pulsar/' &&
-        switcherCheck?.lensHref === '../../sims/lens-cluster/' &&
-        switcherCheck?.tdeHref === '../../sims/tde/',
+      switcherCheck?.hasNav && switcherCheck?.count === SIMULATORS.length && switcherCheck?.noTabRole &&
+        switcherCheck?.currentId === 'sim-switch-starflight' && switcherCheck?.noBackendParams &&
+        switcherCheck?.targetHrefsClean,
       `${SIMULATORS.length}-simulator navbar switcher uses aria-current="page" and clean hrefs (no ?backend=)`
     );
-    const isSimReady = (d) => d?.allShadersCompiled === true && d?.skyMapLoaded === true;
     check(
-      isSimReady(diagBlackholeSwitch) &&
-        isSimReady(diagWormholeSwitch) &&
-        isSimReady(diagBinarySwitch) &&
-        isSimReady(diagWarpSwitch) &&
-        isSimReady(diagSupernovaSwitch) &&
-        isSimReady(diagPulsarSwitch) &&
-        isSimReady(diagLensClusterSwitch) &&
-        isSimReady(diagTdeSwitch) &&
-        isSimReady(diagStarflightReturn),
+      Object.values(e2eSwitchChain).every((d) => d?.allShadersCompiled === true && d?.skyMapLoaded === true),
       `E2E ${SIMULATORS.length}-simulator switcher boots cleanly in WebGPU across Starflight -> Black Hole -> Wormhole -> Binary BH -> Warp Drive -> Supernova -> Pulsar -> Lens Cluster -> TDE -> Starflight`
     );
 
-    console.log(`\nQA REPORT WRITTEN: ${path.join(SHOT_DIR, 'qa_report.json')}`);
-    process.exitCode = qaFail > 0 ? 1 : 0;
-  } catch (err) {
-    console.error('QA RUN FAILED:', err);
-    console.error('Console Errors:', consoleErrors);
-    console.error('Exceptions:', exceptions);
-    console.error('Failed Requests:', failedRequests);
-    throw err;
-  } finally {
-    await cdp.close();
-    server.close();
-  }
-}
-
-main().catch((err) => {
-  console.error('FATAL QA ERROR:', err);
-  process.exit(1);
+    finishReport();
+  },
 });

@@ -1,262 +1,52 @@
 #!/usr/bin/env node
 /**
  * Gargantua (WebGPU) — Automated Hardware NVIDIA Chrome QA & Visual Capture Suite
- *
- * Launches a local static HTTP server + headed X11 GPU-accelerated Google Chrome
- * in dark mode with WebGPU enabled on NVIDIA RTX 5060 (matching launch.sh):
- *  1. Verifies default /sims/blackhole/ boot initializes WebGPU on hardware NVIDIA Blackwell,
- *     compiles all WGSL shaders, bakes 128^3 3D volume, loads 4K Milky Way, drawer collapsed
- *  2. Opens Controls drawer -> verifies legacy backend toggle (#ctrl-backend) is absent,
- *     verifies live slider input, camera state API, hotkey H, and valid capturePNG() (>50KB)
- *  3. Captures all 6 presets and verifies relativistic Doppler beaming, blueshift,
- *     Kerr shadow asymmetry (a=0.998), and Schwarzschild shadow symmetry (a=0)
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startStaticServer } from '../../../shared/testing/staticServer.mjs';
-import { sleep, launchChromeCDP } from '../../../shared/testing/chromeCdp.mjs';
+import { launchSimBrowserQA } from '../../../shared/testing/browserQaRunner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.join(__dirname, 'screenshots');
 
-const VIEWPORT_W = 1440;
-const VIEWPORT_H = 810;
+launchSimBrowserQA({
+  shotDir: SHOT_DIR,
+  simId: 'blackhole',
+  debugHandle: '__GARGANTUA__',
+  preferredPort: 8779,
+  profilePrefix: 'gargantua-webgpu-qa-',
+  banner: '=== AUTOMATED WEBGPU CHROME QA ASSERTIONS ===',
+  gpuPattern: /nvidia|blackwell/i,
+  async run(ctx) {
+    const {
+      cdp, baseUrl, evalJS, waitFrames, waitForReady, waitForSamples,
+      captureShot, analyzePng, capturePngSize, checkDrawerClosedInitially,
+      checkBackendToggleAbsent, testHotkeyH, capturePreset,
+      getSkyRequestCount, getErrors, check, runCommonAssertions, writeReport, finishReport,
+    } = ctx;
 
-async function main() {
-  fs.mkdirSync(SHOT_DIR, { recursive: true });
-
-  const { server, port, getSkyRequestCount } = await startStaticServer({ preferredPort: 8779 });
-  const debugPort = 9450 + Math.floor(Math.random() * 400);
-  const cdp = await launchChromeCDP({
-    debugPort,
-    viewportW: VIEWPORT_W,
-    viewportH: VIEWPORT_H,
-    profilePrefix: 'gargantua-webgpu-qa-',
-  });
-
-  const consoleErrors = [];
-  const consoleWarnings = [];
-  const exceptions = [];
-  const failedRequests = [];
-
-  try {
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Log.enable');
-    await cdp.send('Network.enable');
-
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: VIEWPORT_W,
-      height: VIEWPORT_H,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-
-    cdp.on('Runtime.consoleAPICalled', (p) => {
-      const text = (p.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
-      if (p.type === 'error') consoleErrors.push(text);
-      else if (p.type === 'warning') consoleWarnings.push(text);
-    });
-    cdp.on('Runtime.exceptionThrown', (p) => {
-      const ex = p.exceptionDetails;
-      exceptions.push(ex?.exception?.description || ex?.text || JSON.stringify(ex));
-    });
-    cdp.on('Log.entryAdded', (p) => {
-      if (p.entry?.level === 'error') consoleErrors.push(`[Log] ${p.entry.text}`);
-    });
-    cdp.on('Network.responseReceived', (p) => {
-      if (p.response.status >= 400) {
-        failedRequests.push(`${p.response.status} ${p.response.url}`);
-      }
-    });
-    cdp.on('Network.loadingFailed', (p) => {
-      if (p.canceled) return;
-      failedRequests.push(`FAILED: ${p.errorText}`);
-    });
-
-    const evalJS = async (expression, awaitPromise = false) => {
-      const res = await cdp.send('Runtime.evaluate', {
-        expression,
-        returnByValue: true,
-        awaitPromise,
-      });
-      if (res.exceptionDetails) {
-        throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
-      }
-      return res.result?.value;
-    };
-
-    const waitFrames = async (count = 15) => {
-      await evalJS(
-        `new Promise(resolve => {
-          let n = 0;
-          function tick() { if (++n >= ${count}) resolve(); else requestAnimationFrame(tick); }
-          requestAnimationFrame(tick);
-        })`,
-        true
-      );
-    };
-
-    const waitForReady = async (maxMs = 30000) => {
-      const start = Date.now();
-      while (Date.now() - start < maxMs) {
-        const d = await evalJS(`window.__GARGANTUA__?.getDiagnostics?.()`);
-        if (
-          d &&
-          d.allShadersCompiled === true &&
-          d.volumeBaked === true &&
-          d.skyMapLoaded === true
-        ) {
-          return d;
-        }
-        await sleep(120);
-      }
-      return await evalJS(`window.__GARGANTUA__?.getDiagnostics?.()`);
-    };
-
-    const waitForSamples = async (targetSamples = 20, maxMs = 4500) => {
-      const start = Date.now();
-      while (Date.now() - start < maxMs) {
-        const d = await evalJS(`window.__GARGANTUA__?.getDiagnostics?.()`);
-        if (d && (d.samples ?? 0) >= targetSamples) return d;
-        await sleep(120);
-      }
-      return await evalJS(`window.__GARGANTUA__?.getDiagnostics?.()`);
-    };
-
-    const captureShot = async (filename) => {
-      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
-      const outPath = path.join(SHOT_DIR, filename);
-      fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
-      return { outPath, base64: data };
-    };
-
-    const analyzePng = async (base64) => {
-      return await evalJS(
-        `(async () => {
-          const img = new Image();
-          img.src = "data:image/png;base64,${base64}";
-          await img.decode();
-          const c = document.createElement("canvas");
-          c.width = img.width;
-          c.height = img.height;
-          const ctx = c.getContext("2d");
-          ctx.drawImage(img, 0, 0);
-          const { data, width, height } = ctx.getImageData(0, 0, c.width, c.height);
-
-          const cx = width * 0.5;
-          const cy = height * 0.5;
-          let sumLuma = 0, maxLuma = 0, brightPixels = 0, pureBlackCenter = 0;
-          let leftR = 0, leftG = 0, leftB = 0, leftCount = 0;
-          let rightR = 0, rightG = 0, rightB = 0, rightCount = 0;
-          let shadowSumX = 0, shadowSumY = 0, shadowCount = 0;
-          let shadowMinX = width, shadowMaxX = 0;
-
-          for (let y = 0; y < height; y++) {
-            for (let x = 0; x < width; x++) {
-              const i = (y * width + x) * 4;
-              const r = data[i], g = data[i + 1], b = data[i + 2];
-              const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-              sumLuma += luma;
-              if (luma > maxLuma) maxLuma = luma;
-              if (luma > 235) brightPixels++;
-
-              const dx = (x - cx) / height;
-              const dy = (y - cy) / height;
-
-              if (Math.abs(dy) < 0.14 && Math.abs(dx) > 0.04 && Math.abs(dx) < 0.42) {
-                if (dx < 0) {
-                  leftR += r; leftG += g; leftB += b; leftCount++;
-                } else {
-                  rightR += r; rightG += g; rightB += b; rightCount++;
-                }
-              }
-
-              if (Math.abs(dx) < 0.26 && Math.abs(dy) < 0.26 && luma < 16) {
-                shadowSumX += x;
-                shadowSumY += y;
-                shadowCount++;
-                if (x < shadowMinX) shadowMinX = x;
-                if (x > shadowMaxX) shadowMaxX = x;
-              }
-              if (Math.abs(dx) < 0.04 && Math.abs(dy) < 0.04 && luma < 8) {
-                pureBlackCenter++;
-              }
-            }
-          }
-
-          const total = width * height;
-          const lR = leftR / Math.max(1, leftCount);
-          const lG = leftG / Math.max(1, leftCount);
-          const lB = leftB / Math.max(1, leftCount);
-          const rR = rightR / Math.max(1, rightCount);
-          const rG = rightG / Math.max(1, rightCount);
-          const rB = rightB / Math.max(1, rightCount);
-          const leftLuma = 0.2126 * lR + 0.7152 * lG + 0.0722 * lB;
-          const rightLuma = 0.2126 * rR + 0.7152 * rG + 0.0722 * rB;
-
-          return {
-            width,
-            height,
-            meanLuma: +(sumLuma / total).toFixed(2),
-            maxLuma: +maxLuma.toFixed(1),
-            clippedRatio: +(brightPixels / total).toFixed(4),
-            pureBlackCenter,
-            leftBand: {
-              luma: +leftLuma.toFixed(2),
-              rgb: [+lR.toFixed(1), +lG.toFixed(1), +lB.toFixed(1)],
-              blueOverRed: +(lB / Math.max(1, lR)).toFixed(3),
-            },
-            rightBand: {
-              luma: +rightLuma.toFixed(2),
-              rgb: [+rR.toFixed(1), +rG.toFixed(1), +rB.toFixed(1)],
-              blueOverRed: +(rB / Math.max(1, rR)).toFixed(3),
-            },
-            shadowCore: {
-              pixelCount: shadowCount,
-              centroidOffsetXNorm: shadowCount > 50 ? +((shadowSumX / shadowCount - cx) / height).toFixed(4) : null,
-              leftEdgeNorm: shadowCount > 50 ? +((shadowMinX - cx) / height).toFixed(4) : null,
-              rightEdgeNorm: shadowCount > 50 ? +((shadowMaxX - cx) / height).toFixed(4) : null,
-            },
-          };
-        })()`,
-        true
-      );
-    };
-
-    const baseUrl = `http://127.0.0.1:${port}/sims/blackhole/`;
     console.log(`1. Navigating to ${baseUrl} (WebGPU)...`);
     await cdp.send('Page.navigate', { url: baseUrl });
 
-    const diagWebGPU = await waitForReady();
+    const diagWebGPU = await waitForReady('__GARGANTUA__', '/sims/blackhole/', { maxMs: 30000 });
     await waitForSamples(16, 4500);
     await waitFrames(15);
     const skyRequestCount = getSkyRequestCount();
-    const pngBytesWebGPU = await evalJS(`(async () => {
-      const b = await window.__GARGANTUA__.capturePNG();
-      return b ? b.size : 0;
-    })()`, true);
-
-    const drawerClosedInitially = await evalJS(`(() => {
-      const drawer = document.getElementById('controls-drawer');
-      return !!drawer && drawer.getAttribute('aria-hidden') === 'true' && drawer.inert === true && !drawer.classList.contains('is-open');
-    })()`);
+    const pngBytesWebGPU = await capturePngSize();
+    const drawerClosedInitially = await checkDrawerClosedInitially(true);
 
     const s1 = await captureShot('01_webgpu_default_hud.png');
     const statsWebGPUInit = await analyzePng(s1.base64);
     console.log('Captured 01_webgpu_default_hud.png');
 
-    // 2. Open Controls drawer, verify legacy backend toggle is removed, test slider & camera pose
     console.log('2. Opening Controls drawer & verifying WebGPU-only UI, slider, camera & hotkey H...');
     await evalJS(`document.getElementById('controls-toggle')?.click()`);
-    await sleep(350);
+    await ctx.sleep(350);
     const backendToggleAbsent = await evalJS(`document.getElementById('ctrl-backend') === null`);
     await captureShot('02_controls_drawer_webgpu.png');
     console.log('Captured 02_controls_drawer_webgpu.png');
 
-    // Test slider interaction
     const sliderTest = await evalJS(`(() => {
       const inputs = Array.from(document.querySelectorAll('input[type="range"]'));
       const tempInput = inputs.find(i => i.id?.toLowerCase().includes('temp')) || inputs[0];
@@ -271,11 +61,9 @@ async function main() {
       return { ok: before.diskTemp !== after.diskTemp, sliderCount: inputs.length };
     })()`);
 
-    // Close drawer for clean camera, hotkey & preset verification
     await evalJS(`document.getElementById('controls-close')?.click()`);
-    await sleep(300);
+    await ctx.sleep(300);
 
-    // Verify camera pose API
     const targetCamera = { radius: 22.0, elevationDeg: 14.5, azimuthDeg: 35.0, rollDeg: -3.0 };
     await evalJS(`window.__GARGANTUA__.setState({
       paused: true,
@@ -285,48 +73,23 @@ async function main() {
     await waitFrames(4);
     const camApplied = await evalJS(`window.__GARGANTUA__.getState().camera`);
 
-    // Test hotkey H hides and restores HUD
-    const pressKey = async (key, code, keyCode) => {
-      await cdp.send('Input.dispatchKeyEvent', {
-        type: 'keyDown', key, code,
-        windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, text: key,
-      });
-      await cdp.send('Input.dispatchKeyEvent', {
-        type: 'keyUp', key, code,
-        windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode,
-      });
-      await sleep(220);
-    };
-    await pressKey('h', 'KeyH', 72);
-    const hudHiddenAfterH = await evalJS(`!!document.getElementById('hud-chrome')?.classList.contains('is-hud-hidden')`);
-    await pressKey('h', 'KeyH', 72);
-    await waitFrames(4);
+    const { hidden: hudHiddenAfterH } = await testHotkeyH({ postFrames: 4 });
 
-    // 3. Capture all 6 presets & verify relativistic physics
     console.log('3. Capturing all 6 presets on WebGPU...');
-    const capturePreset = async (presetId, filename, targetSamples = 20) => {
-      await evalJS(`
-        window.__GARGANTUA__.selectPreset('${presetId}', true);
-        window.__GARGANTUA__.setState({ paused: true, autoOrbit: false });
-      `);
-      await waitFrames(6);
-      const d = await waitForSamples(targetSamples, 4500);
-      await waitFrames(4);
-      const shot = await captureShot(filename);
-      const stats = await analyzePng(shot.base64);
+    const presetLog = ({ filename, d, stats }) =>
       console.log(`Captured ${filename} (samples=${d?.samples}, leftLuma=${stats.leftBand.luma}, rightLuma=${stats.rightBand.luma}, shadowX=${stats.shadowCore.centroidOffsetXNorm})`);
-      return { file: shot.outPath, samples: d?.samples, stats };
+    const presetOpts = { targetSamples: 20, maxMs: 4500, logFn: presetLog };
+
+    const shots = {
+      gargantua_webgpu: await capturePreset('gargantua', '03_gargantua_webgpu.png', presetOpts),
+      relativistic_webgpu: await capturePreset('relativistic', '04_relativistic_webgpu.png', presetOpts),
+      schwarzschild_webgpu: await capturePreset('schwarzschild', '05_schwarzschild_webgpu.png', presetOpts),
+      millers_webgpu: await capturePreset('millers', '06_millers_webgpu.png', presetOpts),
+      m87_webgpu: await capturePreset('m87', '07_m87_webgpu.png', presetOpts),
+      quasar_webgpu: await capturePreset('quasar', '08_quasar_webgpu.png', presetOpts),
     };
 
-    const shots = {};
-    shots.gargantua_webgpu = await capturePreset('gargantua', '03_gargantua_webgpu.png', 20);
-    shots.relativistic_webgpu = await capturePreset('relativistic', '04_relativistic_webgpu.png', 20);
-    shots.schwarzschild_webgpu = await capturePreset('schwarzschild', '05_schwarzschild_webgpu.png', 20);
-    shots.millers_webgpu = await capturePreset('millers', '06_millers_webgpu.png', 20);
-    shots.m87_webgpu = await capturePreset('m87', '07_m87_webgpu.png', 20);
-    shots.quasar_webgpu = await capturePreset('quasar', '08_quasar_webgpu.png', 20);
-
-    const report = {
+    writeReport({
       diagWebGPU,
       skyRequestCount,
       drawerClosedInitially,
@@ -337,37 +100,17 @@ async function main() {
       shots,
       sliderTest,
       hudHiddenAfterH,
-      errors: { consoleErrors, consoleWarnings, exceptions, failedRequests },
-    };
+      errors: getErrors(),
+    });
 
-    fs.writeFileSync(path.join(SHOT_DIR, 'qa_report.json'), JSON.stringify(report, null, 2));
-
-    console.log('\n=== AUTOMATED WEBGPU CHROME QA ASSERTIONS ===');
-    let qaFail = 0;
-    const check = (cond, msg, detail = '') => {
-      if (cond) console.log(`  [PASS] ${msg}${detail ? ` — ${detail}` : ''}`);
-      else { qaFail++; console.error(`  [FAIL] ${msg}${detail ? ` — ${detail}` : ''}`); }
-    };
-
-    check(consoleErrors.length === 0, 'Zero JS console errors', consoleErrors.join(' | '));
-    check(exceptions.length === 0, 'Zero uncaught runtime exceptions', exceptions.join(' | '));
-    check(failedRequests.length === 0, 'Zero failed HTTP/network requests', failedRequests.join(' | '));
-
-    check(diagWebGPU?.allShadersCompiled === true, 'WebGPU WGSL shaders compiled cleanly');
-    check(diagWebGPU?.volumeBaked === true, 'WebGPU baked 128^3 3D volume via compute shader');
-    check(diagWebGPU?.skyMapLoaded === true, 'WebGPU uploaded 4K Milky Way sky');
-    check(
-      !diagWebGPU?.errors || diagWebGPU.errors.length === 0,
-      'WebGPU diagnostics report zero renderer errors',
-      (diagWebGPU?.errors || []).join(' | ')
-    );
-    check(
-      diagWebGPU?.adapterInfo?.isFallbackAdapter === false && /nvidia|blackwell/i.test(String(diagWebGPU?.gpuRenderer || '')),
-      'WebGPU running on hardware NVIDIA Blackwell (not SwiftShader)',
-      diagWebGPU?.gpuRenderer
-    );
-    check(drawerClosedInitially === true, 'Controls drawer starts collapsed');
-    check(backendToggleAbsent === true, 'Controls drawer omits legacy backend switcher (#ctrl-backend === null)');
+    runCommonAssertions({
+      diagWebGPU,
+      drawerClosedInitially,
+      backendToggleAbsent,
+      checkDiagErrors: true,
+      gpuLabel: 'WebGPU running on hardware NVIDIA Blackwell (not SwiftShader)',
+      pngBytes: pngBytesWebGPU,
+    });
 
     const camAppliedOk =
       Math.abs((camApplied?.radius ?? 999) - targetCamera.radius) < 0.1 &&
@@ -408,21 +151,9 @@ async function main() {
 
     check(sliderTest?.ok === true, 'Live slider input updates simulator state cleanly');
     check(hudHiddenAfterH === true, 'Hotkey H cleanly toggles HUD visibility');
-    check(
-      pngBytesWebGPU > 50000,
-      'capturePNG() produces valid PNG Blob (>50KB) on WebGPU',
-      `bytes=${pngBytesWebGPU}`
-    );
 
-    console.log(`\nQA REPORT WRITTEN: ${path.join(SHOT_DIR, 'qa_report.json')}`);
-    process.exitCode = qaFail > 0 ? 1 : 0;
-  } finally {
-    await cdp.close();
-    server.close();
-  }
-}
-
-main().catch((err) => {
-  console.error('FATAL QA ERROR:', err);
-  process.exit(1);
+    // Keep unused helper reference out of lint noise
+    void checkBackendToggleAbsent;
+    finishReport();
+  },
 });

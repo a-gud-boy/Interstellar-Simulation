@@ -395,6 +395,9 @@ fn live_js_rust_physics_and_preset_oracle_parity() {
     {
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::env::var_os("CI").is_some() {
+                panic!("`node` binary is required in CI for JS<->Rust physics oracle parity test");
+            }
             eprintln!("Skipping JS->Rust oracle parity test: `node` binary not found in PATH");
             return;
         }
@@ -412,6 +415,7 @@ fn live_js_rust_physics_and_preset_oracle_parity() {
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 oracle output");
     let mut js_metrics: HashMap<String, f64> = HashMap::new();
     let mut js_presets: HashMap<PresetKey, PresetValues> = HashMap::new();
+    let mut js_preset_fields: HashMap<PresetKey, HashMap<String, f64>> = HashMap::new();
 
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("metric:") {
@@ -435,6 +439,21 @@ fn live_js_rust_physics_and_preset_oracle_parity() {
             let key_name = parts_rhs[2].to_string();
             let key_val: f64 = parts_rhs[3].parse().expect("preset keyValue");
             js_presets.insert((sim, index, id), (exposure, fov_deg, key_name, key_val));
+        } else if let Some(rest) = line.strip_prefix("preset_field:") {
+            let (lhs, rhs) = rest.split_once('=').expect("preset_field key=val");
+            let parts_lhs: Vec<&str> = lhs.splitn(4, ':').collect();
+            assert_eq!(parts_lhs.len(), 4, "malformed preset_field key `{lhs}`");
+            let sim = parts_lhs[0].to_string();
+            let index: usize = parts_lhs[1].parse().expect("preset_field index");
+            let id = parts_lhs[2].to_string();
+            let field = parts_lhs[3].to_string();
+            let val: f64 = rhs
+                .parse()
+                .unwrap_or_else(|e| panic!("bad preset_field float `{lhs}={rhs}`: {e}"));
+            js_preset_fields
+                .entry((sim, index, id))
+                .or_default()
+                .insert(field, val);
         }
     }
 
@@ -581,4 +600,158 @@ fn live_js_rust_physics_and_preset_oracle_parity() {
             );
         }
     }
+
+    // Parse all 9 Rust PRESETS literal arrays directly so EVERY shared numeric parameter
+    // and camera pose field across all 54 presets is verified against JS without altering desktop/src/.
+    fn parse_rust_preset_fields(src: &str, sim: &str) -> HashMap<PresetKey, HashMap<String, f64>> {
+        let start = src
+            .find("const PRESETS:")
+            .unwrap_or_else(|| panic!("const PRESETS not found for {sim}"));
+        let after_eq = src[start..]
+            .find('=')
+            .map(|i| start + i + 1)
+            .expect("PRESETS '='");
+        let arr_start = src[after_eq..]
+            .find('[')
+            .map(|i| after_eq + i)
+            .expect("PRESETS '['");
+        let mut depth = 0usize;
+        let mut arr_end = arr_start;
+        for (offset, ch) in src[arr_start..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        arr_end = arr_start + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &src[arr_start..arr_end];
+
+        let mut out: HashMap<PresetKey, HashMap<String, f64>> = HashMap::new();
+        let mut brace_depth = 0usize;
+        let mut cur_id: Option<String> = None;
+        let mut cur_fields: HashMap<String, f64> = HashMap::new();
+        let mut index = 0usize;
+
+        for raw_line in body.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let opens = line.matches('{').count();
+            let closes = line.matches('}').count();
+
+            if brace_depth == 2
+                && let Some(rest) = line.strip_prefix("id:")
+            {
+                let id = rest.trim().trim_end_matches(',').trim_matches('"');
+                cur_id = Some(id.to_string());
+            } else if brace_depth == 1
+                && opens == 0
+                && let Some((k, v_raw)) = line.split_once(':')
+            {
+                let key = k.trim();
+                let val_str = v_raw.trim().trim_end_matches(',');
+                if val_str == "true" {
+                    cur_fields.insert(key.to_string(), 1.0);
+                } else if val_str == "false" {
+                    cur_fields.insert(key.to_string(), 0.0);
+                } else if let Some(inner) =
+                    val_str.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                {
+                    for (i, part) in inner.split(',').enumerate() {
+                        let cleaned = part.trim().trim_end_matches("_f32").trim_end_matches("_f64");
+                        if let Ok(num) = cleaned.parse::<f64>() {
+                            cur_fields.insert(format!("{key}[{i}]"), num);
+                        }
+                    }
+                } else {
+                    let cleaned = val_str
+                        .trim_end_matches("_f32")
+                        .trim_end_matches("_f64")
+                        .trim_end_matches("_i32")
+                        .trim_end_matches("f32")
+                        .trim_end_matches("f64")
+                        .replace('_', "");
+                    if let Ok(num) = cleaned.parse::<f64>() {
+                        cur_fields.insert(key.to_string(), num);
+                    }
+                }
+            }
+
+            brace_depth = brace_depth + opens - closes;
+            if brace_depth == 0 && closes > 0 {
+                if let Some(id) = cur_id.take() {
+                    out.insert((sim.to_string(), index, id), std::mem::take(&mut cur_fields));
+                    index += 1;
+                } else {
+                    cur_fields.clear();
+                }
+            }
+        }
+        assert_eq!(index, 6, "expected 6 parsed Rust presets for {sim}, got {index}");
+        out
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rust_preset_files = [
+        ("blackhole", manifest_dir.join("src/sims/blackhole.rs")),
+        ("wormhole", manifest_dir.join("src/sims/wormhole.rs")),
+        ("binary", manifest_dir.join("src/sims/binary.rs")),
+        ("warp", manifest_dir.join("src/sims/warp/presets.rs")),
+        ("supernova", manifest_dir.join("src/sims/supernova/presets.rs")),
+        ("pulsar", manifest_dir.join("src/sims/pulsar/presets.rs")),
+        ("starflight", manifest_dir.join("src/sims/starflight.rs")),
+        ("lens-cluster", manifest_dir.join("src/sims/lens_cluster/presets.rs")),
+        ("tde", manifest_dir.join("src/sims/tde/presets.rs")),
+    ];
+
+    let mut total_shared_fields = 0usize;
+    let mut drifts: Vec<String> = Vec::new();
+    for (sim, file_path) in rust_preset_files {
+        let src = std::fs::read_to_string(&file_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file_path.display()));
+        let rust_map = parse_rust_preset_fields(&src, sim);
+        for (key, rust_fields) in rust_map {
+            let js_fields = js_preset_fields
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing JS preset_field map for {:?}", key));
+            let mut sim_shared = 0usize;
+            for (field, &r_val) in &rust_fields {
+                if let Some(&j_val) = js_fields.get(field) {
+                    sim_shared += 1;
+                    total_shared_fields += 1;
+                    let scale = j_val.abs().max(r_val.abs()).max(1.0);
+                    let diff = (j_val - r_val).abs();
+                    if diff > scale * 1e-4 {
+                        drifts.push(format!(
+                            "{} [{}] `{}` `{field}`: js={j_val} rust={r_val} diff={diff}",
+                            key.0, key.1, key.2
+                        ));
+                    }
+                }
+            }
+            assert!(
+                sim_shared >= 18,
+                "too few shared preset fields parsed for {:?}: {sim_shared}",
+                key
+            );
+        }
+    }
+    assert!(
+        drifts.is_empty(),
+        "JS<->Rust full preset/camera parity drifts ({}/{} fields):\n{}",
+        drifts.len(),
+        total_shared_fields,
+        drifts.join("\n")
+    );
+    assert!(
+        total_shared_fields >= 1100,
+        "expected >= 1100 verified JS<->Rust preset/camera fields across 54 presets, got {total_shared_fields}"
+    );
 }

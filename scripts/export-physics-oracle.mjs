@@ -207,6 +207,43 @@ function evalOracle() {
     { sim: 'tde', list: TdePresets.PRESETS, keyName: 'bhMassM6', extractKey: (p) => p.bhMassM6 },
   ];
 
+  const FIELD_ALIASES = {
+    relativistic_mode: 'rel_mode',
+    lensing_strength: 'lensing',
+    bloom_intensity: 'bloom',
+    anamorphic_intensity: 'anamorphic',
+    sky_rotation: 'sky_rot',
+    sky_rotation_a: 'sky_rot_a',
+    sky_rotation_b: 'sky_rot_b',
+  };
+
+  const toRustKey = (jsKey) => {
+    const snake = jsKey.replace(/([A-Z])/g, '_$1').toLowerCase();
+    return FIELD_ALIASES[snake] || snake;
+  };
+
+  const flattenFields = (obj, out) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const [k, v] of Object.entries(obj)) {
+      const rk = toRustKey(k);
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v)) {
+          throw new Error(`Non-finite numeric preset field ${k}=${v}`);
+        }
+        out[rk] = v;
+      } else if (typeof v === 'boolean') {
+        out[rk] = v ? 1 : 0;
+      } else if (Array.isArray(v) && v.every((x) => typeof x === 'number')) {
+        v.forEach((x, i) => {
+          if (!Number.isFinite(x)) {
+            throw new Error(`Non-finite array preset field ${k}[${i}]=${x}`);
+          }
+          out[`${rk}[${i}]`] = x;
+        });
+      }
+    }
+  };
+
   const presets = [];
   for (const src of presetSources) {
     src.list.forEach((p, idx) => {
@@ -215,6 +252,9 @@ function evalOracle() {
       const exposure = Number(params.exposure);
       const fovDeg = Number(cam.fovDeg ?? params.fovDeg);
       const keyVal = Number(src.extractKey(params));
+      const fields = {};
+      flattenFields(params, fields);
+      flattenFields(cam, fields);
       presets.push({
         sim: src.sim,
         index: idx,
@@ -223,6 +263,7 @@ function evalOracle() {
         fovDeg,
         keyName: src.keyName,
         keyValue: keyVal,
+        fields,
       });
     });
   }
@@ -250,6 +291,9 @@ if (process.argv.includes('--kv')) {
     console.log(
       `preset:${p.sim}:${p.index}:${p.id}=${Number(p.exposure).toPrecision(12)},${Number(p.fovDeg).toPrecision(12)},${p.keyName},${Number(p.keyValue).toPrecision(12)}`
     );
+    for (const [fk, fv] of Object.entries(p.fields)) {
+      console.log(`preset_field:${p.sim}:${p.index}:${p.id}:${fk}=${Number(fv).toPrecision(12)}`);
+    }
   }
 } else {
   console.log(JSON.stringify(oracle, null, 2));
