@@ -97,7 +97,8 @@ fn cs_step_pwn(@builtin(global_invocation_id) id: vec3u) {
   let rLc = max(u.jet_lc_reset_pad.y, 3.0);
   let rTs = rLc * 1.18;
   let pwnHalfXZ = getPwnHalfXZ();
-  let tsBand = exp(-pow((r - rTs) / max(0.11 * rTs, 0.35), 2.0));
+  let dTs = (r - rTs) / max(0.11 * rTs, 0.35);
+  let tsBand = exp(-min(dTs * dTs, 40.0));
   let accelOut = mix(0.65, -0.35, smoothstep(rTs * 0.89, rTs * 1.29, r));
   let rotForce = (0.55 + 0.25 * tsBand) / max(rho, 1.5);
   let vertRestore = -1.65 * pos.y;

@@ -277,7 +277,7 @@ export class Renderer extends BaseWebGPURenderer {
     this.pwnSplatBuf = device.createBuffer({
       label: 'pulsar-pwn-splat',
       size: PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z * 8,
-      usage: GPUBufferUsage.STORAGE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
     if (this.magBakeBgl && this.volumeNoiseView) {
@@ -319,7 +319,7 @@ export class Renderer extends BaseWebGPURenderer {
       });
     }
 
-    if (this.pwnInitPipe && this.pwnStepPipe && this.pwnClearPipe && this.pwnSplatPipe && this.pwnResolvePipe && this.pwnBg) {
+    if (this.pwnInitPipe && this.pwnStepPipe && this.pwnSplatPipe && this.pwnResolvePipe && this.pwnBg) {
       this._pwnSimF32[0] = 0.0;
       this._pwnSimF32[1] = 0.025;
       this._pwnSimF32[2] = 1.0;
@@ -332,39 +332,26 @@ export class Renderer extends BaseWebGPURenderer {
 
       const enc = device.createCommandEncoder({ label: 'pulsar-pwn-bootstrap' });
       const wgP = Math.ceil(PWN_PARTICLE_COUNT / 128);
-      const wgC = Math.ceil((PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z) / 128);
 
-      const initPass = enc.beginComputePass();
-      initPass.setPipeline(this.pwnInitPipe);
-      initPass.setBindGroup(0, this.pwnBg);
-      initPass.dispatchWorkgroups(wgP, 1, 1);
-      initPass.end();
-
+      const simPass = enc.beginComputePass({ label: 'pulsar-pwn-boot-sim' });
+      simPass.setBindGroup(0, this.pwnBg);
+      simPass.setPipeline(this.pwnInitPipe);
+      simPass.dispatchWorkgroups(wgP, 1, 1);
+      simPass.setPipeline(this.pwnStepPipe);
       for (let s = 0; s < 16; s++) {
-        const st = enc.beginComputePass();
-        st.setPipeline(this.pwnStepPipe);
-        st.setBindGroup(0, this.pwnBg);
-        st.dispatchWorkgroups(wgP, 1, 1);
-        st.end();
+        simPass.dispatchWorkgroups(wgP, 1, 1);
       }
+      simPass.end();
 
-      const clr = enc.beginComputePass();
-      clr.setPipeline(this.pwnClearPipe);
-      clr.setBindGroup(0, this.pwnBg);
-      clr.dispatchWorkgroups(wgC, 1, 1);
-      clr.end();
+      enc.clearBuffer(this.pwnSplatBuf);
 
-      const spl = enc.beginComputePass();
-      spl.setPipeline(this.pwnSplatPipe);
-      spl.setBindGroup(0, this.pwnBg);
-      spl.dispatchWorkgroups(wgP, 1, 1);
-      spl.end();
-
-      const res = enc.beginComputePass();
-      res.setPipeline(this.pwnResolvePipe);
-      res.setBindGroup(0, this.pwnBg);
-      res.dispatchWorkgroups(Math.ceil(PWN_GRID_X / 4), Math.ceil(PWN_GRID_Y / 4), Math.ceil(PWN_GRID_Z / 4));
-      res.end();
+      const splatPass = enc.beginComputePass({ label: 'pulsar-pwn-boot-splat' });
+      splatPass.setBindGroup(0, this.pwnBg);
+      splatPass.setPipeline(this.pwnSplatPipe);
+      splatPass.dispatchWorkgroups(wgP, 1, 1);
+      splatPass.setPipeline(this.pwnResolvePipe);
+      splatPass.dispatchWorkgroups(Math.ceil(PWN_GRID_X / 4), Math.ceil(PWN_GRID_Y / 4), Math.ceil(PWN_GRID_Z / 4));
+      splatPass.end();
 
       device.queue.submit([enc.finish()]);
       this.pwnReady = true;
@@ -573,10 +560,22 @@ export class Renderer extends BaseWebGPURenderer {
     const twistShear = Math.max(0, Number(state?.twistShear ?? 0.45));
     const rLightCylVis = Math.max(1.5, Number(tel?.rLightCylVis ?? 7.6));
     const plasmaDensity = Math.max(0, Number(state?.plasmaDensity ?? 1.15));
-    const magHalf = Math.max(rLightCylVis * 1.45, 7.5);
+    const rMagOuter = Math.max(rLightCylVis * 1.14, Math.min(rLightCylVis * 1.45, 10.5));
+    const magHalf = Math.max(rMagOuter * 1.04, 3.8);
 
     const magKey = `${obliquityRad.toFixed(4)}:${twistShear.toFixed(4)}:${rLightCylVis.toFixed(4)}:${plasmaDensity.toFixed(4)}`;
-    if (this.magBakePipe && this.magBakeBg && (!this.magBakedReady || magKey !== this._lastMagKey)) {
+    const needMagBake = Boolean(this.magBakePipe && this.magBakeBg && (!this.magBakedReady || magKey !== this._lastMagKey));
+
+    const rawDt = Number(options?.dt);
+    const frameDt = Number.isFinite(rawDt) ? Math.min(0.05, Math.max(0.001, rawDt)) : 0.018;
+    const pwnVisibility = Math.max(0.0, Number(state?.pwnVisibility ?? 1.1));
+    const pwnHalfXZ = Math.max(9.5, rLightCylVis * 2.45);
+    const needPwnStep = Boolean(
+      !state?.paused && pwnVisibility > 0.001 &&
+      this.pwnStepPipe && this.pwnSplatPipe && this.pwnResolvePipe && this.pwnBg
+    );
+
+    if (needMagBake) {
       this._magBakeF32[0] = obliquityRad;
       this._magBakeF32[1] = twistShear;
       this._magBakeF32[2] = rLightCylVis;
@@ -586,57 +585,48 @@ export class Renderer extends BaseWebGPURenderer {
       this._magBakeF32[6] = 0.0;
       this._magBakeF32[7] = 0.0;
       this.device.queue.writeBuffer(this.magBakeUbo, 0, this._magBakeF32);
-
-      const bakePass = encoder.beginComputePass({ label: 'pulsar-mag-bake' });
-      bakePass.setPipeline(this.magBakePipe);
-      bakePass.setBindGroup(0, this.magBakeBg);
-      const wgM = Math.ceil(MAG_VOL_SIZE / 4);
-      bakePass.dispatchWorkgroups(wgM, wgM, wgM);
-      bakePass.end();
-      this._lastMagKey = magKey;
-      this.magBakedReady = true;
     }
 
-    const rawDt = Number(options?.dt);
-    const frameDt = Number.isFinite(rawDt) ? Math.min(0.05, Math.max(0.001, rawDt)) : 0.018;
-    const pwnHalfXZ = Math.max(9.5, rLightCylVis * 2.45);
-    if (!state?.paused && this.pwnStepPipe && this.pwnClearPipe && this.pwnSplatPipe && this.pwnResolvePipe && this.pwnBg) {
+    if (needPwnStep) {
       this._pwnSimF32[0] = Number.isFinite(simTime) ? simTime : 0.0;
       this._pwnSimF32[1] = frameDt;
       this._pwnSimF32[2] = Math.max(0.0, Number(state?.spinVisualSpeed ?? 1.0));
-      this._pwnSimF32[3] = Math.max(0.0, Number(state?.pwnVisibility ?? 1.1));
+      this._pwnSimF32[3] = pwnVisibility;
       this._pwnSimF32[4] = Math.max(0.0, Number(state?.pwnJetPower ?? 1.15));
       this._pwnSimF32[5] = rLightCylVis;
       this._pwnSimF32[6] = 0.0;
       this._pwnSimF32[7] = PWN_PARTICLE_COUNT;
       this.device.queue.writeBuffer(this.pwnSimUbo, 0, this._pwnSimF32);
+    }
 
-      const wgP = Math.ceil(PWN_PARTICLE_COUNT / 128);
-      const wgC = Math.ceil((PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z) / 128);
+    const wgP = Math.ceil(PWN_PARTICLE_COUNT / 128);
+    if (needMagBake || needPwnStep) {
+      const prePass = encoder.beginComputePass({ label: 'pulsar-mag-and-pwn-step' });
+      if (needMagBake) {
+        prePass.setPipeline(this.magBakePipe);
+        prePass.setBindGroup(0, this.magBakeBg);
+        const wgM = Math.ceil(MAG_VOL_SIZE / 4);
+        prePass.dispatchWorkgroups(wgM, wgM, wgM);
+        this._lastMagKey = magKey;
+        this.magBakedReady = true;
+      }
+      if (needPwnStep) {
+        prePass.setPipeline(this.pwnStepPipe);
+        prePass.setBindGroup(0, this.pwnBg);
+        prePass.dispatchWorkgroups(wgP, 1, 1);
+      }
+      prePass.end();
+    }
 
-      const st = encoder.beginComputePass({ label: 'pulsar-pwn-step' });
-      st.setPipeline(this.pwnStepPipe);
-      st.setBindGroup(0, this.pwnBg);
-      st.dispatchWorkgroups(wgP, 1, 1);
-      st.end();
-
-      const clr = encoder.beginComputePass({ label: 'pulsar-pwn-clear' });
-      clr.setPipeline(this.pwnClearPipe);
-      clr.setBindGroup(0, this.pwnBg);
-      clr.dispatchWorkgroups(wgC, 1, 1);
-      clr.end();
-
-      const spl = encoder.beginComputePass({ label: 'pulsar-pwn-splat' });
-      spl.setPipeline(this.pwnSplatPipe);
-      spl.setBindGroup(0, this.pwnBg);
-      spl.dispatchWorkgroups(wgP, 1, 1);
-      spl.end();
-
-      const res = encoder.beginComputePass({ label: 'pulsar-pwn-resolve' });
-      res.setPipeline(this.pwnResolvePipe);
-      res.setBindGroup(0, this.pwnBg);
-      res.dispatchWorkgroups(Math.ceil(PWN_GRID_X / 4), Math.ceil(PWN_GRID_Y / 4), Math.ceil(PWN_GRID_Z / 4));
-      res.end();
+    if (needPwnStep) {
+      encoder.clearBuffer(this.pwnSplatBuf);
+      const splatPass = encoder.beginComputePass({ label: 'pulsar-pwn-splat-resolve' });
+      splatPass.setBindGroup(0, this.pwnBg);
+      splatPass.setPipeline(this.pwnSplatPipe);
+      splatPass.dispatchWorkgroups(wgP, 1, 1);
+      splatPass.setPipeline(this.pwnResolvePipe);
+      splatPass.dispatchWorkgroups(Math.ceil(PWN_GRID_X / 4), Math.ceil(PWN_GRID_Y / 4), Math.ceil(PWN_GRID_Z / 4));
+      splatPass.end();
     }
 
     this._magMetaF32[0] = magHalf;

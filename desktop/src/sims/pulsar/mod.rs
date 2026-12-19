@@ -711,7 +711,9 @@ impl PulsarSim {
         let pwn_splat_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pulsar-pwn-splat"),
             size: (PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z * 8) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -853,35 +855,29 @@ impl PulsarSim {
                 label: Some("pulsar-pwn-boot"),
             });
         let wg_p = PWN_PARTICLE_COUNT.div_ceil(128);
-        let wg_c = (PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z).div_ceil(128);
         {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pulsar-pwn-boot-sim"),
+                timestamp_writes: None,
+            });
+            p.set_bind_group(0, &self.pwn_bg, &[]);
             p.set_pipeline(&self.pipelines.pwn_init_pipeline);
-            p.set_bind_group(0, &self.pwn_bg, &[]);
             p.dispatch_workgroups(wg_p, 1, 1);
-        }
-        for _ in 0..16 {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             p.set_pipeline(&self.pipelines.pwn_step_pipeline);
-            p.set_bind_group(0, &self.pwn_bg, &[]);
-            p.dispatch_workgroups(wg_p, 1, 1);
+            for _ in 0..16 {
+                p.dispatch_workgroups(wg_p, 1, 1);
+            }
         }
+        enc.clear_buffer(&self._pwn_splat_buf, 0, None);
         {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            p.set_pipeline(&self.pipelines.pwn_clear_pipeline);
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pulsar-pwn-boot-splat"),
+                timestamp_writes: None,
+            });
             p.set_bind_group(0, &self.pwn_bg, &[]);
-            p.dispatch_workgroups(wg_c, 1, 1);
-        }
-        {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             p.set_pipeline(&self.pipelines.pwn_splat_pipeline);
-            p.set_bind_group(0, &self.pwn_bg, &[]);
             p.dispatch_workgroups(wg_p, 1, 1);
-        }
-        {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             p.set_pipeline(&self.pipelines.pwn_resolve_pipeline);
-            p.set_bind_group(0, &self.pwn_bg, &[]);
             p.dispatch_workgroups(
                 PWN_GRID_X.div_ceil(4),
                 PWN_GRID_Y.div_ceil(4),
@@ -1503,13 +1499,17 @@ impl Simulation for PulsarSim {
         let twist = self.twist_shear.max(0.0);
         let r_lc_vis = (tel.r_light_cyl_vis as f32).max(1.5);
         let p_dens = self.plasma_density.max(0.0);
-        let mag_half = (r_lc_vis * 1.45).max(7.5);
+        let r_mag_outer = (r_lc_vis * 1.14).max((r_lc_vis * 1.45).min(10.5));
+        let mag_half = (r_mag_outer * 1.04).max(3.8);
         let pwn_half_xz = (r_lc_vis * 2.45).max(9.5);
         let mag_sig = [obl_rad, twist, r_lc_vis, p_dens];
-        if self
+        let need_mag_bake = self
             .last_mag_sig
-            .is_none_or(|prev| (0..4).any(|k| (prev[k] - mag_sig[k]).abs() > 1e-4))
-        {
+            .is_none_or(|prev| (0..4).any(|k| (prev[k] - mag_sig[k]).abs() > 1e-4));
+        let pwn_vis = self.pwn_visibility.max(0.0);
+        let need_pwn_step = !self.paused && pwn_vis > 0.001;
+
+        if need_mag_bake {
             let bake_u = PulsarMagBakeUniforms {
                 obl_twist_lc_dens: mag_sig,
                 mag_half_pad: [mag_half, 0.0, 0.0, 0.0],
@@ -1517,24 +1517,14 @@ impl Simulation for PulsarSim {
             assets
                 .queue
                 .write_buffer(&self.mag_bake_ubo, 0, bytemuck::bytes_of(&bake_u));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("pulsar-mag-bake"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.mag_bake_pipeline);
-            pass.set_bind_group(0, &self.mag_bake_bg, &[]);
-            let wg = MAG_VOL_SIZE.div_ceil(4);
-            pass.dispatch_workgroups(wg, wg, wg);
-            self.last_mag_sig = Some(mag_sig);
         }
-
-        if !self.paused {
+        if need_pwn_step {
             let pwn_u = PwnSimUniforms {
                 time_dt_spin_pwn: [
                     self.sim_time,
                     clamped_dt,
                     self.spin_visual_speed.max(0.0),
-                    self.pwn_visibility.max(0.0),
+                    pwn_vis,
                 ],
                 jet_lc_reset_pad: [
                     self.pwn_jet_power.max(0.0),
@@ -1546,36 +1536,43 @@ impl Simulation for PulsarSim {
             assets
                 .queue
                 .write_buffer(&self.pwn_sim_ubo, 0, bytemuck::bytes_of(&pwn_u));
-            let wg_p = PWN_PARTICLE_COUNT.div_ceil(128);
-            let wg_c = (PWN_GRID_X * PWN_GRID_Y * PWN_GRID_Z).div_ceil(128);
-            {
-                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                p.set_pipeline(&self.pipelines.pwn_step_pipeline);
-                p.set_bind_group(0, &self.pwn_bg, &[]);
-                p.dispatch_workgroups(wg_p, 1, 1);
+        }
+
+        let wg_p = PWN_PARTICLE_COUNT.div_ceil(128);
+        if need_mag_bake || need_pwn_step {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pulsar-mag-and-pwn-step"),
+                timestamp_writes: None,
+            });
+            if need_mag_bake {
+                pass.set_pipeline(&self.pipelines.mag_bake_pipeline);
+                pass.set_bind_group(0, &self.mag_bake_bg, &[]);
+                let wg = MAG_VOL_SIZE.div_ceil(4);
+                pass.dispatch_workgroups(wg, wg, wg);
+                self.last_mag_sig = Some(mag_sig);
             }
-            {
-                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                p.set_pipeline(&self.pipelines.pwn_clear_pipeline);
-                p.set_bind_group(0, &self.pwn_bg, &[]);
-                p.dispatch_workgroups(wg_c, 1, 1);
+            if need_pwn_step {
+                pass.set_pipeline(&self.pipelines.pwn_step_pipeline);
+                pass.set_bind_group(0, &self.pwn_bg, &[]);
+                pass.dispatch_workgroups(wg_p, 1, 1);
             }
-            {
-                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                p.set_pipeline(&self.pipelines.pwn_splat_pipeline);
-                p.set_bind_group(0, &self.pwn_bg, &[]);
-                p.dispatch_workgroups(wg_p, 1, 1);
-            }
-            {
-                let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                p.set_pipeline(&self.pipelines.pwn_resolve_pipeline);
-                p.set_bind_group(0, &self.pwn_bg, &[]);
-                p.dispatch_workgroups(
-                    PWN_GRID_X.div_ceil(4),
-                    PWN_GRID_Y.div_ceil(4),
-                    PWN_GRID_Z.div_ceil(4),
-                );
-            }
+        }
+
+        if need_pwn_step {
+            encoder.clear_buffer(&self._pwn_splat_buf, 0, None);
+            let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pulsar-pwn-splat-resolve"),
+                timestamp_writes: None,
+            });
+            p.set_bind_group(0, &self.pwn_bg, &[]);
+            p.set_pipeline(&self.pipelines.pwn_splat_pipeline);
+            p.dispatch_workgroups(wg_p, 1, 1);
+            p.set_pipeline(&self.pipelines.pwn_resolve_pipeline);
+            p.dispatch_workgroups(
+                PWN_GRID_X.div_ceil(4),
+                PWN_GRID_Y.div_ceil(4),
+                PWN_GRID_Z.div_ceil(4),
+            );
         }
 
         let meta = [

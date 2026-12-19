@@ -423,9 +423,10 @@ fn sampleSkyBackground(rawDir: vec3f, skyIntensity: f32, skyMode: i32, skyRot: v
   let brightCores = max(skyLin - vec3f(0.28), vec3f(0.0));
   skyLin += brightCores * brightCores * 2.2;
 
-  let starGain = select(0.72, 1.05, skyMode >= 1);
-  skyLin += evalMicroStarLayer(dir, 100.0, 0.912, 0.92 * starGain, dirFw)
-          + evalMicroStarLayer(dir, 210.0, 0.884, 0.42 * starGain, dirFw);
+  if (skyMode >= 1) {
+    skyLin += evalMicroStarLayer(dir, 100.0, 0.912, 0.92 * 1.05, dirFw)
+            + evalMicroStarLayer(dir, 210.0, 0.884, 0.42 * 1.05, dirFw);
+  }
 
   return skyLin * max(skyIntensity, 0.0);
 }
@@ -622,6 +623,10 @@ struct PulsarVolConsts {
   rSheetMin         : f32,
   rSheetMax         : f32,
   rMagOuter         : f32,
+  rTs               : f32,
+  pwnHalfXZ         : f32,
+  pwnOuter          : f32,
+  rPwnIn            : f32,
   plasmaDensity     : f32,
   beamIntensity     : f32,
   beamConeHalfAngle : f32,
@@ -640,14 +645,24 @@ struct PulsarVolConsts {
   jetKnotTime       : f32,
 };
 
+struct SegVolPrecomp {
+  rMid            : f32,
+  cRetMid         : f32,
+  sRetMid         : f32,
+  corotBeam       : f32,
+  jetBeamPos      : f32,
+  jetBeamNeg      : f32,
+  jetViewAtten    : f32,
+};
+
 fn evalPulsarVolume(
   pos: vec3f,
   toCamDir: vec3f,
   r: f32,
   invR: f32,
   vc: PulsarVolConsts,
+  seg: SegVolPrecomp,
   camDistFade: f32,
-  segCorotBeam: f32,
   segNeedsMag: bool,
   segNeedsBeam: bool,
   segNeedsPwn: bool,
@@ -667,10 +682,20 @@ fn evalPulsarVolume(
   }
 
   if (checkMagOrBeam) {
-    let deltaPhi = -max(r - 1.0, 0.0) * vc.retardFactor;
-    let phaseRet = vc.spinPhase + deltaPhi;
-    let cRet = cos(phaseRet);
-    let sRet = sin(phaseRet);
+    let dPhi = (max(seg.rMid - 1.0, 0.0) - max(r - 1.0, 0.0)) * vc.retardFactor;
+    var cRet : f32;
+    var sRet : f32;
+    if (abs(dPhi) < 0.35) {
+      let d2 = dPhi * dPhi;
+      let cD = 1.0 - 0.5 * d2;
+      let sD = dPhi * (1.0 - d2 * 0.16666667);
+      cRet = seg.cRetMid * cD - seg.sRetMid * sD;
+      sRet = seg.sRetMid * cD + seg.cRetMid * sD;
+    } else {
+      let phaseRet = vc.spinPhase - max(r - 1.0, 0.0) * vc.retardFactor;
+      cRet = cos(phaseRet);
+      sRet = sin(phaseRet);
+    }
     let pRot = vec3f(cRet * pos.x - sRet * pos.z, pos.y, sRet * pos.x + cRet * pos.z);
 
     let zM = pRot.x * vc.sinObl + pRot.y * vc.cosObl;
@@ -687,23 +712,27 @@ fn evalPulsarVolume(
     let inLoops  = needMag && (L > 1.04 && L < vc.rMagLoopMax);
     let inSheet  = segNeedsMag && (r > vc.rSheetMin && r < vc.rSheetMax && abs(cosThetaM) < 0.097);
 
-    if (inCorona || inLoops || inSheet) {
+    if (inCorona) {
+      // Evaluate sub-voxel stellar corona analytically (avoids 9x sub-voxel limb staircasing)
+      let coronaRad = smoothstep(1.01, 1.035, r) * exp(-min((r - 1.0) * 5.4, 40.0));
+      let poleBoost = 0.75 + 0.55 * abs(cosThetaM);
+      let coronaDens = coronaRad * poleBoost * (0.18 + 0.12 * vc.plasmaDensity) * seg.corotBeam * camDistFade;
+      let coronaCol = mix(vec3f(0.18, 0.64, 1.00), vec3f(0.84, 0.96, 1.00), exp(-min((r - 1.0) * 9.0, 40.0)));
+      emission += coronaCol * (coronaDens * 0.48);
+    }
+
+    if (inLoops || inSheet) {
       let cIce    = vec3f(0.68, 0.94, 1.00);
       let cCyan   = vec3f(0.06, 0.44, 1.00);
       let cViolet = vec3f(0.32, 0.10, 0.98);
       if (uMagMeta.w > 0.5) {
-        let magHalf = max(uMagMeta.x, 7.5);
+        let magHalf = max(uMagMeta.x, 3.5);
         let magUvw = clamp(pRot / (2.0 * magHalf) + vec3f(0.5), vec3f(0.002), vec3f(0.998));
         let magSample = textureSampleLevel(uMagVol, sMagClamp, magUvw, 0.0);
-        let flowAnim = textureSampleLevel(uVolumeNoise, sVolume, magUvw * 2.2 - vec3f(0.0, 0.0, vc.flowMag), 0.0);
-        let sparkMod = 0.78 + 0.48 * flowAnim.g;
 
-        if (inCorona && magSample.a > 1e-4) {
-          let coronaDens = magSample.a * segCorotBeam * camDistFade;
-          let coronaCol = mix(vec3f(0.18, 0.64, 1.00), vec3f(0.84, 0.96, 1.00), exp(-min((r - 1.0) * 9.0, 40.0)));
-          emission += coronaCol * (coronaDens * 0.48);
-        }
         if (inLoops && magSample.r > 1e-4) {
+          let flowAnim = textureSampleLevel(uVolumeNoise, sVolume, magUvw * 2.2 - vec3f(0.0, 0.0, vc.flowMag), 0.0);
+          let sparkMod = 0.78 + 0.48 * flowAnim.g;
           let filamentCore = magSample.g;
           var magCol = mix(cViolet, cCyan, smoothstep(vc.rLightCylVis, 1.35, L));
           magCol = mix(magCol, cIce, min(filamentCore * 0.55, 1.0));
@@ -712,31 +741,21 @@ fn evalPulsarVolume(
             let twistCol = mix(vec3f(0.48, 0.14, 1.00), vec3f(0.86, 0.82, 1.00), twistCore);
             magCol = mix(magCol, twistCol, vc.twistFactor * (0.45 + 0.55 * twistCore));
           }
-          emission += magCol * (magSample.r * sparkMod * segCorotBeam * camDistFade * 0.125);
+          emission += magCol * (magSample.r * sparkMod * seg.corotBeam * camDistFade * 0.125);
         }
         if (inSheet && magSample.b > 1e-4) {
           let sheetAnim = textureSampleLevel(uVolumeNoise, sVolume, vec3f(pRot.x * 0.14, pRot.z * 0.14, r * 0.32 - vc.flowSheetTime), 0.0);
           let plasmoidMod = 0.72 + 0.68 * pow(max(sheetAnim.g, 1e-4), 1.6);
           let sheetCol = mix(vec3f(0.20, 0.30, 0.98), vec3f(0.68, 0.92, 1.00), clamp(magSample.b * 0.45, 0.0, 1.0));
-          emission += sheetCol * (magSample.b * plasmoidMod * segCorotBeam * camDistFade * 0.045);
+          emission += sheetCol * (magSample.b * plasmoidMod * seg.corotBeam * camDistFade * 0.045);
         }
-      } else {
+      } else if (inLoops) {
         // Fallback analytic magnetosphere if baked 3D volume is disabled
-        if (inCorona) {
-          let coronaRad = smoothstep(1.01, 1.035, r) * exp(-min((r - 1.0) * 5.4, 40.0));
-          let poleBoost = 0.75 + 0.55 * abs(cosThetaM);
-          let coronaDens = coronaRad * poleBoost * (0.18 + 0.12 * vc.plasmaDensity) * segCorotBeam * camDistFade;
-          let coronaCol = mix(vec3f(0.18, 0.64, 1.00), vec3f(0.84, 0.96, 1.00), exp(-min((r - 1.0) * 9.0, 40.0)));
-          emission += coronaCol * (coronaDens * 0.48);
-        }
-        if (inLoops) {
-          let logL = log(L);
-          let lEnv = smoothstep(1.04, 1.24, L) * (1.0 - smoothstep(vc.rLightCylVis * 0.88, vc.rMagLoopMax, L));
-          let drLoop = max(r - 1.0, 0.0);
-          let rFade = smoothstep(1.02, 1.15, r) / (1.0 + 0.36 * drLoop * sqrt(drLoop));
-          let magCol = mix(cViolet, cCyan, smoothstep(vc.rLightCylVis, 1.35, L));
-          emission += magCol * (lEnv * rFade * 0.015 * vc.plasmaDensity * segCorotBeam * camDistFade * 0.125);
-        }
+        let lEnv = smoothstep(1.04, 1.24, L) * (1.0 - smoothstep(vc.rLightCylVis * 0.88, vc.rMagLoopMax, L));
+        let drLoop = max(r - 1.0, 0.0);
+        let rFade = smoothstep(1.02, 1.15, r) / (1.0 + 0.36 * drLoop * sqrt(drLoop));
+        let magCol = mix(cViolet, cCyan, smoothstep(vc.rLightCylVis, 1.35, L));
+        emission += magCol * (lEnv * rFade * 0.015 * vc.plasmaDensity * seg.corotBeam * camDistFade * 0.125);
       }
     }
 
@@ -807,10 +826,9 @@ fn evalPulsarVolume(
   }
 
   // 4C. Chandra/Hubble-Faithful PWN Equatorial Termination Shock Ring & Outward Synchrotron Wisps
-  let rTs = max(vc.rLightCylVis, 3.0) * 1.18;
-  let pwnHalfXZ = max(uMagMeta.y, max(9.5, rTs * 2.08));
-  let pwnOuter = pwnHalfXZ * 0.94;
-  let rPwnIn = rTs * 0.78;
+  let rTs = vc.rTs;
+  let pwnOuter = vc.pwnOuter;
+  let rPwnIn = vc.rPwnIn;
   if (segNeedsPwn && r > rPwnIn && r < pwnOuter && abs(pos.y) < 1.32) {
     let hRing = 0.12 + 0.022 * r;
     let absY = abs(pos.y);
@@ -920,10 +938,8 @@ fn evalPulsarVolume(
 
         let radProf = spine * 0.85 + braidEnv * (0.35 + 0.95 * filaments) + halo;
 
-        let cosTheta = signY * toCamDir.y;
-        let dopplerJet = 1.0 / max(1.0 - 0.55 * cosTheta, 0.28);
-        let jetBeam = pow(clamp(dopplerJet, 0.38, 2.6), 1.55);
-        let viewColAtten = mix(1.0, 0.28, pow(max(abs(cosTheta), 1e-5), 1.55));
+        let jetBeam = select(seg.jetBeamNeg, seg.jetBeamPos, pos.y >= 0.0);
+        let viewColAtten = seg.jetViewAtten;
 
         let coreCol   = vec3f(0.86, 0.97, 1.00);
         let sheathCol = vec3f(0.08, 0.54, 1.00);
@@ -1014,6 +1030,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let rSheetMin = 0.80 * rLightCylVis;
   let rSheetMax = min(rLightCylVis * 1.45, 10.5);
   let rMagOuter = max(rMagLoopMax, rSheetMax);
+  let rTs = max(rLightCylVis, 3.0) * 1.18;
+  let pwnHalfXZ = max(uMagMeta.y, max(9.5, rTs * 2.08));
+  let pwnOuterBound = pwnHalfXZ * 0.94;
+  let rPwnIn = rTs * 0.78;
   let jetAmp = pwnVisibility * pwnJetPower;
 
   var vc: PulsarVolConsts;
@@ -1031,6 +1051,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   vc.rSheetMin = rSheetMin;
   vc.rSheetMax = rSheetMax;
   vc.rMagOuter = rMagOuter;
+  vc.rTs = rTs;
+  vc.pwnHalfXZ = pwnHalfXZ;
+  vc.pwnOuter = pwnOuterBound;
+  vc.rPwnIn = rPwnIn;
   vc.plasmaDensity = plasmaDensity;
   vc.beamIntensity = beamIntensity;
   vc.beamConeHalfAngle = beamConeHalfAngle;
@@ -1054,7 +1078,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let hasJet  = (jetAmp > 0.001);
 
   var volBoundR : f32 = 1.01;
-  let pwnOuterBound = max(uMagMeta.y, max(9.5, rLightCylVis * 2.45)) * 0.94;
   if (hasMag)  { volBoundR = max(volBoundR, rMagOuter); }
   if (hasPwn)  { volBoundR = max(volBoundR, pwnOuterBound); }
   if (hasBeam) { volBoundR = max(volBoundR, 18.0); }
@@ -1258,7 +1281,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         let maxR2 = max(dot(pos, pos), dot(segEnd, segEnd));
         let segNeedsMag = hasMag && (minR2 < rMagOuter * rMagOuter);
         let segNeedsBeam = hasBeam && (minR2 < 324.0);
-        let segNeedsPwn = hasPwn && (minR2 < 77.44) && (maxR2 > 6.5025)
+        let segNeedsPwn = hasPwn && (minR2 < pwnOuterBound * pwnOuterBound) && (maxR2 > rPwnIn * rPwnIn)
                        && (min(abs(pos.y), abs(segEnd.y)) < 1.32 || pos.y * segEnd.y < 0.0);
 
         let segXZ2 = dot(segVec.xz, segVec.xz);
@@ -1302,7 +1325,21 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
             segToCamDir = -segVelMid * inverseSqrt(segVelMid2);
           }
 
-          var segCorotBeam : f32 = 1.0;
+          var segPre: SegVolPrecomp;
+          segPre.rMid = rMid;
+          segPre.cRetMid = 1.0;
+          segPre.sRetMid = 0.0;
+          segPre.corotBeam = 1.0;
+          segPre.jetBeamPos = 1.0;
+          segPre.jetBeamNeg = 1.0;
+          segPre.jetViewAtten = 1.0;
+
+          if (segNeedsMag || segNeedsBeam) {
+            let phaseMid = vc.spinPhase - max(rMid - 1.0, 0.0) * vc.retardFactor;
+            segPre.cRetMid = cos(phaseMid);
+            segPre.sRetMid = sin(phaseMid);
+          }
+
           if (segNeedsMag) {
             let rhoCyl2 = dot(midPos.xz, midPos.xz);
             var invRhoCyl : f32 = 0.0;
@@ -1314,7 +1351,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
             let corotDot = (midPos.z * segToCamDir.x - midPos.x * segToCamDir.z) * invRhoCyl;
             let gammaCorot = inverseSqrt(max(1.0 - betaCorotMag * betaCorotMag, 0.15));
             let dopCorot = 1.0 / max(gammaCorot * (1.0 - betaCorotMag * corotDot), 0.30);
-            segCorotBeam = pow(clamp(dopCorot, 0.35, 3.2), 1.8);
+            segPre.corotBeam = pow(clamp(dopCorot, 0.35, 3.2), 1.8);
+          }
+
+          if (segNeedsJet) {
+            let dopPos = 1.0 / max(1.0 - 0.55 * segToCamDir.y, 0.28);
+            let dopNeg = 1.0 / max(1.0 + 0.55 * segToCamDir.y, 0.28);
+            segPre.jetBeamPos = pow(clamp(dopPos, 0.38, 2.6), 1.55);
+            segPre.jetBeamNeg = pow(clamp(dopNeg, 0.38, 2.6), 1.55);
+            segPre.jetViewAtten = mix(1.0, 0.28, pow(max(abs(segToCamDir.y), 1e-5), 1.55));
           }
 
           var segNearMag = false;
@@ -1335,7 +1380,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
               let camDistFade = smoothstep(0.25, 1.75, rayDist + uSub * segLen);
               let volRes = evalPulsarVolume(
                 samplePos, segToCamDir, rSamp, invRSamp, vc,
-                camDistFade, segCorotBeam,
+                segPre, camDistFade,
                 segNeedsMag, segNeedsBeam, segNeedsPwn, segNeedsJet
               );
               let stepEmit = volRes.rgb * dsSub;

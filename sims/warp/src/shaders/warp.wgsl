@@ -84,7 +84,6 @@ struct WarpConsts {
   R           : f32,
   invR        : f32,
   sigma       : f32,
-  sigma2      : f32,
   v_s         : f32,
   frameBlend     : f32,
   extShiftZ      : f32,
@@ -157,10 +156,138 @@ struct MetricSample {
 
 fn evalMetric(pos: vec3f, wc: WarpConsts) -> MetricSample {
   var m: MetricSample;
+
+  if (wc.metricType == 0) {
+    let r = length(pos);
+    m.rEff = r;
+    if (r > wc.R + 7.0 / wc.sigma) {
+      m.beta = vec3f(0.0, 0.0, wc.comovingShiftZ);
+      m.dBdx = vec3f(0.0);
+      m.dBdy = vec3f(0.0);
+      m.dBdz = vec3f(0.0);
+      m.theta = 0.0;
+      m.t00 = 0.0;
+      return m;
+    }
+    let sh = evalShape(r, wc, false);
+    let g = -wc.v_s * sh.dfOverR;
+    m.beta = vec3f(0.0, 0.0, -wc.v_s * sh.f + wc.comovingShiftZ);
+    m.dBdx = vec3f(0.0, 0.0, g * pos.x);
+    m.dBdy = vec3f(0.0, 0.0, g * pos.y);
+    m.dBdz = vec3f(0.0, 0.0, g * pos.z);
+    m.theta = -m.dBdz.z;
+    m.t00 = -(m.dBdx.z * m.dBdx.z + m.dBdy.z * m.dBdy.z) / (32.0 * PI);
+    return m;
+  }
+
+  if (wc.metricType == 1) {
+    let r = length(pos);
+    m.rEff = r;
+    if (r > wc.R + 7.0 / wc.sigma) {
+      m.beta = vec3f(0.0, 0.0, wc.comovingShiftZ);
+      m.dBdx = vec3f(0.0);
+      m.dBdy = vec3f(0.0);
+      m.dBdz = vec3f(0.0);
+      m.theta = 0.0;
+      m.t00 = 0.0;
+      return m;
+    }
+    let sh = evalShape(r, wc, true);
+    let h = sh.dfOverR;
+    let dhOverR = select((sh.d2f - h) / max(r * r, 1e-6), wc.dhOverR0, r < 2e-3);
+    let halfVs = 0.5 * wc.v_s;
+    let rho2 = pos.x * pos.x + pos.y * pos.y;
+    m.beta = vec3f(
+      halfVs * h * pos.x * pos.z,
+      halfVs * h * pos.y * pos.z,
+      -wc.v_s * sh.f - halfVs * h * rho2 + wc.comovingShiftZ
+    );
+    m.dBdx = vec3f(
+      halfVs * (dhOverR * pos.x * pos.x * pos.z + h * pos.z),
+      halfVs * (dhOverR * pos.x * pos.y * pos.z),
+      -2.0 * wc.v_s * h * pos.x - halfVs * dhOverR * pos.x * rho2
+    );
+    m.dBdy = vec3f(
+      halfVs * (dhOverR * pos.y * pos.x * pos.z),
+      halfVs * (dhOverR * pos.y * pos.y * pos.z + h * pos.z),
+      -2.0 * wc.v_s * h * pos.y - halfVs * dhOverR * pos.y * rho2
+    );
+    m.dBdz = vec3f(
+      halfVs * (dhOverR * pos.z * pos.x * pos.z + h * pos.x),
+      halfVs * (dhOverR * pos.z * pos.y * pos.z + h * pos.y),
+      -wc.v_s * h * pos.z - halfVs * dhOverR * pos.z * rho2
+    );
+    m.theta = 0.0;
+    let k01 = 0.5 * (m.dBdx.y + m.dBdy.x);
+    let k02 = 0.5 * (m.dBdx.z + m.dBdz.x);
+    let k12 = 0.5 * (m.dBdy.z + m.dBdz.y);
+    let kSqSum = m.dBdx.x * m.dBdx.x + m.dBdy.y * m.dBdy.y + m.dBdz.z * m.dBdz.z
+      + 2.0 * (k01 * k01 + k02 * k02 + k12 * k12);
+    m.t00 = -kSqSum / (16.0 * PI);
+    return m;
+  }
+
+  if (wc.metricType == 2) {
+    const p : f32 = 1.38;
+    const halfP : f32 = 0.69;
+    let rho2 = pos.x * pos.x + pos.y * pos.y;
+    let uVal = rho2 + wc.lentzEps2;
+    let vVal = pos.z * pos.z + wc.lentzEps2;
+    let aTerm = pow(uVal, halfP);
+    let bTerm = pow(vVal, halfP);
+    let sTerm = aTerm + bTerm;
+    let rL = pow(sTerm, 1.0 / p);
+    m.rEff = rL;
+    if (rL > wc.R + 7.0 / wc.sigma) {
+      m.beta = vec3f(0.0, 0.0, wc.comovingShiftZ);
+      m.dBdx = vec3f(0.0);
+      m.dBdy = vec3f(0.0);
+      m.dBdz = vec3f(0.0);
+      m.theta = 0.0;
+      m.t00 = 0.0;
+      return m;
+    }
+
+    let kRho = (rL / sTerm) * (aTerm / uVal);
+    let kZ = (rL / sTerm) * (bTerm / vVal);
+    let drdx = kRho * pos.x;
+    let drdy = kRho * pos.y;
+    let drdz = kZ * pos.z;
+
+    let sh = evalShape(rL, wc, true);
+    let invRL = 1.0 / max(rL, 1e-3);
+    let c = -0.28 * wc.v_s;
+    let zArg = 2.0 * pos.z * wc.invR;
+    let tz = safeTanh(zArg);
+    let dtz = 2.0 * wc.invR * max(1.0 - tz * tz, 0.0);
+    let gL = sh.df * invRL;
+    let dgL = (sh.d2f - gL) * invRL;
+
+    let sc = c * gL * tz;
+    let dscdx = c * tz * dgL * drdx;
+    let dscdy = c * tz * dgL * drdy;
+    let dscdz = c * (tz * dgL * drdz + gL * dtz);
+
+    m.beta = vec3f(sc * pos.x, sc * pos.y, -wc.v_s * sh.f + wc.comovingShiftZ);
+    m.dBdx = vec3f(sc + pos.x * dscdx, pos.y * dscdx, -wc.v_s * sh.df * drdx);
+    m.dBdy = vec3f(pos.x * dscdy, sc + pos.y * dscdy, -wc.v_s * sh.df * drdy);
+    m.dBdz = vec3f(pos.x * dscdz, pos.y * dscdz, -wc.v_s * sh.df * drdz);
+
+    m.theta = -(m.dBdx.x + m.dBdy.y + m.dBdz.z);
+    let k01 = 0.5 * (m.dBdx.y + m.dBdy.x);
+    let k02 = 0.5 * (m.dBdx.z + m.dBdz.x);
+    let k12 = 0.5 * (m.dBdy.z + m.dBdz.y);
+    let kSqSum = m.dBdx.x * m.dBdx.x + m.dBdy.y * m.dBdy.y + m.dBdz.z * m.dBdz.z
+      + 2.0 * (k01 * k01 + k02 * k02 + k12 * k12);
+    m.t00 = (m.theta * m.theta - kSqSum) / (16.0 * PI);
+    return m;
+  }
+
+  // metricType == 3 (Twin Asymmetric Multi-Bubble): sample baked 3D volume inside untapered region
   let ext = max(uVolMeta.extent_R_sigma_vs.x, 2.0);
   let maxC = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
 
-  if (maxC >= ext * 0.96) {
+  if (maxC >= ext * 0.92) {
     m.beta = vec3f(0.0, 0.0, wc.comovingShiftZ);
     m.dBdx = vec3f(0.0);
     m.dBdy = vec3f(0.0);
@@ -228,6 +355,7 @@ fn evalEquatorialT00Slice(pCross: vec3f, E: f32) -> vec4f {
 struct GeodesicDeriv {
   dp    : vec3f,
   dk    : vec3f,
+  beta  : vec3f,
   theta : f32,
   t00   : f32,
   rEff  : f32,
@@ -245,6 +373,7 @@ fn evalGeodesicRHS(pos: vec3f, k: vec3f, wc: WarpConsts) -> GeodesicDeriv {
     -(k.x * m.dBdy.x + k.y * m.dBdy.y + k.z * m.dBdy.z),
     -(k.x * m.dBdz.x + k.y * m.dBdz.y + k.z * m.dBdz.z)
   );
+  d.beta = m.beta;
   d.theta = m.theta;
   d.t00 = m.t00;
   d.rEff = m.rEff;
@@ -276,7 +405,7 @@ fn hash33f(pIn: vec3f) -> vec3f {
   return fract((p.xxy + p.yxx) * p.zyx);
 }
 
-fn evalSpectralStarLayer(dir: vec3f, scale: f32, densityThresh: f32, boost: f32, pixelFw: f32, gEff: f32, spectralClass: i32) -> vec3f {
+fn evalSpectralStarLayer(dir: vec3f, scale: f32, densityThresh: f32, boost: f32, pixelFw: f32, gEff: f32, beam: f32, spectralClass: i32) -> vec3f {
   let p = dir * scale;
   let cell = floor(p);
   let rnd = hash33f(cell);
@@ -320,8 +449,6 @@ fn evalSpectralStarLayer(dir: vec3f, scale: f32, densityThresh: f32, boost: f32,
 
   let tObs = tEmit * gEff;
   let col = sampleBlackbody(tObs);
-  let beamRaw = pow(clamp(gEff, 0.18, 3.6), 1.35);
-  let beam = beamRaw / (1.0 + 0.14 * beamRaw);
 
   let energyComp = 1.0 / (1.0 + fw * 6.0);
   let lum = (0.12 + 3.6 * mag) * boost * energyComp * bandpassGain * beam;
@@ -505,10 +632,12 @@ fn sampleSkyBackground(
 
   if (skyMode == 0 || skyMode == 2) {
     let starGain = select(1.05, 0.75, skyMode == 0);
-    let microStars = evalSpectralStarLayer(dir, 95.0,  0.908, 1.05 * starGain, dirFw, gEff, 0)
-                   + evalSpectralStarLayer(dir, 195.0, 0.882, 0.48 * starGain, dirFw, gEff, 0)
-                   + evalSpectralStarLayer(dir, 125.0, 0.892, 1.25 * starGain, dirFw, gEff, 1)
-                   + evalSpectralStarLayer(dir, 140.0, 0.905, 1.00 * starGain, dirFw, gEff, 2);
+    let beamRaw = pow(clamp(gEff, 0.18, 3.6), 1.35);
+    let starBeam = beamRaw / (1.0 + 0.14 * beamRaw);
+    let microStars = evalSpectralStarLayer(dir, 95.0,  0.908, 1.05 * starGain, dirFw, gEff, starBeam, 0)
+                   + evalSpectralStarLayer(dir, 195.0, 0.882, 0.48 * starGain, dirFw, gEff, starBeam, 0)
+                   + evalSpectralStarLayer(dir, 125.0, 0.892, 1.25 * starGain, dirFw, gEff, starBeam, 1)
+                   + evalSpectralStarLayer(dir, 140.0, 0.905, 1.00 * starGain, dirFw, gEff, starBeam, 2);
     skyLin += microStars;
   }
 
@@ -589,7 +718,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   wc.R = R;
   wc.invR = invR;
   wc.sigma = sigma;
-  wc.sigma2 = sigma2;
   wc.v_s = v_s;
   wc.frameBlend = frameBlend;
   wc.extShiftZ = (1.0 - frameBlend) * v_s;
@@ -635,6 +763,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   var pos = u.camPos_metric.xyz;
   var k = -rayDir;
+  let invVolSpan = 0.5 / volExtent;
+
+  var p0Init : f32 = -1.0;
+  if (frameBlend > 0.5) {
+    let mInit = evalMetric(pos, wc);
+    p0Init = dot(mInit.beta, k) - length(k);
+  }
 
   var radiance = vec3f(0.0);
   var transmittance : f32 = 1.0;
@@ -653,15 +788,56 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
                      abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&
                      abs(floor(in.pos.y) - uProbeReq.y) < 0.5;
 
-  if (frameBlend < 0.01 && length(pos) > escapeR) {
-    let tClose = -dot(pos, rayDir);
-    if (tClose <= 0.0) {
-      escaped = true;
-      runLoop = false;
-      if (sliceOverlayOn && abs(rayDir.y) > 1e-5) {
-        let tPlane = -pos.y / rayDir.y;
-        if (tPlane > 0.0) {
-          let pPlane = pos + rayDir * tPlane;
+  if (length(pos) > escapeR) {
+    let vOuterRaw = rayDir + vec3f(0.0, 0.0, wc.comovingShiftZ);
+    let vOuterLen = length(vOuterRaw);
+    if (vOuterLen > 1e-4) {
+      let outerDir = vOuterRaw / vOuterLen;
+      let tClose = -dot(pos, outerDir);
+      var sliceMaxT : f32 = -1.0;
+      if (tClose <= 0.0) {
+        escaped = true;
+        runLoop = false;
+        sliceMaxT = 1e9;
+      } else {
+        let b2 = dot(pos, pos) - tClose * tClose;
+        if (b2 >= escapeR * escapeR) {
+          escaped = true;
+          runLoop = false;
+          sliceMaxT = 1e9;
+          if (starStreaks > 0.001 && b2 < dustR * dustR) {
+            let halfChord = sqrt(dustR * dustR - b2);
+            let tStart = max(0.0, tClose - halfChord);
+            let tEnd = tClose + halfChord;
+            let dtDust = (tEnd - tStart) / 16.0;
+            for (var s: i32 = 0; s < 16; s++) {
+              let tS = tStart + (f32(s) + bn.x) * dtDust;
+              let dPos = pos + outerDir * tS;
+              radiance += transmittance * evalDustStreak(dPos, length(dPos), 1.0, wc, starStreaks) * dtDust;
+            }
+          }
+        } else {
+          let tEntEsc = tClose - sqrt(escapeR * escapeR - b2);
+          sliceMaxT = tEntEsc;
+          if (starStreaks > 0.001 && b2 < dustR * dustR) {
+            let tEntDust = max(0.0, tClose - sqrt(dustR * dustR - b2));
+            if (tEntEsc > tEntDust) {
+              let dtDust = (tEntEsc - tEntDust) / 12.0;
+              for (var s: i32 = 0; s < 12; s++) {
+                let tS = tEntDust + (f32(s) + bn.x) * dtDust;
+                let dPos = pos + outerDir * tS;
+                radiance += transmittance * evalDustStreak(dPos, length(dPos), 1.0, wc, starStreaks) * dtDust;
+              }
+            }
+          }
+          pos = pos + outerDir * tEntEsc;
+        }
+      }
+      if (sliceOverlayOn && sliceMaxT > 0.0 && abs(outerDir.y) > 1e-5) {
+        let startPos = u.camPos_metric.xyz;
+        let tPlane = -startPos.y / outerDir.y;
+        if (tPlane > 0.0 && tPlane < sliceMaxT) {
+          let pPlane = startPos + outerDir * tPlane;
           let sl = evalEquatorialT00Slice(pPlane, volExtent);
           if (sl.a > 1e-4) {
             radiance += transmittance * sl.rgb;
@@ -678,77 +854,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
           }
         }
       }
-    } else {
-      let b2 = dot(pos, pos) - tClose * tClose;
-      if (b2 >= escapeR * escapeR) {
-        escaped = true;
-        runLoop = false;
-        if (sliceOverlayOn && abs(rayDir.y) > 1e-5) {
-          let tPlane = -pos.y / rayDir.y;
-          if (tPlane > 0.0) {
-            let pPlane = pos + rayDir * tPlane;
-            let sl = evalEquatorialT00Slice(pPlane, volExtent);
-            if (sl.a > 1e-4) {
-              radiance += transmittance * sl.rgb;
-              transmittance *= (1.0 - sl.a);
-              if (isProbePixel) {
-                let evPl = evalMetric(pPlane, wc);
-                probeBestPos = pPlane;
-                probeBestT00 = evPl.t00;
-                probeBestTheta = evPl.theta;
-                probeBestBeta = evPl.beta;
-                probeBestREff = evPl.rEff;
-                probeHitMask |= 8u;
-              }
-            }
-          }
-        }
-        if (starStreaks > 0.001 && b2 < dustR * dustR) {
-          let halfChord = sqrt(dustR * dustR - b2);
-          let tStart = max(0.0, tClose - halfChord);
-          let tEnd = tClose + halfChord;
-          let dtDust = (tEnd - tStart) / 16.0;
-          for (var s: i32 = 0; s < 16; s++) {
-            let tS = tStart + (f32(s) + bn.x) * dtDust;
-            let dPos = pos + rayDir * tS;
-            radiance += transmittance * evalDustStreak(dPos, length(dPos), 1.0, wc, starStreaks) * dtDust;
-          }
-        }
-      } else {
-        let tEntEsc = tClose - sqrt(escapeR * escapeR - b2);
-        if (sliceOverlayOn && abs(rayDir.y) > 1e-5) {
-          let tPlane = -pos.y / rayDir.y;
-          if (tPlane > 0.0 && tPlane < tEntEsc) {
-            let pPlane = pos + rayDir * tPlane;
-            let sl = evalEquatorialT00Slice(pPlane, volExtent);
-            if (sl.a > 1e-4) {
-              radiance += transmittance * sl.rgb;
-              transmittance *= (1.0 - sl.a);
-              if (isProbePixel) {
-                let evPl = evalMetric(pPlane, wc);
-                probeBestPos = pPlane;
-                probeBestT00 = evPl.t00;
-                probeBestTheta = evPl.theta;
-                probeBestBeta = evPl.beta;
-                probeBestREff = evPl.rEff;
-                probeHitMask |= 8u;
-              }
-            }
-          }
-        }
-        if (starStreaks > 0.001 && b2 < dustR * dustR) {
-          let tEntDust = max(0.0, tClose - sqrt(dustR * dustR - b2));
-          if (tEntEsc > tEntDust) {
-            let dtDust = (tEntEsc - tEntDust) / 12.0;
-            for (var s: i32 = 0; s < 12; s++) {
-              let tS = tEntDust + (f32(s) + bn.x) * dtDust;
-              let dPos = pos + rayDir * tS;
-              radiance += transmittance * evalDustStreak(dPos, length(dPos), 1.0, wc, starStreaks) * dtDust;
-            }
-          }
-        }
-        pos = pos + rayDir * tEntEsc;
-      }
     }
   }
 
@@ -762,19 +867,39 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     }
 
     let r = length(pos);
-    // Flat-space inner core analytic jump (skipped for Lentz & Twin, stays strictly inside rFlatIn < rDustInner)
-    if (metricType < 2 && wc.rFlatIn > 0.25 && r < wc.rFlatIn - 0.05) {
+    // Flat-space inner core analytic jump (Alcubierre, Natario, and Lentz inner core; checks equatorial slice)
+    let rFlatLimit = select(wc.rFlatIn, wc.rFlatIn * 0.8, metricType == 2);
+    if (metricType <= 2 && rFlatLimit > 0.25 && r < rFlatLimit - 0.05) {
       let kHat = k / max(kLen, 1e-6);
       let vFlat = -kHat + vec3f(0.0, 0.0, -wc.extShiftZ);
       let vFlatLen = length(vFlat);
       if (vFlatLen > 1e-4) {
         let vFlatDir = vFlat / vFlatLen;
         let bDot = dot(pos, vFlatDir);
-        let disc = bDot * bDot - (dot(pos, pos) - wc.rFlatIn * wc.rFlatIn);
+        let disc = bDot * bDot - (dot(pos, pos) - rFlatLimit * rFlatLimit);
         if (disc > 0.0) {
           let tExit = -bDot + sqrt(disc);
           if (tExit > 0.05) {
-            pos += vFlatDir * tExit;
+            let posJump = pos + vFlatDir * tExit;
+            if (sliceOverlayOn && transmittance > 0.01 && pos.y * posJump.y <= 0.0 && abs(posJump.y - pos.y) > 1e-6) {
+              let tCross = clamp(-pos.y / (posJump.y - pos.y), 0.0, 1.0);
+              let pCross = mix(pos, posJump, tCross);
+              let sl = evalEquatorialT00Slice(pCross, volExtent);
+              if (sl.a > 1e-4) {
+                radiance += transmittance * sl.rgb;
+                transmittance *= (1.0 - sl.a);
+                if (isProbePixel) {
+                  let sm = evalMetric(pCross, wc);
+                  probeBestPos = pCross;
+                  probeBestT00 = sm.t00;
+                  probeBestTheta = sm.theta;
+                  probeBestBeta = sm.beta;
+                  probeBestREff = sm.rEff;
+                  probeHitMask |= 8u;
+                }
+              }
+            }
+            pos = posJump;
             continue;
           }
         }
@@ -814,7 +939,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
       posNext = pos + (ds / 6.0) * (k1.dp + 2.0 * k2.dp + 2.0 * k3.dp + k4.dp);
       kNext = k + (ds / 6.0) * (k1.dk + 2.0 * k2.dk + 2.0 * k3.dk + k4.dk);
-      integratedNegTheta += (-0.5 * (k1.theta + k4.theta)) * ds;
+      integratedNegTheta += (-(k1.theta + 2.0 * k2.theta + 2.0 * k3.theta + k4.theta) / 6.0) * ds;
       endT00 = k4.t00;
       endTheta = k4.theta;
     }
@@ -824,13 +949,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     let kNextLen = length(kNext);
 
     if (isProbePixel && abs(k1.t00) > abs(probeBestT00)) {
-      let pm = evalMetric(pos, wc);
       probeBestPos = pos;
-      probeBestT00 = pm.t00;
-      probeBestTheta = pm.theta;
-      probeBestBeta = pm.beta;
-      probeBestREff = pm.rEff;
-      if (abs(pm.t00) > 1e-4) { probeHitMask |= 4u; }
+      probeBestT00 = k1.t00;
+      probeBestTheta = k1.theta;
+      probeBestBeta = k1.beta;
+      probeBestREff = k1.rEff;
+      if (abs(k1.t00) > 1e-4) { probeHitMask |= 4u; }
     }
 
     if (sliceOverlayOn && transmittance > 0.01 && pos.y * posNext.y <= 0.0 && abs(posNext.y - pos.y) > 1e-6) {
@@ -852,11 +976,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
       }
     }
 
-    let hasWall = (wallShimmer > 0.001) && (max(abs(k1.t00), abs(endT00)) > 1e-5 || max(abs(k1.theta), abs(endTheta)) > 1e-3);
+    let maxWallT00 = max(abs(k1.t00), abs(endT00));
+    let maxWallTheta = max(abs(k1.theta), abs(endTheta));
+    let hasWall = (wallShimmer > 0.001) && (maxWallT00 > 1e-5 || maxWallTheta > 1e-3);
     if (hasWall) {
-      let nVol = clamp(i32(ceil(segLen / 0.16)), 1, 5);
+      let strongWall = (maxWallT00 > 0.012) || (maxWallTheta > 0.15);
+      let nVol = select(1, clamp(i32(ceil(segLen / 0.16)), 1, 5), strongWall);
       let subLen = segLen / f32(nVol);
-      let invVolSpan = 0.5 / max(volExtent, 2.0);
       for (var vsIdx: i32 = 0; vsIdx < 5; vsIdx++) {
         if (vsIdx >= nVol) { break; }
         let subBn = fract(bnStep + f32(vsIdx) * 0.61803399);
@@ -866,11 +992,17 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         var t00Sub = mix(k1.t00, endT00, uSub);
         var thetaSub = mix(k1.theta, endTheta, uSub);
         if (nVol > 1) {
-          let maxSub = max(abs(sPos.x), max(abs(sPos.y), abs(sPos.z)));
-          if (maxSub < volExtent * 0.96) {
-            let evSub = textureSampleLevel(uEnergyVol, sWarpVol, sPos * invVolSpan + vec3f(0.5), 0.0);
-            t00Sub = evSub.x;
-            thetaSub = evSub.y;
+          if (metricType < 3) {
+            let mSub = evalMetric(sPos, wc);
+            t00Sub = mSub.t00;
+            thetaSub = mSub.theta;
+          } else {
+            let maxSub = max(abs(sPos.x), max(abs(sPos.y), abs(sPos.z)));
+            if (maxSub < volExtent * 0.92) {
+              let evSub = textureSampleLevel(uEnergyVol, sWarpVol, sPos * invVolSpan + vec3f(0.5), 0.0);
+              t00Sub = evSub.x;
+              thetaSub = evSub.y;
+            }
           }
         }
 
@@ -943,7 +1075,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
   let gRaw = select(
     exp(clamp(integratedNegTheta + v_s * (finalDir.z - rayDir.z), -2.4, 2.4)),
-    1.0 / kFinal,
+    max(-p0Init, 1e-6) / kFinal,
     frameBlend > 0.5
   );
   let gEff = mix(1.0, gRaw, dopplerStrength);

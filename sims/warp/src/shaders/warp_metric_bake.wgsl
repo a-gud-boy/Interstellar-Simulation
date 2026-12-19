@@ -53,9 +53,9 @@ fn evalTopHatShape(r: f32, R: f32, sigma: f32) -> ShapeVals {
 // couples a compressed leading bow soliton (z > 0) with a slightly wider trailing wake
 // soliton (z < 0) and helical toroidal recirculation, creating asymmetric positive/negative
 // T_00 lobes impossible to express with a single-center analytical formula.
-fn evalTwinBeta(pos: vec3<f32>, R: f32, sigma: f32, v_s: f32) -> vec4<f32> {
-  let rBowOrigin = vec3<f32>(0.0, 0.0, 0.42 * R);
-  let rSternOrigin = vec3<f32>(0.0, 0.0, -0.46 * R);
+fn evalTwinBeta(pos: vec3<f32>, R: f32, sigma: f32, v_s: f32, extent: f32) -> vec4<f32> {
+  let rBowOrigin = vec3<f32>(0.18 * R, 0.05 * R, 0.56 * R);
+  let rSternOrigin = vec3<f32>(-0.14 * R, -0.04 * R, -0.66 * R);
 
   let pBow = pos - rBowOrigin;
   let pStern = pos - rSternOrigin;
@@ -79,9 +79,11 @@ fn evalTwinBeta(pos: vec3<f32>, R: f32, sigma: f32, v_s: f32) -> vec4<f32> {
   let divStern = 0.18 * v_s * shStern.df * invDS;
   let azMix = 0.06 * v_s * (shBow.df - shStern.df);
 
-  let bx = (divBow + divStern) * pos.x - azMix * pos.y;
-  let by = (divBow + divStern) * pos.y + azMix * pos.x;
-  let bz = v_s * (combined / twinFar - 1.0);
+  let maxCoord = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
+  let boxAtten = 1.0 - smoothstep(0.92 * extent, 0.99 * extent, maxCoord);
+  let bx = ((divBow + divStern) * pos.x - azMix * pos.y) * boxAtten;
+  let by = ((divBow + divStern) * pos.y + azMix * pos.x) * boxAtten;
+  let bz = v_s * (combined / twinFar - 1.0) * boxAtten;
   let rEff = min(dBow * (1.0 / 0.68), dStern * (1.0 / 0.78));
   return vec4<f32>(bx, by, bz, rEff);
 }
@@ -105,9 +107,10 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
   let r2 = dot(pos, pos);
   let r = sqrt(r2);
 
-  // Smooth taper of lab-frame residual near the outer boundary of the baked box [0.92*E .. 0.99*E]
+  // Smooth taper of residual near outer box rim [0.96*E .. 0.995*E] for analytic metrics
+  // (Twin applies boxAtten inside evalTwinBeta before FD so derivatives match stored beta)
   let maxCoord = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
-  let boxAtten = 1.0 - smoothstep(0.92 * extent, 0.99 * extent, maxCoord);
+  let analyticAtten = 1.0 - smoothstep(0.96 * extent, 0.995 * extent, maxCoord);
 
   var beta = vec3<f32>(0.0);
   var dBdx = vec3<f32>(0.0);
@@ -216,19 +219,19 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
     t00 = (theta * theta - kSqSum) / (16.0 * PI);
     rEff = rL;
   } else {
-    // metricType == 3: Twin Asymmetric Multi-Bubble (central FD at bake time)
-    let cRes = evalTwinBeta(pos, R, sigma, v_s);
+    // metricType == 3: Twin Asymmetric Multi-Bubble (central FD at bake time; boxAtten baked in before FD)
+    let cRes = evalTwinBeta(pos, R, sigma, v_s, extent);
     beta = cRes.xyz;
     rEff = cRes.w;
 
     let h = max(0.015 * R, 0.012);
     let inv2h = 0.5 / h;
-    dBdx = (evalTwinBeta(pos + vec3<f32>(h, 0.0, 0.0), R, sigma, v_s).xyz -
-            evalTwinBeta(pos - vec3<f32>(h, 0.0, 0.0), R, sigma, v_s).xyz) * inv2h;
-    dBdy = (evalTwinBeta(pos + vec3<f32>(0.0, h, 0.0), R, sigma, v_s).xyz -
-            evalTwinBeta(pos - vec3<f32>(0.0, h, 0.0), R, sigma, v_s).xyz) * inv2h;
-    dBdz = (evalTwinBeta(pos + vec3<f32>(0.0, 0.0, h), R, sigma, v_s).xyz -
-            evalTwinBeta(pos - vec3<f32>(0.0, 0.0, h), R, sigma, v_s).xyz) * inv2h;
+    dBdx = (evalTwinBeta(pos + vec3<f32>(h, 0.0, 0.0), R, sigma, v_s, extent).xyz -
+            evalTwinBeta(pos - vec3<f32>(h, 0.0, 0.0), R, sigma, v_s, extent).xyz) * inv2h;
+    dBdy = (evalTwinBeta(pos + vec3<f32>(0.0, h, 0.0), R, sigma, v_s, extent).xyz -
+            evalTwinBeta(pos - vec3<f32>(0.0, h, 0.0), R, sigma, v_s, extent).xyz) * inv2h;
+    dBdz = (evalTwinBeta(pos + vec3<f32>(0.0, 0.0, h), R, sigma, v_s, extent).xyz -
+            evalTwinBeta(pos - vec3<f32>(0.0, 0.0, h), R, sigma, v_s, extent).xyz) * inv2h;
 
     theta = -(dBdx.x + dBdy.y + dBdz.z);
     let k01 = 0.5 * (dBdx.y + dBdy.x);
@@ -239,10 +242,11 @@ fn cs_bake(@builtin(global_invocation_id) gid: vec3<u32>) {
     t00 = (theta * theta - kSqSum) / (16.0 * PI);
   }
 
-  beta *= boxAtten;
-  theta = clamp(theta * boxAtten, -60000.0, 60000.0);
-  t00 = clamp(t00 * boxAtten, -60000.0, 60000.0);
-  kSqSum = clamp(kSqSum * boxAtten, 0.0, 60000.0);
+  let outAtten = select(analyticAtten, 1.0, metricType == 3);
+  beta *= outAtten;
+  theta = clamp(theta * outAtten, -60000.0, 60000.0);
+  t00 = clamp(t00 * outAtten, -60000.0, 60000.0);
+  kSqSum = clamp(kSqSum * outAtten, 0.0, 60000.0);
 
   textureStore(uOutShift, gid, vec4<f32>(beta, rEff));
   textureStore(uOutEnergy, gid, vec4<f32>(t00, theta, kSqSum, 0.0));

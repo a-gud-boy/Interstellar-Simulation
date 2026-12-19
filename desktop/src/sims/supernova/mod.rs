@@ -593,7 +593,7 @@ pub struct SupernovaSim {
     remnant_lut_tex: wgpu::Texture,
     bake_bg: wgpu::BindGroup,
     extra_bg: wgpu::BindGroup,
-    last_bake_sig: Option<[f32; 11]>,
+    last_bake_sig: Option<[f32; 9]>,
 }
 
 impl SupernovaSim {
@@ -674,7 +674,7 @@ impl SupernovaSim {
             ],
         });
 
-        let mut sim = Self {
+        Self {
             active_preset: Some(0),
             shock_age: p.shock_age,
             bipolar_power: p.bipolar_power,
@@ -713,17 +713,7 @@ impl SupernovaSim {
             bake_bg,
             extra_bg,
             last_bake_sig: None,
-        };
-
-        let mut init_enc = assets
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("init-supernova-remnant-bake"),
-            });
-        sim.ensure_remnant_lut_baked(assets, &mut init_enc);
-        assets.queue.submit([init_enc.finish()]);
-
-        sim
+        }
     }
 
     pub fn remnant_lut_texture(&self) -> &wgpu::Texture {
@@ -744,11 +734,10 @@ impl SupernovaSim {
         let shell_thickness = self.shell_thickness.clamp(0.3, 2.5);
         let emission_gain = self.emission_gain.max(0.0);
         let bipolar_power = self.bipolar_power.clamp(0.0, 2.5);
-        let curtain_weight = self.curtain_weight.clamp(0.0, 1.0);
-        let filament_contrast = self.filament_contrast.max(0.1);
         let expansion_speed = self.expansion_speed.max(0.0);
         let adv = self.sim_time * expansion_speed * 0.028;
 
+        // Exclude unread curtain_weight & filament_contrast; relax adv threshold to 0.025
         let sig = [
             shock_age_norm,
             r_shock,
@@ -758,17 +747,15 @@ impl SupernovaSim {
             shell_thickness,
             emission_gain,
             bipolar_power,
-            curtain_weight,
-            filament_contrast,
             adv,
         ];
 
         if let Some(prev) = self.last_bake_sig {
-            let static_changed = sig[..10]
+            let static_changed = sig[..8]
                 .iter()
-                .zip(prev[..10].iter())
+                .zip(prev[..8].iter())
                 .any(|(a, b)| (a - b).abs() > 1e-4);
-            let adv_changed = (sig[10] - prev[10]).abs() >= 0.006;
+            let adv_changed = (sig[8] - prev[8]).abs() >= 0.025;
             if !static_changed && !adv_changed {
                 return;
             }
@@ -783,7 +770,7 @@ impl SupernovaSim {
                 rt_turbulence,
             ],
             dust_bok_thick_emit: [dust_opacity, bok_density, shell_thickness, emission_gain],
-            morph_adv: [bipolar_power, curtain_weight, filament_contrast, adv],
+            morph_adv: [bipolar_power, 0.0, 0.0, adv],
             bounds_pad: [REMNANT_LUT_HALF_EXTENT_NORM, 0.0, 0.0, 0.0],
         };
         assets

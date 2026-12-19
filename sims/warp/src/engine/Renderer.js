@@ -52,6 +52,7 @@ export class Renderer extends BaseWebGPURenderer {
     this._energyIntegral = null;
     this._reduceStaging = [];
     this._reduceWriteIdx = 0;
+    this._pendingReduceDirty = false;
 
     // Locked 144 bytes = 9 vec4<f32> slots for WarpUniforms
     this._warpBufData = new ArrayBuffer(144);
@@ -330,44 +331,54 @@ export class Renderer extends BaseWebGPURenderer {
       this._lastVolExtent = extent;
     }
 
-    if (!metricChanged) return;
-    this._lastMetricSig = metricSig;
+    if (metricChanged) {
+      this._lastMetricSig = metricSig;
 
-    this._bakeBufData[0] = extent;
-    this._bakeBufData[1] = R;
-    this._bakeBufData[2] = sigma;
-    this._bakeBufData[3] = v_s;
-    this._bakeBufData[4] = METRIC_GRID_SIZE;
-    this._bakeBufData[5] = metricType;
-    this._bakeBufData[6] = 0.0;
-    this._bakeBufData[7] = 0.0;
-    this.device.queue.writeBuffer(this._bakeUbo, 0, this._bakeBufData);
+      this._bakeBufData[0] = extent;
+      this._bakeBufData[1] = R;
+      this._bakeBufData[2] = sigma;
+      this._bakeBufData[3] = v_s;
+      this._bakeBufData[4] = METRIC_GRID_SIZE;
+      this._bakeBufData[5] = metricType;
+      this._bakeBufData[6] = 0.0;
+      this._bakeBufData[7] = 0.0;
+      this.device.queue.writeBuffer(this._bakeUbo, 0, this._bakeBufData);
 
-    const bakePass = encoder.beginComputePass({ label: 'warp-metric-bake' });
-    bakePass.setPipeline(this.warpBakePipeline);
-    bakePass.setBindGroup(0, this.warpBakeBg);
-    const wg = METRIC_GRID_SIZE / 4;
-    bakePass.dispatchWorkgroups(wg, wg, wg);
-    bakePass.end();
+      const bakePass = encoder.beginComputePass({ label: 'warp-metric-bake-and-reduce' });
+      bakePass.setPipeline(this.warpBakePipeline);
+      bakePass.setBindGroup(0, this.warpBakeBg);
+      const wg = METRIC_GRID_SIZE / 4;
+      bakePass.dispatchWorkgroups(wg, wg, wg);
 
-    if (this.warpReduceTilesPipeline && this.warpReduceFinalPipeline && this.warpReduceBg) {
-      const redPass1 = encoder.beginComputePass({ label: 'warp-energy-reduce-tiles' });
-      redPass1.setPipeline(this.warpReduceTilesPipeline);
-      redPass1.setBindGroup(0, this.warpReduceBg);
-      redPass1.dispatchWorkgroups(6, 6, 6);
-      redPass1.end();
+      if (this.warpReduceTilesPipeline && this.warpReduceFinalPipeline && this.warpReduceBg) {
+        bakePass.setPipeline(this.warpReduceTilesPipeline);
+        bakePass.setBindGroup(0, this.warpReduceBg);
+        bakePass.dispatchWorkgroups(6, 6, 6);
 
-      const redPass2 = encoder.beginComputePass({ label: 'warp-energy-reduce-final' });
-      redPass2.setPipeline(this.warpReduceFinalPipeline);
-      redPass2.setBindGroup(0, this.warpReduceBg);
-      redPass2.dispatchWorkgroups(1, 1, 1);
-      redPass2.end();
+        bakePass.setPipeline(this.warpReduceFinalPipeline);
+        bakePass.setBindGroup(0, this.warpReduceBg);
+        bakePass.dispatchWorkgroups(1, 1, 1);
+        this._pendingReduceDirty = true;
+      }
+      bakePass.end();
+    }
 
-      const slot = this._reduceStaging[this._reduceWriteIdx];
-      if (slot && !slot.mapping) {
+    if (this._pendingReduceDirty && this._reduceStaging.length > 0) {
+      let chosenIdx = -1;
+      for (let i = 0; i < this._reduceStaging.length; i++) {
+        const idx = (this._reduceWriteIdx + i) % this._reduceStaging.length;
+        const cand = this._reduceStaging[idx];
+        if (cand && !cand.mapping && !cand.pendingCopy) {
+          chosenIdx = idx;
+          break;
+        }
+      }
+      if (chosenIdx >= 0) {
+        const slot = this._reduceStaging[chosenIdx];
         encoder.copyBufferToBuffer(this._reduceResultBuf, 0, slot.buf, 0, 16);
         slot.pendingCopy = true;
-        this._reduceWriteIdx = 1 - this._reduceWriteIdx;
+        this._reduceWriteIdx = (chosenIdx + 1) % this._reduceStaging.length;
+        this._pendingReduceDirty = false;
       }
     }
   }

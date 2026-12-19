@@ -4,6 +4,9 @@ pub mod presets;
 pub use physics::*;
 pub use presets::*;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::renderer::post::{PostFrameParams, PostTuning, TaaCameraFrame};
@@ -687,6 +690,25 @@ impl WarpCamera {
 
 const METRIC_GRID_SIZE: u32 = 96;
 const REDUCE_PARTIALS_COUNT: u64 = 216;
+const REDUCE_RING_LEN: usize = 2;
+
+const REDUCE_MAP_IDLE: u8 = 0;
+const REDUCE_MAP_PENDING: u8 = 1;
+const REDUCE_MAP_READY: u8 = 2;
+const REDUCE_MAP_FAILED: u8 = 3;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ReduceSlotState {
+    Idle,
+    CopyEncoded,
+    Mapping,
+}
+
+struct ReduceStagingSlot {
+    buffer: Arc<wgpu::Buffer>,
+    map_state: Arc<AtomicU8>,
+    state: ReduceSlotState,
+}
 
 pub struct WarpDriveSim {
     active_preset: Option<usize>,
@@ -729,11 +751,12 @@ pub struct WarpDriveSim {
     bake_bg: wgpu::BindGroup,
     _reduce_partials_buf: wgpu::Buffer,
     reduce_result_buf: wgpu::Buffer,
-    reduce_staging_buf: wgpu::Buffer,
+    reduce_ring: Vec<ReduceStagingSlot>,
+    reduce_write_idx: usize,
+    pending_reduce_copy: bool,
     reduce_bg: wgpu::BindGroup,
     last_metric_sig: Option<[f32; 4]>,
     last_slice_overlay: i32,
-    staging_copy_submitted: bool,
     last_integral: [f32; 4],
 }
 
@@ -795,12 +818,20 @@ impl WarpDriveSim {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let reduce_staging_buf = assets.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("warp-reduce-staging"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let mut reduce_ring = Vec::with_capacity(REDUCE_RING_LEN);
+        for idx in 0..REDUCE_RING_LEN {
+            let buffer = Arc::new(assets.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("warp-reduce-staging-{idx}")),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            reduce_ring.push(ReduceStagingSlot {
+                buffer,
+                map_state: Arc::new(AtomicU8::new(REDUCE_MAP_IDLE)),
+                state: ReduceSlotState::Idle,
+            });
+        }
 
         let vol_bg = assets.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("warp-vol-bg"),
@@ -905,11 +936,12 @@ impl WarpDriveSim {
             bake_bg,
             _reduce_partials_buf: reduce_partials_buf,
             reduce_result_buf,
-            reduce_staging_buf,
+            reduce_ring,
+            reduce_write_idx: 0,
+            pending_reduce_copy: false,
             reduce_bg,
             last_metric_sig: None,
             last_slice_overlay: -1,
-            staging_copy_submitted: false,
             last_integral: [0.0; 4],
         }
     }
@@ -919,18 +951,49 @@ impl WarpDriveSim {
     }
 
     pub fn poll_energy_integral(&mut self, assets: &SharedGpuAssets) -> [f32; 4] {
-        if self.staging_copy_submitted {
-            let slice = self.reduce_staging_buf.slice(..);
-            slice.map_async(wgpu::MapMode::Read, |_| {});
-            let _ = assets.device.poll(wgpu::PollType::wait_indefinitely());
-            if let Ok(view) = slice.get_mapped_range() {
-                let vals: &[f32] = bytemuck::cast_slice(&view);
-                if vals.len() >= 4 {
-                    self.last_integral.copy_from_slice(&vals[..4]);
-                }
+        let mut any_in_flight = false;
+        for slot in &mut self.reduce_ring {
+            if slot.state == ReduceSlotState::CopyEncoded {
+                slot.map_state.store(REDUCE_MAP_PENDING, Ordering::Release);
+                let map_state = slot.map_state.clone();
+                slot.buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        let next = if res.is_ok() {
+                            REDUCE_MAP_READY
+                        } else {
+                            REDUCE_MAP_FAILED
+                        };
+                        map_state.store(next, Ordering::Release);
+                    });
+                slot.state = ReduceSlotState::Mapping;
             }
-            self.reduce_staging_buf.unmap();
-            self.staging_copy_submitted = false;
+            if slot.state == ReduceSlotState::Mapping {
+                any_in_flight = true;
+            }
+        }
+        if any_in_flight {
+            let _ = assets.device.poll(wgpu::PollType::Poll);
+            for slot in &mut self.reduce_ring {
+                if slot.state != ReduceSlotState::Mapping {
+                    continue;
+                }
+                let st = slot.map_state.load(Ordering::Acquire);
+                if st != REDUCE_MAP_READY && st != REDUCE_MAP_FAILED {
+                    continue;
+                }
+                if st == REDUCE_MAP_READY {
+                    if let Ok(view) = slot.buffer.slice(..).get_mapped_range() {
+                        let vals: &[f32] = bytemuck::cast_slice(&view);
+                        if vals.len() >= 4 {
+                            self.last_integral.copy_from_slice(&vals[..4]);
+                        }
+                    }
+                    slot.buffer.unmap();
+                }
+                slot.map_state.store(REDUCE_MAP_IDLE, Ordering::Release);
+                slot.state = ReduceSlotState::Idle;
+            }
         }
         self.last_integral
     }
@@ -1596,41 +1659,43 @@ impl Simulation for WarpDriveSim {
             self.last_metric_sig = Some(metric_sig);
 
             {
-                let mut bp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("warp-metric-bake"),
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("warp-metric-bake-and-reduce"),
                     timestamp_writes: None,
                 });
-                bp.set_pipeline(&self.pipelines.bake_pipeline);
-                bp.set_bind_group(0, &self.bake_bg, &[]);
+                cp.set_pipeline(&self.pipelines.bake_pipeline);
+                cp.set_bind_group(0, &self.bake_bg, &[]);
                 let wg = METRIC_GRID_SIZE / 4;
-                bp.dispatch_workgroups(wg, wg, wg);
+                cp.dispatch_workgroups(wg, wg, wg);
+
+                cp.set_pipeline(&self.pipelines.reduce_tiles_pipeline);
+                cp.set_bind_group(0, &self.reduce_bg, &[]);
+                cp.dispatch_workgroups(6, 6, 6);
+
+                cp.set_pipeline(&self.pipelines.reduce_final_pipeline);
+                cp.set_bind_group(0, &self.reduce_bg, &[]);
+                cp.dispatch_workgroups(1, 1, 1);
             }
-            {
-                let mut rp1 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("warp-energy-reduce-tiles"),
-                    timestamp_writes: None,
-                });
-                rp1.set_pipeline(&self.pipelines.reduce_tiles_pipeline);
-                rp1.set_bind_group(0, &self.reduce_bg, &[]);
-                rp1.dispatch_workgroups(6, 6, 6);
+            self.pending_reduce_copy = true;
+        }
+
+        if self.pending_reduce_copy {
+            let ring_len = self.reduce_ring.len();
+            let chosen = (0..ring_len)
+                .map(|i| (self.reduce_write_idx + i) % ring_len)
+                .find(|&idx| self.reduce_ring[idx].state == ReduceSlotState::Idle);
+            if let Some(idx) = chosen {
+                encoder.copy_buffer_to_buffer(
+                    &self.reduce_result_buf,
+                    0,
+                    &self.reduce_ring[idx].buffer,
+                    0,
+                    16,
+                );
+                self.reduce_ring[idx].state = ReduceSlotState::CopyEncoded;
+                self.reduce_write_idx = (idx + 1) % ring_len;
+                self.pending_reduce_copy = false;
             }
-            {
-                let mut rp2 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("warp-energy-reduce-final"),
-                    timestamp_writes: None,
-                });
-                rp2.set_pipeline(&self.pipelines.reduce_final_pipeline);
-                rp2.set_bind_group(0, &self.reduce_bg, &[]);
-                rp2.dispatch_workgroups(1, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(
-                &self.reduce_result_buf,
-                0,
-                &self.reduce_staging_buf,
-                0,
-                16,
-            );
-            self.staging_copy_submitted = true;
         }
 
         let ubo_data = self.build_uniforms(render_width, render_height, frame_index, jitter);

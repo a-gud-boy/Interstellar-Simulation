@@ -118,67 +118,6 @@ pub fn eval_warp_metric(
     let _shift_z = -(1.0 - frame_blend.clamp(0.0, 1.0)) * vs;
 
     if metric_type == 1 {
-        if metric_type == 3 {
-            const TWIN_FAR: f64 = 0.62 + 0.56 - 0.18 * 0.62 * 0.56;
-            let eval_twin = |px: f64, py: f64, pz: f64| -> [f64; 3] {
-                let (bx_o, by_o, bz_o) = (0.18 * big_r, 0.05 * big_r, 0.56 * big_r);
-                let (sx_o, sy_o, sz_o) = (-0.14 * big_r, -0.04 * big_r, -0.66 * big_r);
-                let d_bow = (((px - bx_o) * 1.15).powi(2)
-                    + ((py - by_o) * 1.15).powi(2)
-                    + ((pz - bz_o) * 0.92).powi(2))
-                .sqrt();
-                let d_stern = (((px - sx_o) * 0.92).powi(2)
-                    + ((py - sy_o) * 0.92).powi(2)
-                    + ((pz - sz_o) * 1.08).powi(2))
-                .sqrt();
-                let sh_bow = eval_shape(d_bow, 0.68 * big_r, sigma * 1.15);
-                let sh_stern = eval_shape(d_stern, 0.78 * big_r, sigma * 0.95);
-                let w_bow = 0.62 * (1.0 - sh_bow.f);
-                let w_stern = 0.56 * (1.0 - sh_stern.f);
-                let combined = (w_bow + w_stern - 0.18 * w_bow * w_stern).clamp(0.0, 1.15);
-                let inv_db = 1.0 / d_bow.max(0.12 * big_r);
-                let inv_ds = 1.0 / d_stern.max(0.12 * big_r);
-                let div_bow = -0.24 * vs * sh_bow.df * inv_db;
-                let div_stern = 0.18 * vs * sh_stern.df * inv_ds;
-                let az_mix = 0.06 * vs * (sh_bow.df - sh_stern.df);
-                [
-                    (div_bow + div_stern) * px - az_mix * py,
-                    (div_bow + div_stern) * py + az_mix * px,
-                    vs * (combined / TWIN_FAR - 1.0),
-                ]
-            };
-            let h = (0.015 * big_r).max(0.012);
-            let inv2h = 0.5 / h;
-            let xp = eval_twin(x + h, y, z);
-            let xm = eval_twin(x - h, y, z);
-            let yp = eval_twin(x, y + h, z);
-            let ym = eval_twin(x, y - h, z);
-            let zp = eval_twin(x, y, z + h);
-            let zm = eval_twin(x, y, z - h);
-
-            let j00 = (xp[0] - xm[0]) * inv2h;
-            let j10 = (xp[1] - xm[1]) * inv2h;
-            let j20 = (xp[2] - xm[2]) * inv2h;
-            let j01 = (yp[0] - ym[0]) * inv2h;
-            let j11 = (yp[1] - ym[1]) * inv2h;
-            let j21 = (yp[2] - ym[2]) * inv2h;
-            let j02 = (zp[0] - zm[0]) * inv2h;
-            let j12 = (zp[1] - zm[1]) * inv2h;
-            let j22 = (zp[2] - zm[2]) * inv2h;
-
-            let k = j00 + j11 + j22;
-            let theta = -k;
-            let k01 = 0.5 * (j01 + j10);
-            let k02 = 0.5 * (j02 + j20);
-            let k12 = 0.5 * (j12 + j21);
-            let k_sq_sum =
-                j00 * j00 + j11 * j11 + j22 * j22 + 2.0 * (k01 * k01 + k02 * k02 + k12 * k12);
-            return WarpMetricEval {
-                theta,
-                t00: (k * k - k_sq_sum) * INV_16_PI,
-            };
-        }
-
         let r = (x * x + y * y + z * z).sqrt();
         let shape = eval_shape(r, big_r, sigma);
         let h = shape.df_over_r;

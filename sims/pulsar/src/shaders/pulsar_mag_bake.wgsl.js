@@ -19,11 +19,18 @@ fn cs_bake(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let uvw = (vec3f(id) + vec3f(0.5)) / vec3f(dims);
-  let magHalf = max(b.magHalf_pad.x, 7.5);
+  let magHalf = max(b.magHalf_pad.x, 3.5);
   let pRot = (uvw * 2.0 - 1.0) * magHalf;
 
+  let rLightCylVis = max(b.obl_twist_lc_dens.z, 1.5);
+  let rMagLoopMax = rLightCylVis * 1.14;
+  let rSheetMin = 0.80 * rLightCylVis;
+  let rSheetMax = min(rLightCylVis * 1.45, 10.5);
+  let rMagOuter = max(rMagLoopMax, rSheetMax);
+
+  // Early-out inside stellar crust or outside active magnetosphere/sheet sphere (skips 56%-84% of voxels)
   let r2 = dot(pRot, pRot);
-  if (r2 < 1.0) {
+  if (r2 < 1.0 || r2 > rMagOuter * rMagOuter) {
     textureStore(uOutMagVol, vec3i(id), vec4f(0.0));
     return;
   }
@@ -32,15 +39,10 @@ fn cs_bake(@builtin(global_invocation_id) id: vec3u) {
 
   let obliquityRad = b.obl_twist_lc_dens.x;
   let twistShear = max(b.obl_twist_lc_dens.y, 0.0);
-  let rLightCylVis = max(b.obl_twist_lc_dens.z, 1.5);
   let plasmaDensity = max(b.obl_twist_lc_dens.w, 0.0);
   let sinObl = sin(obliquityRad);
   let cosObl = cos(obliquityRad);
-  let twistFactor = smoothstep(0.60, 1.85, twistShear);
   let invSepW = 1.0 / max(rLightCylVis * 0.11, 0.34);
-  let rMagLoopMax = rLightCylVis * 1.14;
-  let rSheetMin = 0.80 * rLightCylVis;
-  let rSheetMax = min(rLightCylVis * 1.45, 10.5);
 
   let zM = pRot.x * sinObl + pRot.y * cosObl;
   let xM = pRot.x * cosObl - pRot.y * sinObl;
@@ -54,13 +56,8 @@ fn cs_bake(@builtin(global_invocation_id) id: vec3u) {
   var loopDensity : f32 = 0.0;
   var filamentCore : f32 = 0.0;
   var sheetDensity : f32 = 0.0;
-  var coronaDensity : f32 = 0.0;
-
-  if (r < 2.05) {
-    let coronaRad = smoothstep(1.01, 1.035, r) * exp(-min((r - 1.0) * 5.4, 40.0));
-    let poleBoost = 0.75 + 0.55 * abs(cosThetaM);
-    coronaDensity = coronaRad * poleBoost * (0.18 + 0.12 * plasmaDensity);
-  }
+  // Sub-voxel stellar corona is evaluated analytically in pulsar.wgsl to avoid limb staircasing
+  let coronaDensity : f32 = 0.0;
 
   if (L > 1.04 && L < rMagLoopMax) {
     let logL = log(L);

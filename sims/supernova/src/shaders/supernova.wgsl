@@ -133,7 +133,15 @@ fn evalMicroStarLayer(dir: vec3f, scale: f32, densityThresh: f32, boost: f32, pi
   return col * (core * lum);
 }
 
-fn sampleSkyBackground(rawDir: vec3f, skyIntensity: f32, skyMode: i32, skyRot: vec2f) -> vec3f {
+struct SkyGradData {
+  dir   : vec3f,
+  uv    : vec2f,
+  dUVdx : vec2f,
+  dUVdy : vec2f,
+  dirFw : f32,
+};
+
+fn computeSkyGrad(rawDir: vec3f, skyRot: vec2f) -> SkyGradData {
   let dir = normalize(rotateSkyDir(rawDir, skyRot));
 
   let u1 = atan2(dir.z, dir.x) * INV_TAU + 0.5;
@@ -146,16 +154,21 @@ fn sampleSkyBackground(rawDir: vec3f, skyIntensity: f32, skyMode: i32, skyRot: v
   let dx2 = dpdx(uv2);
   let dy2 = dpdy(uv2);
 
-  let dUVdx = clamp(vec2f(select(dx2.x, dx1.x, abs(dx1.x) < abs(dx2.x)), dx1.y), vec2f(-0.38), vec2f(0.38));
-  let dUVdy = clamp(vec2f(select(dy2.x, dy1.x, abs(dy1.x) < abs(dy2.x)), dy1.y), vec2f(-0.38), vec2f(0.38));
-  let dirFw = min(length(fwidth(dir)), 0.12);
+  var sg: SkyGradData;
+  sg.dir = dir;
+  sg.uv = vec2f(uv1.x, clamp(uv1.y, 0.005, 0.995));
+  sg.dUVdx = clamp(vec2f(select(dx2.x, dx1.x, abs(dx1.x) < abs(dx2.x)), dx1.y), vec2f(-0.38), vec2f(0.38));
+  sg.dUVdy = clamp(vec2f(select(dy2.x, dy1.x, abs(dy1.x) < abs(dy2.x)), dy1.y), vec2f(-0.38), vec2f(0.38));
+  sg.dirFw = min(length(fwidth(dir)), 0.12);
+  return sg;
+}
 
-  let sampleUv = vec2f(uv1.x, clamp(uv1.y, 0.005, 0.995));
+fn sampleSkyBackground(sg: SkyGradData, skyIntensity: f32, skyMode: i32) -> vec3f {
   var mapSrgb : vec3f;
   if (skyMode == 2) {
-    mapSrgb = textureSampleGrad(uProcSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
+    mapSrgb = textureSampleGrad(uProcSkyMap, sSky, sg.uv, sg.dUVdx, sg.dUVdy).rgb;
   } else {
-    mapSrgb = textureSampleGrad(uSkyMap, sSky, sampleUv, dUVdx, dUVdy).rgb;
+    mapSrgb = textureSampleGrad(uSkyMap, sSky, sg.uv, sg.dUVdx, sg.dUVdy).rgb;
   }
   var skyLin = pow(max(mapSrgb, vec3f(0.0)), vec3f(2.2));
 
@@ -167,8 +180,8 @@ fn sampleSkyBackground(rawDir: vec3f, skyIntensity: f32, skyMode: i32, skyRot: v
 
   if (skyMode == 0 || skyMode == 2) {
     let starGain = select(1.05, 0.75, skyMode == 0);
-    skyLin += evalMicroStarLayer(dir, 95.0,  0.908, 0.95 * starGain, dirFw)
-            + evalMicroStarLayer(dir, 195.0, 0.882, 0.42 * starGain, dirFw);
+    skyLin += evalMicroStarLayer(sg.dir, 95.0,  0.908, 0.95 * starGain, sg.dirFw)
+            + evalMicroStarLayer(sg.dir, 195.0, 0.882, 0.42 * starGain, sg.dirFw);
   }
 
   return skyLin * max(skyIntensity, 0.0);
@@ -178,35 +191,42 @@ fn sampleSkyBackground(rawDir: vec3f, skyIntensity: f32, skyMode: i32, skyRot: v
 // 2. DUAL-LOBE HENYEY-GREENSTEIN & WRENNINGE MULTI-OCTAVE SCATTERING
 // ============================================================================
 
-fn evalHG(cosTheta: f32, g: f32) -> f32 {
+struct WrenningeConsts {
+  g1          : vec4f,
+  g2          : vec4f,
+  onePlusG1Sq : vec4f,
+  onePlusG2Sq : vec4f,
+  k1          : vec4f,
+  k2          : vec4f,
+};
+
+fn makeWrenningeConsts(g: f32) -> WrenningeConsts {
   let gc = clamp(g, -0.95, 0.95);
-  let mu = clamp(cosTheta, -1.0, 1.0);
-  let denom = max(1.0 + gc * gc - 2.0 * gc * mu, 1e-4);
-  let invS = inverseSqrt(denom);
-  return ((1.0 - gc * gc) * INV_4_PI) * (invS * invS * invS);
+  let aPow = vec4f(1.0, 0.55, 0.3025, 0.166375);
+  let cPow = vec4f(1.0, 0.65, 0.4225, 0.274625);
+  let g1 = clamp(gc * cPow, vec4f(-0.95), vec4f(0.95));
+  let g2 = clamp(-0.35 * g1, vec4f(-0.55), vec4f(0.55));
+  let g1Sq = g1 * g1;
+  let g2Sq = g2 * g2;
+
+  var wc: WrenningeConsts;
+  wc.g1 = g1;
+  wc.g2 = g2;
+  wc.onePlusG1Sq = vec4f(1.0) + g1Sq;
+  wc.onePlusG2Sq = vec4f(1.0) + g2Sq;
+  wc.k1 = (vec4f(1.0) - g1Sq) * (INV_4_PI * 0.82) * aPow;
+  wc.k2 = (vec4f(1.0) - g2Sq) * (INV_4_PI * 0.18) * aPow;
+  return wc;
 }
 
-fn evalDualHG(cosTheta: f32, g: f32) -> f32 {
-  let g1 = clamp(g, -0.95, 0.95);
-  let g2 = clamp(-0.35 * g1, -0.55, 0.55);
-  return 0.82 * evalHG(cosTheta, g1) + 0.18 * evalHG(cosTheta, g2);
-}
-
-fn evalWrenningeMultiScatter(tauShadow: f32, cosTheta: f32, g: f32) -> f32 {
+fn evalWrenningeMultiScatter(tauShadow: f32, cosTheta: f32, wc: WrenningeConsts) -> f32 {
   let tau = max(tauShadow, 0.0);
-  let gc = clamp(g, -0.95, 0.95);
-  var sum : f32 = 0.0;
-  var aPow : f32 = 1.0;
-  var bPow : f32 = 1.0;
-  var cPow : f32 = 1.0;
-  for (var oct: i32 = 0; oct < 4; oct++) {
-    let extAtten = exp(-min(bPow * tau, 40.0));
-    sum += aPow * extAtten * evalDualHG(cosTheta, gc * cPow);
-    aPow *= 0.55;
-    bPow *= 0.48;
-    cPow *= 0.65;
-  }
-  return sum;
+  let mu2 = 2.0 * clamp(cosTheta, -1.0, 1.0);
+  let extAtten = exp(-min(vec4f(1.0, 0.48, 0.2304, 0.110592) * tau, vec4f(40.0)));
+  let invS1 = inverseSqrt(max(wc.onePlusG1Sq - mu2 * wc.g1, vec4f(1e-4)));
+  let invS2 = inverseSqrt(max(wc.onePlusG2Sq - mu2 * wc.g2, vec4f(1e-4)));
+  let phase = wc.k1 * (invS1 * invS1 * invS1) + wc.k2 * (invS2 * invS2 * invS2);
+  return dot(extAtten, phase);
 }
 
 // ============================================================================
@@ -290,6 +310,20 @@ fn evalVolumeSample(
   );
   let uMorph = u / max(polarStretch, 0.55);
 
+  let nearJet = (sc.jetPower > 0.02)
+             && (absZNorm >= 0.08 && absZNorm <= 2.35)
+             && (rhoNorm <= 0.36 + 0.14 * absZNorm);
+  let nearRing = (sc.ringStrength > 0.02)
+              && (absZNorm <= 1.15)
+              && (rhoNorm >= 0.62 && rhoNorm <= 1.48);
+
+  // Conservative pre-Tap-1 empty-space gate (skips Tap 1 fetch outside shell/jet/ring)
+  let maxAsym = max(1.0 + dipoleAsym + 0.07, 0.55);
+  let nearShellApprox = (uMorph <= (1.44 + 0.165 * sc.rtTurb) * maxAsym);
+  if (!nearJet && !nearRing && !nearShellApprox) {
+    return vs;
+  }
+
   // Tap 1: Macro domain warp & large-scale dipole asymmetry
   let qBase = pBase - advShift * 0.45;
   let n1 = textureSampleLevel(uVolumeNoise, sVolume, qBase, 0.0);
@@ -299,15 +333,23 @@ fn evalVolumeSample(
             + (n1.r - 0.5) * (0.24 * sc.rtTurb)
             + (n1.g - 0.5) * (0.09 * sc.rtTurb);
 
-  let nearJet = (sc.jetPower > 0.02)
-             && (absZNorm >= 0.08 && absZNorm <= 2.35)
-             && (rhoNorm <= 0.36 + 0.14 * absZNorm);
-  let nearRing = (sc.ringStrength > 0.02)
-              && (absZNorm <= 1.15)
-              && (rhoNorm >= 0.65 && rhoNorm <= 1.48);
   let nearShell = (uWarp <= 1.44);
 
   if (!nearJet && !nearRing && !nearShell) {
+    return vs;
+  }
+
+  // Gate Tap 2/3 & filament sculpting against hollow cavity and active zones
+  let fireballPhase = clamp(sc.wBreakout + 0.16 * sc.wYoung, 0.0, 1.0);
+  let inFireball = (fireballPhase > 1e-3 && uMorph < 1.05);
+  let pwnActive = (sc.wRemnant > 1e-3 && sc.pwnAgeScale > 1e-3 && u < 0.68);
+  let remPhase = clamp(sc.wRemnant + 0.42 * sc.wYoung, 0.0, 1.0);
+  let uShellMin = 0.68 - 0.46 / sc.invShellThick;
+  let inRemnantShell = nearShell && (remPhase > 1e-3) && (uWarp >= uShellMin || (sc.wCurtain > 1e-3 && uMorph >= 0.45));
+  let dustSurvive = 1.0 - 0.96 * sc.wBreakout;
+  let inDustBand = nearShell && (sc.dustAgeScale > 1e-5) && (dustSurvive > 1e-4) && (uWarp > 0.74 && uWarp < 1.38);
+
+  if (!inFireball && !nearJet && !nearRing && !pwnActive && !inRemnantShell && !inDustBand) {
     return vs;
   }
 
@@ -323,30 +365,37 @@ fn evalVolumeSample(
   let n3 = textureSampleLevel(uVolumeNoise, sVolume, qMicro, 0.0);
 
   // Coherent sweeping zero-isosurface ribbons + Musgrave ridges + Worley web seams + fine braids
-  let isoRibbon  = exp(-min(pow((n2.r - 0.50) * 16.5, 2.0), 25.0));
-  let isoMicro   = exp(-min(pow((n3.r - 0.50) * 12.5, 2.0), 25.0));
-  let ridgeTend  = pow(smoothstep(0.48, 0.90, n2.g), 2.5) * smoothstep(0.30, 0.90, n3.g);
-  let cellSeam   = pow(smoothstep(0.54, 0.90, 1.0 - n2.b), 2.5) * (0.38 + 0.62 * n3.a);
-  let fineBraids = exp(-min(pow((n3.g - 0.52) * 14.0, 2.0), 25.0)) * smoothstep(0.35, 0.85, n2.r);
+  // Only evaluate full filament sculpting when breakout ejecta or remnant shell needs it
+  var isoMicro : f32 = 0.0;
+  var filSharp : f32 = 0.0;
+  if ((inFireball && sc.wBreakout > 1e-3) || inRemnantShell) {
+    let dIso = (n2.r - 0.50) * 16.5;
+    let isoRibbon  = exp(-min(dIso * dIso, 25.0));
+    let dMicro = (n3.r - 0.50) * 12.5;
+    isoMicro       = exp(-min(dMicro * dMicro, 25.0));
+    let ridgeTend  = pow(smoothstep(0.48, 0.90, n2.g), 2.5) * smoothstep(0.30, 0.90, n3.g);
+    let cellSeam   = pow(smoothstep(0.54, 0.90, 1.0 - n2.b), 2.5) * (0.38 + 0.62 * n3.a);
+    let dBraid = (n3.g - 0.52) * 14.0;
+    let fineBraids = exp(-min(dBraid * dBraid, 25.0)) * smoothstep(0.35, 0.85, n2.r);
 
-  let filRaw = clamp(
-    0.78 * isoRibbon * (0.45 + 0.55 * n3.a)
-    + 0.95 * ridgeTend
-    + 0.65 * cellSeam
-    + 0.24 * isoMicro * n2.g
-    + 0.16 * fineBraids,
-    0.0,
-    1.30
-  );
-  let filSharp = pow(smoothstep(0.44, 0.92, filRaw), sc.filPow) * (0.50 + 0.90 * n3.a);
+    let filRaw = clamp(
+      0.78 * isoRibbon * (0.45 + 0.55 * n3.a)
+      + 0.95 * ridgeTend
+      + 0.65 * cellSeam
+      + 0.24 * isoMicro * n2.g
+      + 0.16 * fineBraids,
+      0.0,
+      1.30
+    );
+    filSharp = pow(smoothstep(0.44, 0.92, filRaw), sc.filPow) * (0.50 + 0.90 * n3.a);
+  }
 
   var totalEmit = vec3f(0.0);
   var gasDensity : f32 = 0.0;
   var fireballAbs : f32 = 0.0;
 
   // (A) Core-Collapse Fireball & Boiling Photosphere (Breakout + Early Young)
-  let fireballPhase = clamp(sc.wBreakout + 0.16 * sc.wYoung, 0.0, 1.0);
-  if (fireballPhase > 1e-3 && uMorph < 1.05) {
+  if (inFireball) {
     let coreR = mix(0.56, 0.30, sc.wYoung);
     let nBoil = textureSampleLevel(uVolumeNoise, sVolume, p * 0.92 - rHat * (sc.adv * 1.6) + (n1.rgb - vec3f(0.5)) * 0.42, 0.0);
     let boilEdge = coreR
@@ -389,17 +438,18 @@ fn evalVolumeSample(
   }
 
   // (B) Twin Relativistic Helical Bipolar Jets & Unclipped Mach Bow-Shock Caps
-  if (sc.jetPower > 0.02 && absZNorm >= 0.08 && absZNorm <= 2.30) {
+  if (nearJet && absZNorm <= 2.30) {
     let helPhase = absZNorm * 5.4 - sc.simTime * 2.5 * sc.expansionSpeed + select(PI, 0.0, zNorm >= 0.0);
     let jetCenterEq = (EQ_U * cos(helPhase) + EQ_V * sin(helPhase)) * (0.032 * sc.rShock * absZNorm);
     let rFromJet = length(pEq - jetCenterEq) * sc.invRShock;
 
-    let jetWidth = 0.024 + 0.048 * pow(absZNorm, 1.15);
+    let jetWidth = 0.024 + 0.048 * pow(max(absZNorm, 1e-5), 1.15);
     let jetCore = exp(-min((rFromJet * rFromJet) / max(jetWidth * jetWidth * 0.20, 1e-5), 32.0));
     let jetSheath = exp(-min((rFromJet * rFromJet) / max(jetWidth * jetWidth * 1.05, 1e-5), 32.0));
 
     let axialGate = smoothstep(0.08, 0.22, absZNorm) * (1.0 - smoothstep(1.30, 1.88, absZNorm));
-    let mhdPulse = 0.38 + 0.62 * pow(0.5 + 0.5 * sin(absZNorm * 14.0 - sc.simTime * 4.2 * sc.expansionSpeed + n2.r * 2.8), 2.2);
+    let mhdBase = max(0.5 + 0.5 * sin(absZNorm * 14.0 - sc.simTime * 4.2 * sc.expansionSpeed + n2.r * 2.8), 1e-5);
+    let mhdPulse = 0.38 + 0.62 * pow(mhdBase, 2.2);
     let jetStruct = smoothstep(0.24, 0.88, n2.g * 0.55 + n3.a * 0.45);
 
     let jetFade = mix(1.0, 0.72, sc.wRemnant * (1.0 - 0.55 * clamp(sc.pwnAgeScale, 0.0, 1.0)));
@@ -421,7 +471,7 @@ fn evalVolumeSample(
   }
 
   // (C) SN 1987A Clumpy Beaded Equatorial Circumstellar Ring & Polar Arcs
-  if (sc.ringStrength > 0.02 && absZNorm <= 1.15 && rhoNorm >= 0.62 && rhoNorm <= 1.48) {
+  if (nearRing) {
     let az = atan2(dot(pEq, EQ_V), dot(pEq, EQ_U));
     let ringWarp = (n1.r - 0.5) * 0.07 + (n2.g - 0.5) * 0.04;
     let dRho = rhoNorm - (1.12 + ringWarp);
@@ -431,7 +481,7 @@ fn evalVolumeSample(
 
     if (eqRing > 1e-4) {
       let clump = 0.20 + 0.85 * smoothstep(0.28, 0.86, n2.g * 0.6 + n3.a * 0.4);
-      let pearlWave = 0.5 + 0.5 * sin(az * 21.0 + n1.r * 2.4 - sc.simTime * 0.35 * sc.expansionSpeed);
+      let pearlWave = max(0.5 + 0.5 * sin(az * 21.0 + n1.r * 2.4 - sc.simTime * 0.35 * sc.expansionSpeed), 1e-5);
       let pearls = pow(pearlWave, 4.5);
       let hotPearl = exp(-min(ringTube2 / 0.00038, 32.0)) * pearls;
 
@@ -453,13 +503,15 @@ fn evalVolumeSample(
   }
 
   // (D) Hollow Pulsar Wind Nebula (PWN) — Synchrotron Torus & Delicate Wisps
-  if (sc.wRemnant > 1e-3 && sc.pwnAgeScale > 1e-3 && u < 0.68) {
+  if (pwnActive) {
     let pwnScale = sc.wRemnant * sc.pwnAgeScale;
 
     let torusRad = smoothstep(0.11, 0.18, rhoNorm) * (1.0 - smoothstep(0.38, 0.54, rhoNorm));
     let torusThin = exp(-min((zNorm * zNorm) / 0.00045, 30.0));
     let ripplePhase = rhoNorm * 28.0 - sc.simTime * 2.4 * sc.expansionSpeed + n2.r * 1.8;
-    let torusWisp = pow(0.5 + 0.5 * sin(ripplePhase), 5.0) * (0.20 + 0.80 * smoothstep(0.28, 0.86, n2.g * 0.55 + n3.g * 0.45));
+    let wispWave = max(0.5 + 0.5 * sin(ripplePhase), 0.0);
+    let wisp2 = wispWave * wispWave;
+    let torusWisp = (wisp2 * wisp2 * wispWave) * (0.20 + 0.80 * smoothstep(0.28, 0.86, n2.g * 0.55 + n3.g * 0.45));
     let torusVal = torusRad * torusThin * (1.25 * torusWisp) * pwnScale;
 
     let cavityShell = smoothstep(0.20, 0.30, u) * (1.0 - smoothstep(0.42, 0.58, u));
@@ -471,8 +523,7 @@ fn evalVolumeSample(
   }
 
   // (E) Remnant Filament Cage, Veil Shock Curtains & Forward X-Ray/Balmer Rim
-  let remPhase = clamp(sc.wRemnant + 0.42 * sc.wYoung, 0.0, 1.0);
-  if (remPhase > 1e-3) {
+  if (inRemnantShell) {
     let cageWeight = 1.0 - sc.wCurtain;
     let speciesMix = smoothstep(0.38, 0.66, n2.r);
 
@@ -522,8 +573,7 @@ fn evalVolumeSample(
   // (F) Sculpted Dark Bok Pillars & Photo-Evaporative Dust Rims (Zero Halo!)
   // Dust sublimates cleanly during Shock Breakout (wBreakout ~ 1).
   var sigmaDust : f32 = 0.0;
-  let dustSurvive = 1.0 - 0.96 * sc.wBreakout;
-  if (sc.dustAgeScale > 1e-5 && dustSurvive > 1e-4) {
+  if (inDustBand) {
     let dustBand = smoothstep(0.74, 0.96, uWarp) * (1.0 - smoothstep(1.16, 1.38, uWarp));
     if (dustBand > 1e-4) {
       let pillarField = (1.0 - n2.b) * 0.56 + n1.r * 0.44;
@@ -639,7 +689,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   let ringStrength = clamp(u.morphParams.z, 0.0, 2.5);
   let curtainWeight = clamp(u.morphParams.w, 0.0, 1.0);
 
-  let skyColor = sampleSkyBackground(rayDir, skyIntensity, skyMode, skyRot);
+  // Compute sky UV gradients in uniform control flow; defer sampling & micro-stars until transmittance > 0.005
+  let skyGrad = computeSkyGrad(rayDir, skyRot);
+  let wrenConsts = makeWrenningeConsts(hgAnisotropy);
 
   let bnCoord = vec2i(in.pos.xy) & vec2i(127);
   let bnRaw = textureLoad(uBlueNoise, bnCoord, 0);
@@ -704,11 +756,74 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     sc.ambientBounce = vec3f(0.014, 0.012, 0.018) * emissionGain;
   }
 
-  let rBound = rShock * (1.72 + 0.85 * clamp(jetPower, 0.0, 1.0));
+  // Dual-primitive tight clipping: shell sphere + oriented jet cylinder (eliminates ~80% empty bounding space)
+  let rShellBound = rShock * min(1.72, max(1.44, 1.28 * (1.0 + 0.28 * bipolarPower) + 0.10 * rtTurbulence));
   let bSphere = dot(camPos, rayDir);
   let tStar = -bSphere;
-  let cSphere = dot(camPos, camPos) - rBound * rBound;
-  let disc = bSphere * bSphere - cSphere;
+  let cSphere = dot(camPos, camPos) - rShellBound * rShellBound;
+  let discSph = bSphere * bSphere - cSphere;
+
+  var hitAny = false;
+  var tNear : f32 = 1e9;
+  var tFar : f32 = 0.0;
+  if (discSph > 0.0) {
+    let sqrtDisc = sqrt(discSph);
+    let sn = max(0.0, tStar - sqrtDisc);
+    let sf = tStar + sqrtDisc;
+    if (sf > sn) {
+      hitAny = true;
+      tNear = sn;
+      tFar = sf;
+    }
+  }
+
+  if (jetPower > 0.02) {
+    let rJetCyl = 0.60 * rShock;
+    let jetHalfLen = 2.35 * rShock;
+    let z0 = dot(camPos, JET_AXIS);
+    let dz = dot(rayDir, JET_AXIS);
+    let cPerp = camPos - JET_AXIS * z0;
+    let dPerp = rayDir - JET_AXIS * dz;
+    let aCyl = dot(dPerp, dPerp);
+    let bCyl = dot(cPerp, dPerp);
+    let cCyl = dot(cPerp, cPerp) - rJetCyl * rJetCyl;
+
+    var jNear : f32 = 0.0;
+    var jFar : f32 = 1e9;
+    var cylValid = false;
+    if (aCyl > 1e-6) {
+      let discCyl = bCyl * bCyl - aCyl * cCyl;
+      if (discCyl > 0.0) {
+        let sCyl = sqrt(discCyl);
+        jNear = max(0.0, (-bCyl - sCyl) / aCyl);
+        jFar = (-bCyl + sCyl) / aCyl;
+        cylValid = (jFar > jNear);
+      }
+    } else if (cCyl <= 0.0) {
+      cylValid = true;
+    }
+
+    if (cylValid) {
+      if (abs(dz) > 1e-6) {
+        let tz1 = (-jetHalfLen - z0) / dz;
+        let tz2 = (jetHalfLen - z0) / dz;
+        jNear = max(jNear, min(tz1, tz2));
+        jFar = min(jFar, max(tz1, tz2));
+      } else if (abs(z0) > jetHalfLen) {
+        cylValid = false;
+      }
+      if (cylValid && jFar > jNear) {
+        if (hitAny) {
+          tNear = min(tNear, jNear);
+          tFar = max(tFar, jFar);
+        } else {
+          hitAny = true;
+          tNear = jNear;
+          tFar = jFar;
+        }
+      }
+    }
+  }
 
   var radiance = vec3f(0.0);
   var transmittance : f32 = 1.0;
@@ -719,134 +834,126 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
   var probeTempSum : f32 = 0.0;
   var probeCoreTrans : f32 = 1.0;
 
-  if (disc > 0.0) {
-    let sqrtDisc = sqrt(disc);
-    let tNear = max(0.0, tStar - sqrtDisc);
-    let tFar = tStar + sqrtDisc;
-
-    if (tFar > tNear) {
-      var nSteps : i32 = select(108, 140, isProgressive);
-      if (quality <= 0) {
-        nSteps = select(72, 96, isProgressive);
-      } else if (quality >= 2) {
-        nSteps = select(144, 176, isProgressive);
-      }
-
-      let marchSpan = tFar - tNear;
-      let ds = marchSpan / f32(nSteps);
-      var starTransmittance : f32 = 1.0;
-      var tCur : f32 = tNear;
-
-      for (var step: i32 = 0; step < 220; step++) {
-        if (tCur >= tFar - 1e-5) { break; }
-
-        let rCur = length(camPos + rayDir * tCur);
-        let uCur = rCur * sc.invRShock;
-        let inShellBand = (uCur >= 0.65 && uCur <= 1.38);
-        let dsStep = min(ds * select(1.45, 0.52, inShellBand), tFar - tCur);
-
-        let t = tCur + bn.x * dsStep;
-        let p = camPos + rayDir * t;
-
-        let r2 = dot(p, p);
-        let r = sqrt(r2);
-        let u = r * sc.invRShock;
-
-        let prevTrans = transmittance;
-        if (r <= rBound) {
-          let rHat = select(vec3f(0.0, 1.0, 0.0), p / max(r, 1e-5), r > 1e-5);
-          let pBase = p * sc.qBaseScale;
-          let advShift = rHat * sc.adv;
-          let dipoleAsym = 0.08 * (rHat.x * rHat.y - 0.55 * rHat.z);
-
-          let vs = evalVolumeSample(p, u, rHat, pBase, advShift, dipoleAsym, sc);
-          var stepSource = vs.emission;
-
-          if (vs.sigmaScat > 1e-4) {
-            var directScatter = vec3f(0.0);
-            var rimLight : f32 = 0.0;
-            if (starLuminosity > 1e-3) {
-              let pNorm = p * sc.invRShock;
-              let pLut = select(pNorm, pNorm * (1.48 / max(u, 1e-5)), u > 1.48);
-              let lutUvw = clamp(pLut * (0.5 / 1.50) + vec3f(0.5), vec3f(0.005), vec3f(0.995));
-              let lutSample = textureSampleLevel(uRemnantLut, sRemnantClamp, lutUvw, 0.0);
-              let shadowGate = smoothstep(0.08, 0.20, r) * smoothstep(0.24, 0.38, u);
-              let tauShadow = max(lutSample.b, 0.0) * shadowGate;
-              let shadowTrans = mix(1.0, clamp(lutSample.a, 0.0, 1.0), shadowGate);
-
-              let cosTheta = dot(rHat, -rayDir);
-              let wrenninge = evalWrenningeMultiScatter(tauShadow, cosTheta, hgAnisotropy);
-              let invDist2 = 1.0 / (r2 + 0.25);
-              directScatter = starLightTint * (starLuminosity * 6.5 * invDist2 * wrenninge);
-
-              if (vs.sigmaDust > 0.05) {
-                let thermalRim = mix(0.85, 1.25, clamp(lutSample.g, 0.0, 1.0));
-                rimLight = pow(shadowTrans, 1.35)
-                         * smoothstep(0.10, 0.88, vs.sigmaDust)
-                         * starLuminosity * invDist2 * 3.8 * thermalRim;
-              }
-            }
-
-            stepSource += vs.sigmaScat * vs.scatterAlbedo * (directScatter + sc.ambientBounce);
-            if (rimLight > 1e-4) {
-              let irBoost = select(0.72, 1.50, paletteMode == 2);
-              stepSource += sc.cIrDust * (rimLight * irBoost);
-            }
-          }
-
-          let sigmaT = max(vs.sigmaExt, 0.0);
-          if (sigmaT > 1e-4 || dot(stepSource, stepSource) > 1e-10) {
-            let tau = min(sigmaT * dsStep, 40.0);
-            let stepT = exp(-tau);
-            var stepRad : vec3f;
-            if (sigmaT > 1e-4) {
-              stepRad = stepSource * ((1.0 - stepT) / max(sigmaT, 1e-5));
-            } else {
-              stepRad = stepSource * dsStep;
-            }
-            radiance += transmittance * stepRad;
-            transmittance *= stepT;
-            probeTau += tau;
-            probePeakDens = max(probePeakDens, sigmaT);
-            let wP = transmittance * (1.0 - stepT + dot(stepRad, vec3f(0.1)));
-            probeWeight += wP;
-            probePosSum += p * wP;
-            probeTempSum += centralTempK * clamp(1.0 - 0.6 * u, 0.08, 1.0) * wP;
-          }
-        }
-
-        let tNext = tCur + dsStep;
-        if (tStar > tNear) {
-          if (tNext <= tStar) {
-            starTransmittance = transmittance;
-          } else if (tCur < tStar) {
-            let frac = clamp((tStar - tCur) / max(dsStep, 1e-5), 0.0, 1.0);
-            starTransmittance = mix(prevTrans, transmittance, frac);
-          }
-        }
-        tCur = tNext;
-
-        if (transmittance < 0.005) {
-          break;
-        }
-      }
-
-      probeCoreTrans = starTransmittance;
-      radiance += starTransmittance * evalCentralCore(
-        camPos, tStar, starLuminosity, centralStarCol, sc.wBreakout, sc.wRemnant
-      );
-    } else {
-      radiance += evalCentralCore(
-        camPos, tStar, starLuminosity, centralStarCol, sc.wBreakout, sc.wRemnant
-      );
+  if (hitAny && tFar > tNear) {
+    var nSteps : i32 = select(108, 140, isProgressive);
+    if (quality <= 0) {
+      nSteps = select(72, 96, isProgressive);
+    } else if (quality >= 2) {
+      nSteps = select(144, 176, isProgressive);
     }
+
+    let marchSpan = tFar - tNear;
+    let ds = marchSpan / f32(nSteps);
+    var starTransmittance : f32 = 1.0;
+    var tCur : f32 = tNear;
+
+    for (var step: i32 = 0; step < 220; step++) {
+      if (tCur >= tFar - 1e-5) { break; }
+
+      let rCur = length(camPos + rayDir * tCur);
+      let uCur = rCur * sc.invRShock;
+      let inShellBand = (uCur >= 0.65 && uCur <= 1.38);
+      let dsStep = min(ds * select(1.45, 0.52, inShellBand), tFar - tCur);
+
+      let t = tCur + bn.x * dsStep;
+      let p = camPos + rayDir * t;
+
+      let r2 = dot(p, p);
+      let r = sqrt(r2);
+      let u = r * sc.invRShock;
+
+      let prevTrans = transmittance;
+      {
+        let rHat = select(vec3f(0.0, 1.0, 0.0), p / max(r, 1e-5), r > 1e-5);
+        let pBase = p * sc.qBaseScale;
+        let advShift = rHat * sc.adv;
+        let dipoleAsym = 0.08 * (rHat.x * rHat.y - 0.55 * rHat.z);
+
+        let vs = evalVolumeSample(p, u, rHat, pBase, advShift, dipoleAsym, sc);
+        var stepSource = vs.emission;
+
+        if (vs.sigmaScat > 1e-4) {
+          var directScatter = vec3f(0.0);
+          var rimLight : f32 = 0.0;
+          if (starLuminosity > 1e-3) {
+            let pNorm = p * sc.invRShock;
+            let pLut = select(pNorm, pNorm * (1.48 / max(u, 1e-5)), u > 1.48);
+            let lutUvw = clamp(pLut * (0.5 / 1.50) + vec3f(0.5), vec3f(0.005), vec3f(0.995));
+            let lutSample = textureSampleLevel(uRemnantLut, sRemnantClamp, lutUvw, 0.0);
+            let shadowGate = smoothstep(0.08, 0.20, r) * smoothstep(0.24, 0.38, u);
+            let tauShadow = max(lutSample.b, 0.0) * shadowGate;
+            let shadowTrans = mix(1.0, clamp(lutSample.a, 0.0, 1.0), shadowGate);
+
+            let cosTheta = dot(rHat, -rayDir);
+            let wrenninge = evalWrenningeMultiScatter(tauShadow, cosTheta, wrenConsts);
+            let invDist2 = 1.0 / (r2 + 0.25);
+            directScatter = starLightTint * (starLuminosity * 6.5 * invDist2 * wrenninge);
+
+            if (vs.sigmaDust > 0.05) {
+              let thermalRim = mix(0.85, 1.25, clamp(lutSample.g, 0.0, 1.0));
+              rimLight = pow(shadowTrans, 1.35)
+                       * smoothstep(0.10, 0.88, vs.sigmaDust)
+                       * starLuminosity * invDist2 * 3.8 * thermalRim;
+            }
+          }
+
+          stepSource += vs.sigmaScat * vs.scatterAlbedo * (directScatter + sc.ambientBounce);
+          if (rimLight > 1e-4) {
+            let irBoost = select(0.72, 1.50, paletteMode == 2);
+            stepSource += sc.cIrDust * (rimLight * irBoost);
+          }
+        }
+
+        let sigmaT = max(vs.sigmaExt, 0.0);
+        if (sigmaT > 1e-4 || dot(stepSource, stepSource) > 1e-10) {
+          let tau = min(sigmaT * dsStep, 40.0);
+          let stepT = exp(-tau);
+          var stepRad : vec3f;
+          if (sigmaT > 1e-4) {
+            stepRad = stepSource * ((1.0 - stepT) / max(sigmaT, 1e-5));
+          } else {
+            stepRad = stepSource * dsStep;
+          }
+          radiance += transmittance * stepRad;
+          transmittance *= stepT;
+          probeTau += tau;
+          probePeakDens = max(probePeakDens, sigmaT);
+          let wP = transmittance * (1.0 - stepT + dot(stepRad, vec3f(0.1)));
+          probeWeight += wP;
+          probePosSum += p * wP;
+          probeTempSum += centralTempK * clamp(1.0 - 0.6 * u, 0.08, 1.0) * wP;
+        }
+      }
+
+      let tNext = tCur + dsStep;
+      if (tStar > tNear) {
+        if (tNext <= tStar) {
+          starTransmittance = transmittance;
+        } else if (tCur < tStar) {
+          let frac = clamp((tStar - tCur) / max(dsStep, 1e-5), 0.0, 1.0);
+          starTransmittance = mix(prevTrans, transmittance, frac);
+        }
+      }
+      tCur = tNext;
+
+      if (transmittance < 0.005) {
+        break;
+      }
+    }
+
+    probeCoreTrans = starTransmittance;
+    radiance += starTransmittance * evalCentralCore(
+      camPos, tStar, starLuminosity, centralStarCol, sc.wBreakout, sc.wRemnant
+    );
   } else {
     radiance += evalCentralCore(
       camPos, tStar, starLuminosity, centralStarCol, sc.wBreakout, sc.wRemnant
     );
   }
 
-  radiance += transmittance * skyColor;
+  if (transmittance > 0.005) {
+    radiance += transmittance * sampleSkyBackground(skyGrad, skyIntensity, skyMode);
+  }
 
   if (uProbeReq.z > 0.5 &&
       abs(floor(in.pos.x) - uProbeReq.x) < 0.5 &&

@@ -522,6 +522,29 @@ console.log('\n=== 4. Syntax, WGSL 176-Byte UBO, Uniformity & Asset Contracts ==
     'Phase 14 3D magnetosphere LUT, PWN particle splatting, and cursor probe contracts verified'
   );
 
+  // Regression guard: segNeedsPwn must use dynamic pwnOuterBound/rPwnIn bounds (not hardcoded 77.44/6.5025)
+  // so the PWN termination shock ring rTs is never clipped across any preset, and pulsar_pwn.wgsl avoids pow(neg, 2.0)
+  const pwnDynamicBoundsOk =
+    wgslSrc.includes('minR2 < pwnOuterBound * pwnOuterBound') &&
+    wgslSrc.includes('maxR2 > rPwnIn * rPwnIn') &&
+    !wgslSrc.includes('77.44') &&
+    !wgslSrc.includes('6.5025') &&
+    !/pow\s*\(\s*\(\s*r\s*-\s*rTs\s*\)/.test(pwnWgsl.PULSAR_PWN_WGSL);
+  let pwnRingUnclippedAllPresets = true;
+  for (const preset of PRESETS) {
+    const tel = computePulsarTelemetry({ ...createInitialState(), ...preset.params });
+    const rTs = Math.max(tel.rLightCylVis, 3.0) * 1.18;
+    const rPwnIn = rTs * 0.78;
+    const pwnOuter = Math.max(9.5, rTs * 2.08) * 0.94;
+    if (!(rPwnIn < rTs && rTs < pwnOuter)) {
+      pwnRingUnclippedAllPresets = false;
+    }
+  }
+  assert(
+    pwnDynamicBoundsOk && pwnRingUnclippedAllPresets,
+    'PWN segNeedsPwn uses dynamic pwnOuterBound/rPwnIn covering rTs across all 6 presets and pulsar_pwn avoids pow(neg, 2.0)'
+  );
+
   // Zero stale blackhole / supernova debug handles in pulsar-sim
   const allSrcTexts = jsFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n') + '\n' + htmlSrc;
   const hasStaleHandles =

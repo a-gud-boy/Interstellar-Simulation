@@ -186,22 +186,6 @@ export class Renderer extends BaseWebGPURenderer {
     await this._calibrateQueueBackpressure();
 
     this._rebuildSupernovaBindGroup();
-    {
-      const initEnc = device.createCommandEncoder({ label: 'init-remnant-lut-bake' });
-      this._ensureRemnantLutBaked(initEnc, {
-        shockAge: 0.002,
-        rtTurbulence: 1.45,
-        dustOpacity: 0.45,
-        bokDensity: 0.35,
-        shellThickness: 0.92,
-        emissionGain: 1.15,
-        bipolarPower: 0.45,
-        curtainWeight: 0.0,
-        filamentContrast: 1.45,
-        expansionSpeed: 1.25,
-      }, 0.0);
-      device.queue.submit([initEnc.finish()]);
-    }
     this.resize(1.0);
   }
 
@@ -351,11 +335,10 @@ export class Renderer extends BaseWebGPURenderer {
     const shellThickness = Number.isFinite(state?.shellThickness) ? Math.max(0.3, Math.min(2.5, state.shellThickness)) : 0.95;
     const emissionGain = Number.isFinite(state?.emissionGain) ? Math.max(state.emissionGain, 0.0) : 1.20;
     const bipolarPower = Number.isFinite(state?.bipolarPower) ? Math.max(0.0, Math.min(2.5, state.bipolarPower)) : 0.95;
-    const curtainWeight = Number.isFinite(state?.curtainWeight) ? Math.max(0.0, Math.min(1.0, state.curtainWeight)) : 0.0;
-    const filamentContrast = Number.isFinite(state?.filamentContrast) ? Math.max(state.filamentContrast, 0.1) : 1.15;
     const expansionSpeed = Number.isFinite(state?.expansionSpeed) ? Math.max(state.expansionSpeed, 0.0) : 1.00;
     const adv = (Number.isFinite(simTime) ? simTime : 0.0) * expansionSpeed * 0.028;
 
+    // Exclude unread curtainWeight & filamentContrast from bake signature; relax adv threshold to 0.025
     const sig = [
       shockAgeNorm,
       rShock,
@@ -365,20 +348,18 @@ export class Renderer extends BaseWebGPURenderer {
       shellThickness,
       emissionGain,
       bipolarPower,
-      curtainWeight,
-      filamentContrast,
       adv,
     ];
 
     let changed = !this._prevRemnantBakeSig;
     if (!changed) {
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 8; i++) {
         if (Math.abs(sig[i] - this._prevRemnantBakeSig[i]) > 1e-4) {
           changed = true;
           break;
         }
       }
-      if (!changed && Math.abs(sig[10] - this._prevRemnantBakeSig[10]) > 0.006) {
+      if (!changed && Math.abs(sig[8] - this._prevRemnantBakeSig[8]) > 0.025) {
         changed = true;
       }
     }
@@ -395,8 +376,8 @@ export class Renderer extends BaseWebGPURenderer {
     bf[6] = shellThickness;
     bf[7] = emissionGain;
     bf[8] = bipolarPower;
-    bf[9] = curtainWeight;
-    bf[10] = filamentContrast;
+    bf[9] = 0.0;
+    bf[10] = 0.0;
     bf[11] = adv;
     bf[12] = REMNANT_LUT_HALF_EXTENT_NORM;
     bf[13] = 0.0;
