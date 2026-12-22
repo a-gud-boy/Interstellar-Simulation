@@ -196,6 +196,32 @@ async function main() {
       true
     );
 
+    // Snapshot initial above-the-fold homepage network weight before scrolling lazy cards
+    trackHomepageNetwork = false;
+    const homepageReqList = Array.from(homepageRequests.values());
+    const homepageTotalBytes = homepageReqList.reduce((acc, r) => acc + (r.encodedBytes || 0), 0);
+    const homepageSkyRequests = homepageReqList.filter((r) => r.url.includes('milkyway_4k.jpg')).length;
+    const serverSkyRequestsOnHome = getSkyRequestCount();
+
+    console.log(
+      `Homepage payload: ${(homepageTotalBytes / 1024).toFixed(1)} KB across ${homepageReqList.length} requests (skyRequests=${serverSkyRequestsOnHome}, idleRaf=${idleAudit.idleRafCount})`
+    );
+
+    // Scroll catalog cards into view so loading="lazy" preview images trigger and decode cleanly
+    await evalJS(`(async () => {
+      const imgs = Array.from(document.querySelectorAll('#catalog-grid img'));
+      for (const img of imgs) {
+        img.scrollIntoView({ behavior: 'instant', block: 'center' });
+        await new Promise((r) => requestAnimationFrame(() => r()));
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    })()`, true);
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('img')).every((i) => i.complete && i.naturalWidth > 0)`,
+      8000,
+      100
+    );
+
     const loadStats = await evalJS(`(() => {
       const cards = Array.from(document.querySelectorAll('#catalog-grid .sim-card'));
       const railTabs = Array.from(document.querySelectorAll('#hero-stage-rail .stage-rail-tab'));
@@ -217,17 +243,6 @@ async function main() {
         innerWidth: window.innerWidth,
       };
     })()`);
-
-    // Snapshot homepage network weight before navigating to simulators
-    trackHomepageNetwork = false;
-    const homepageReqList = Array.from(homepageRequests.values());
-    const homepageTotalBytes = homepageReqList.reduce((acc, r) => acc + (r.encodedBytes || 0), 0);
-    const homepageSkyRequests = homepageReqList.filter((r) => r.url.includes('milkyway_4k.jpg')).length;
-    const serverSkyRequestsOnHome = getSkyRequestCount();
-
-    console.log(
-      `Homepage payload: ${(homepageTotalBytes / 1024).toFixed(1)} KB across ${homepageReqList.length} requests (skyRequests=${serverSkyRequestsOnHome}, idleRaf=${idleAudit.idleRafCount})`
-    );
 
     // =========================================================================
     // TEST 3: Interactive UX Flows
