@@ -700,13 +700,13 @@ fn live_js_rust_physics_and_preset_oracle_parity() {
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let rust_preset_files = [
-        ("blackhole", manifest_dir.join("src/sims/blackhole.rs")),
-        ("wormhole", manifest_dir.join("src/sims/wormhole.rs")),
-        ("binary", manifest_dir.join("src/sims/binary.rs")),
+        ("blackhole", manifest_dir.join("src/sims/blackhole/presets.rs")),
+        ("wormhole", manifest_dir.join("src/sims/wormhole/presets.rs")),
+        ("binary", manifest_dir.join("src/sims/binary/presets.rs")),
         ("warp", manifest_dir.join("src/sims/warp/presets.rs")),
         ("supernova", manifest_dir.join("src/sims/supernova/presets.rs")),
         ("pulsar", manifest_dir.join("src/sims/pulsar/presets.rs")),
-        ("starflight", manifest_dir.join("src/sims/starflight.rs")),
+        ("starflight", manifest_dir.join("src/sims/starflight/presets.rs")),
         ("lens-cluster", manifest_dir.join("src/sims/lens_cluster/presets.rs")),
         ("tde", manifest_dir.join("src/sims/tde/presets.rs")),
     ];
