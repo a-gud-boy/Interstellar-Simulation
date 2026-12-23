@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "0.1.6.1 beta";
+pub const APP_VERSION: &str = "0.1.6.2 beta";
 
 pub mod assets;
 pub mod recorder;

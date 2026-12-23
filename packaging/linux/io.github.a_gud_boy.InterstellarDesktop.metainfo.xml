@@ -24,9 +24,9 @@
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="0.1.6-beta.1" date="2026-12-23">
+    <release version="0.1.6-beta.2" date="2026-12-23">
       <description>
-        <p>Hotfix release for the Traversable Wormhole simulator across WebGPU and Native Rust desktop: eliminates exterior sky blurriness, curved petal-seam artifacts, and diagonal anisotropic streaking by using true wrapped 2x2 sky texture gradients, measuring actual gravitational deflection rather than flat-space polar sweep for winding/curvature and cursor-probe throat detection, and tightening the turning-point Newton tolerance.</p>
+        <p>Hotfix release for the Gargantua Black Hole simulator across WebGPU and Native Rust desktop: eliminates 8x8 pixelated tile blocks on the accretion disk caused by cs_refine downgrading disk detail relative to cs_primary, removes sub-sample and outer-radius detail cutoffs, and tightens volumetric disk stepping for smoother moving-camera frames.</p>
       </description>
     </release>
   </releases>

@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.6.2-beta] - 2026-12-23
+
+- **Gargantua Black Hole Adaptive-Tile Pixelation Hotfix (WebGPU + Native Rust `wgpu` Desktop)**:
+  - **Eliminated 8×8 Pixelated Disk Tile Blocks (`sims/blackhole/src/shaders/blackhole.wgsl`)**: Removed the `|| isRefine` detail downgrade in `traceBlackholeGeodesic()` so adaptive-refinement tiles (`cs_refine`) evaluate the exact same fine 3D turbulence and concentric ring shading as `cs_primary` instead of overwriting high-contrast disk tiles with brighter, low-detail 8×8 squares.
+  - **Removed Sub-Sample & Radial Detail Discontinuities**: Unified detail evaluation across jittered disk sub-samples (removing `s > 0 && quality < 2` and lowering the transmittance cutoff from `0.32` back to `0.08`), restricted 3D detail-texture skipping (`skipDetailTex`) to negligible vertical/radial weights (`absYNorm > 1.32 || radialEnv < 0.025`) while keeping `concentricLanes` continuous across the disk, and tightened volumetric disk stepping (`diskHStep` / `targetDs`) for smoother moving-camera frames.
+  - **Release Hygiene**: Regenerated `sims/blackhole/src/shaders/blackhole.wgsl.js`, bumped PWA service worker cache (`sw.js`) to `v11`, refreshed `desktop/Cargo.lock` and desktop packaging manifests (`AppImage`, `Flatpak`, `Homebrew`, `Winget`), and bumped web and desktop versions to `0.1.6.2 beta` (`desktop/Cargo.toml` `0.1.6-beta.2`).
+
 ## [v0.1.6.1-beta] - 2026-12-23
 
 - **Traversable Wormhole Sky Sharpness & Deflection Hotfix (WebGPU + Native Rust `wgpu` Desktop)**:
