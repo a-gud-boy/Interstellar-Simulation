@@ -475,9 +475,9 @@ fn evalDiskVolume(
     return outDisk;
   }
 
-  // Skip fine 3D detail lookup in optically-occluded, outer-edge, or corona-sheath samples
-  let skipDetail = lowDetail || absYNorm > 1.00 || radialEnv < 0.065 || r > rOuter * 0.76 || camDistFade < 0.45;
-  if (!skipDetail) {
+  // Skip fine 3D detail lookup only where vertical/radial weight is negligible (<2.5%)
+  let skipDetailTex = lowDetail || absYNorm > 1.32 || radialEnv < 0.025;
+  if (!skipDetailTex) {
     n = blendDiskDetailNoise(n, logR, phiU, yNorm);
   }
 
@@ -503,7 +503,7 @@ fn evalDiskVolume(
   let lbPow = laneBroad * sqrt(laneBroad);
   var laneFine = 0.5;
   var concentricLanes = 0.56 + 0.44 * laneBroad;
-  if (!skipDetail) {
+  if (!lowDetail) {
     let c2 = 1.0 - 2.0 * s1 * s1;
     laneFine = 0.5 + 0.5 * sin(rWarp * 48.0 - 0.60 * c2 + (n.z - 0.5) * 1.4);
     let microMod = clamp(n.w, 0.0, 1.0);
@@ -751,8 +751,7 @@ fn traceBlackholeGeodesic(
   res: vec2f,
   bnCoord: vec2i,
   jitterShift: f32,
-  writeProbe: bool,
-  isRefine: bool
+  writeProbe: bool
 ) -> BhTraceResult {
   let ndc = vec2f(
     (pixelCoord.x / res.x) * 2.0 - 1.0,
@@ -799,7 +798,7 @@ fn traceBlackholeGeodesic(
   let hasDisk = (u.camForward_diskDens.w > 0.001);
   let hasJet  = (u.jet_skyParams.x > 0.001);
   let trackPol = (u.modes_pad.w > 0);
-  let lowDetailBase = (quality <= 0) || isRefine;
+  let lowDetailBase = (quality <= 0);
   let rel = clamp(u.camPos_relMode.w, 0.0, 1.0);
   let log2RPeak = log2(max(u.rayConsts.w, 1e-4));
   let invDiskSpan = 1.0 / max(rOuter - rIsco, 1.0);
@@ -982,7 +981,7 @@ fn traceBlackholeGeodesic(
       let localH = diskScaleHeight(r, rIsco, invDiskSpan);
       cachedStepH = localH;
       if (absPosY < localH * 2.25) {
-        let diskHStep = max(localH * 1.40, 0.115) * qualScale;
+        let diskHStep = max(localH * 1.25, 0.100) * qualScale;
         let prox = smoothstep(localH * 2.25, localH * 0.85, absPosY);
         h = min(h, mix(h, diskHStep, prox));
       }
@@ -1059,7 +1058,7 @@ fn traceBlackholeGeodesic(
             beaming = (beaming / (1.0 + beaming * mix(0.055, 0.165, rel))) * mix(1.0, 0.92, rel);
 
             var nSub : i32 = 1;
-            let targetDs = max(hMid * 1.54, 0.130) * qualScale;
+            let targetDs = max(hMid * 1.20, 0.100) * qualScale;
             let forceCross = crossesPlane && segLen > hMid * 0.95;
             if (forceCross || segLen > targetDs) {
               nSub = clamp(i32(ceil(segLen / targetDs)), select(1, 2, forceCross), select(2, 3, quality >= 2));
@@ -1077,7 +1076,7 @@ fn traceBlackholeGeodesic(
                 sR = evalKerrR(sPos, a2);
                 sH = diskScaleHeight(sR, rIsco, invDiskSpan);
               }
-              let lowDet = lowDetailBase || (transmittance < 0.32) || (s > 0 && quality < 2);
+              let lowDet = lowDetailBase || (transmittance < 0.08);
 
               let dsamp = evalDiskVolume(sPos, sR, sH, gColor, beaming, rIsco, rOuter, rPlus, a, camDistFade, lowDet, log2RPeak);
               let emit = dsamp.emission;
@@ -1365,7 +1364,7 @@ fn cs_primary(
   if (inQuadBounds) {
     let pixelCoord = vec2f(clamped) + vec2f(0.5) + vec2f(u.jitter_fov_spin.x, -u.jitter_fov_spin.y);
     let bnCoord = vec2i(clamped) & vec2i(127);
-    tr = traceBlackholeGeodesic(pixelCoord, clamped, res, bnCoord, 0.0, inBounds, false);
+    tr = traceBlackholeGeodesic(pixelCoord, clamped, res, bnCoord, 0.0, inBounds);
     uvSelf = equirectUv(tr.rotSkyDir);
     sQuadDir[lIdx] = vec4f(tr.rotSkyDir, select(0.0, 1.0, tr.escaped));
     sQuadUv[lIdx] = uvSelf;
@@ -1464,7 +1463,7 @@ fn cs_refine(
     var tr: BhTraceResult;
     var uvSelf = vec2f(0.5);
     if (inQuadBounds) {
-      tr = traceBlackholeGeodesic(baseCoord + subOff, clamped, res, bnCoord, f32(s) * invSamples, false, true);
+      tr = traceBlackholeGeodesic(baseCoord + subOff, clamped, res, bnCoord, f32(s) * invSamples, false);
       uvSelf = equirectUv(tr.rotSkyDir);
       sQuadDir[lIdx] = vec4f(tr.rotSkyDir, select(0.0, 1.0, tr.escaped));
       sQuadUv[lIdx] = uvSelf;
