@@ -856,8 +856,8 @@ impl LensClusterSim {
         }
 
         let need_field_bake = lens_params_changed || cam_basis_changed;
-        let need_caustics =
-            lens_params_changed || (self.show_caustics != 0 && (need_field_bake || self.caustics_dirty));
+        let need_caustics = lens_params_changed
+            || (self.show_caustics != 0 && (need_field_bake || self.caustics_dirty));
 
         if !need_field_bake && !need_caustics {
             return;

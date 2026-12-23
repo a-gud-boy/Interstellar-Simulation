@@ -195,13 +195,7 @@ impl CinemaRecorder {
     }
 
     /// Enqueues a completed readback buffer for parallel fast PNG encoding at `frame_{:04}.png`.
-    pub fn push_numbered_frame(
-        &self,
-        frame_number: u32,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    ) {
+    pub fn push_numbered_frame(&self, frame_number: u32, width: u32, height: u32, rgba: Vec<u8>) {
         let path = self
             .output_dir
             .join(format!("frame_{:04}.png", frame_number));
@@ -267,14 +261,14 @@ mod tests {
 
     #[test]
     fn recorder_parallel_fast_png_writes_exact_rgba_and_reuses_buffers() {
-        let tmp_base = std::env::temp_dir().join(format!(
-            "interstellar_rec_test_{}",
-            std::process::id()
-        ));
+        let tmp_base =
+            std::env::temp_dir().join(format!("interstellar_rec_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_base);
         let mut rec =
             CinemaRecorder::start(&tmp_base, "testsim", RecorderMode::Live, 15, 2).unwrap();
-        let pixels = vec![12u8, 34, 56, 255, 200, 150, 100, 255, 0, 0, 0, 255, 255, 255, 255, 255];
+        let pixels = vec![
+            12u8, 34, 56, 255, 200, 150, 100, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ];
         for _ in 0..4 {
             let mut buf = rec.take_buffer(pixels.len());
             buf.copy_from_slice(&pixels);

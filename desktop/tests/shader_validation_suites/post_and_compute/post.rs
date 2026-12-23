@@ -215,9 +215,25 @@ fn validate_compute_bloom_and_anamorphic_pipeline() {
         1.0,
     );
     // Verify production targets omit unnecessary COPY_SRC on bloom/anamorphic intermediates
-    assert!(!post.bloom_up_rts[0].texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
-    assert!(!post.ana_rt_b.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
-    assert!(post.composite_rt.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
+    assert!(
+        !post.bloom_up_rts[0]
+            .texture
+            .usage()
+            .contains(wgpu::TextureUsages::COPY_SRC)
+    );
+    assert!(
+        !post
+            .ana_rt_b
+            .texture
+            .usage()
+            .contains(wgpu::TextureUsages::COPY_SRC)
+    );
+    assert!(
+        post.composite_rt
+            .texture
+            .usage()
+            .contains(wgpu::TextureUsages::COPY_SRC)
+    );
     post.set_debug_readback(&device, &queue, true);
 
     // Deterministic 128x128 Rgba16Float input with a 4x4 center impulse at rgb = 10.0 (f16 0x4900)

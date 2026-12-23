@@ -208,10 +208,7 @@ pub struct PersistentPipelineCache {
 }
 
 impl PersistentPipelineCache {
-    pub fn load_or_create(
-        device: &wgpu::Device,
-        adapter_info: &wgpu::AdapterInfo,
-    ) -> Option<Self> {
+    pub fn load_or_create(device: &wgpu::Device, adapter_info: &wgpu::AdapterInfo) -> Option<Self> {
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return None;
         }

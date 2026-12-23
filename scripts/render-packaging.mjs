@@ -95,9 +95,9 @@ function renderMetainfoXml(version) {
     <binary>interstellar-desktop</binary>
   </provides>
   <releases>
-    <release version="${version}" date="2026-12-08">
+    <release version="${version}" date="2026-12-23">
       <description>
-        <p>Full WebGPU and Native Rust desktop parity, verification, and modular architecture release: cross-engine physics and visual parity fixes across all nine relativistic simulators (44.7–50.8 dB PSNR / 0.988–0.998 SSIM), live 59-metric and 54-preset JS-to-Rust physics oracle, Linux AppImage/Flatpak sandbox icon guards and offline Flatpak cargo sources (354 crates), Windows DXC bundling, shared BaseWebGPURenderer and modularized CSS/SimAppShell/Rust subsystems.</p>
+        <p>Major GPU/CPU performance, physics fidelity, desktop architecture, and deduplication release across all nine relativistic simulators: 2×–4× Kerr Black Hole raymarching with exact Walker–Penrose polarization, 36×–43× Lens Cluster CPU speedup and 60%+ higher GPU FPS, analytic Alcubierre/Natário/Lentz warp derivatives, exact Carlson R_F wormhole geodesics, workgroup-accelerated Starflight/TDE/shared compute passes, async triple-buffered PNG recorder, pre-baked desktop LUTs and persistent PipelineCache, -9.2% release binary size, and verified 9/9 WebGPU-to-Desktop visual parity (43.1–50.7 dB PSNR / 0.988–0.998 SSIM).</p>
       </description>
     </release>
   </releases>

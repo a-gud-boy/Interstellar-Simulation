@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.6.0-beta] - 2026-12-23
+
+- **Major Performance, Relativistic Physics, Native Desktop, Deduplication & Verification Upgrade (WebGPU + Native Rust `wgpu` Desktop)**:
+  - **Per-Simulator GPU/CPU Speedups & Physics Fidelity (All 9 Engines)**:
+    - **`sims/blackhole`**: Overhauled Kerr–Schild raymarching and volumetric disk sampling (`2.0×–3.9×` GPU FPS gain across all 6 presets; Gargantua `58.7 → 152.4 FPS`, Miller's `15.9 → 62.5 FPS` at `1440×810`), replaced approximate polarization with exact Kerr **Walker–Penrose** parallel transport (`max |Δκ| = 1.27e-9`), and freed 13 VGPRs via workgroup-cached probe scratch.
+    - **`sims/lens-cluster`**: Accelerated `computeLensTelemetry()` by **`35.8×–43.0×`** (`52.15 → 1.21 ms` at 64 subhalos, `154.95 → 4.33 ms` at 256 subhalos) while fixing high-subhalo mass normalization, eliminated redundant orbit rebakes (`232 → 7–11` bakes, lifting Firefox FPS `+62%` to `~150 FPS` and Chrome to `169 FPS`).
+    - **`sims/wormhole`**: Replaced iterative throat integrals with exact Carlson `R_F` (`< 9e-7` rad) + 8-point Gauss–Legendre quadrature, reduced flagged adaptive tiles **`3.05×`** (`10.1% → 3.3%`), and hoisted trigonometric sky shading.
+    - **`sims/warp`**: Replaced 32 finite-difference 3D texture fetches per step with exact analytic `f, f', f''` for Alcubierre/Natário/Lentz metrics, reconciled Twin bubble origins, fixed the `T₀₀` flat-core hole, and added non-blocking desktop `AtomicU8` energy-reduction readbacks (`95.5 → 157.0 FPS` Chrome).
+    - **`sims/starflight`**: Added workgroup atomic compaction (`128×` fewer global atomics) and early flux culling for the 65,536-star catalog, pre-baked `icrsToSkyFrame` into `star_catalog.bin`, added smooth 3-tier relativistic wrap and hollow-cylinder Ring Gate culling (`2.7×–5.7×` Firefox FPS gain).
+    - **`sims/tde`**: Replaced 6.29M `atomicStore` clears with `clearBuffer`, switched `tde_splat.wgsl` to 1-tap scatter (`8×` fewer atomics), cut reset passes `22 → 6`, fixed `maxSlabY` & jet early-out, and synchronized physical Kerr `precessRadVis` precession across Web and Desktop.
+    - **`sims/supernova` & `sims/pulsar`**: Fixed all four WGSL `pow(neg, 2.0)` undefined-behavior sites and Crab/Magnetar `minR2 < 77.44` shock-ring clipping (with regression tests), skipped `51.7%` / `56–84%` empty bake voxels, added dual shell+jet clipping, and gated PWN compute passes with analytic corona fallbacks.
+    - **`sims/binary`**: Guarded `initFluidState`, removed slider/2.5PN 28-pass fluid reset hitches, added exact 3D tangential + radial GW gradient (`maxErr = 1.82e-13`), and wired live Doppler probe `gApprox`.
+  - **Shared Shaders, Web Engine & Liquid Glass HUD**:
+    - Optimized `shared/shaders/noise_bake.wgsl` (zero `%` modulo ops, `var<workgroup> sLattice` cutting coarse Worley hashes **`108×`**, `56%` fewer `pcg3d` calls), `post_bloom_prefilter` (`4×` fewer threads), hardware-bilinear `post_bloom_upsample`, 256-wide `post_anamorphic`, and `2×2`-strided `post_histogram`.
+    - Collapsed `shared/ui/liquidGlass.js` SVG displacement filter chains from `11 → 1` primitive, eliminated `2×` buffer copies in `buildStoreZipBlob`, and added lazy loading for below-the-fold homepage catalog previews (`258.1 KB` initial payload).
+  - **Native Rust `wgpu` Desktop Performance, VRAM & Modularity**:
+    - Added triple-buffered async `CinemaRecorder` with parallel fast-PNG worker encoding, compile-time pre-baked blackbody (`4 KB`) & blue-noise (`64 KB`) LUTs (`include_bytes!`), persistent `PipelineCache` across 33+ pipelines, lazy `cinema_accum_buf` & idle `drag_cache` VRAM release, and a unified 128-slot `GpuPassProfiler` wired onto compute simulator passes.
+    - Pruned unused `wgpu` GL/EGL/WGL features (`−1.92 MB` / `−9.24%` release binary to `18.8 MB`, 0 warnings), completed per-sim `{mod,physics,presets}.rs` splits for `blackhole`, `wormhole`, `binary`, and `starflight`, rolled out `control_keys` across all 9 sims, and split `desktop/tests/shader_validation_suites/post_and_compute.rs` into focused submodules.
+  - **Codebase Deduplication, Oracles, CI & Hooks**:
+    - Removed **`−9,005` net LOC** via shared `shared/ui/controlsHudBuilder.js`, `shared/engine/BaseCamera.js` orbit/input primitives, and `shared/testing/browserQaRunner.mjs` across all 9 simulators.
+    - Expanded `desktop/tests/physics_parity.rs` to verify all **1,494** JS↔Rust preset & camera fields (strictly failing in CI if `node` is absent), parallelized `scripts/run-tests.mjs --physics` (`3.57s → 1.20s`, **`2.97×`** faster), removed duplicate `main`-push macOS CI runs, fixed `shared/engine/` and `--lib` verification hooks, and verified `9/9` Chrome X11 QA (`226/226`), `9/9` Firefox Wayland NVIDIA QA (`114/114`), and `9/9` WebGPU ↔ Desktop parity (`43.05–50.74 dB` PSNR, `0.9875–0.9980` SSIM).
+  - Bumped PWA service worker cache (`sw.js`) to `v9`, refreshed `desktop/Cargo.lock`, packaging manifests, and Flatpak cargo sources, and bumped web and desktop versions to `0.1.6.0 beta` (`desktop/Cargo.toml` `0.1.6-beta.0`).
+
 ## [v0.1.5.3-beta] - 2026-12-08
 
 - **Cross-Engine Parity, Desktop Safety, Oracles, Packaging & Architecture Modularization (WebGPU + Native Rust `wgpu` Desktop)**:

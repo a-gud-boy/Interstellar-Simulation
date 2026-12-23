@@ -229,7 +229,11 @@ impl CursorProbe {
                 return;
             }
             self.uploaded_enabled = false;
-            queue.write_buffer(&self.req_buf, 0, bytemuck::bytes_of(&CursorProbeReq::default()));
+            queue.write_buffer(
+                &self.req_buf,
+                0,
+                bytemuck::bytes_of(&CursorProbeReq::default()),
+            );
             return;
         }
         let w = width.max(1) as i32;

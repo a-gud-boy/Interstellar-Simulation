@@ -665,7 +665,10 @@ fn live_js_rust_physics_and_preset_oracle_parity() {
                     val_str.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                 {
                     for (i, part) in inner.split(',').enumerate() {
-                        let cleaned = part.trim().trim_end_matches("_f32").trim_end_matches("_f64");
+                        let cleaned = part
+                            .trim()
+                            .trim_end_matches("_f32")
+                            .trim_end_matches("_f64");
                         if let Ok(num) = cleaned.parse::<f64>() {
                             cur_fields.insert(format!("{key}[{i}]"), num);
                         }
@@ -687,27 +690,48 @@ fn live_js_rust_physics_and_preset_oracle_parity() {
             brace_depth = brace_depth + opens - closes;
             if brace_depth == 0 && closes > 0 {
                 if let Some(id) = cur_id.take() {
-                    out.insert((sim.to_string(), index, id), std::mem::take(&mut cur_fields));
+                    out.insert(
+                        (sim.to_string(), index, id),
+                        std::mem::take(&mut cur_fields),
+                    );
                     index += 1;
                 } else {
                     cur_fields.clear();
                 }
             }
         }
-        assert_eq!(index, 6, "expected 6 parsed Rust presets for {sim}, got {index}");
+        assert_eq!(
+            index, 6,
+            "expected 6 parsed Rust presets for {sim}, got {index}"
+        );
         out
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let rust_preset_files = [
-        ("blackhole", manifest_dir.join("src/sims/blackhole/presets.rs")),
-        ("wormhole", manifest_dir.join("src/sims/wormhole/presets.rs")),
+        (
+            "blackhole",
+            manifest_dir.join("src/sims/blackhole/presets.rs"),
+        ),
+        (
+            "wormhole",
+            manifest_dir.join("src/sims/wormhole/presets.rs"),
+        ),
         ("binary", manifest_dir.join("src/sims/binary/presets.rs")),
         ("warp", manifest_dir.join("src/sims/warp/presets.rs")),
-        ("supernova", manifest_dir.join("src/sims/supernova/presets.rs")),
+        (
+            "supernova",
+            manifest_dir.join("src/sims/supernova/presets.rs"),
+        ),
         ("pulsar", manifest_dir.join("src/sims/pulsar/presets.rs")),
-        ("starflight", manifest_dir.join("src/sims/starflight/presets.rs")),
-        ("lens-cluster", manifest_dir.join("src/sims/lens_cluster/presets.rs")),
+        (
+            "starflight",
+            manifest_dir.join("src/sims/starflight/presets.rs"),
+        ),
+        (
+            "lens-cluster",
+            manifest_dir.join("src/sims/lens_cluster/presets.rs"),
+        ),
         ("tde", manifest_dir.join("src/sims/tde/presets.rs")),
     ];
 

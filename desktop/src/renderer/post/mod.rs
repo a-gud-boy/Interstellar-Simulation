@@ -921,7 +921,12 @@ impl PostPipeline {
     /// Enables or disables `COPY_SRC` on intermediate HDR bloom/anamorphic targets
     /// (disabled by default in production to save memory bandwidth & compression metadata;
     /// enabled explicitly by GPU validation tests that read back intermediate HDR passes).
-    pub fn set_debug_readback(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enabled: bool) {
+    pub fn set_debug_readback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enabled: bool,
+    ) {
         if self.debug_readback == enabled {
             return;
         }

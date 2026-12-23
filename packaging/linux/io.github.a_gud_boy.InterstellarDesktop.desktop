@@ -10,4 +10,4 @@ Categories=Science;Astronomy;Physics;Education;
 Keywords=relativity;black-hole;astrophysics;wgpu;raytracing;simulation;
 StartupNotify=true
 StartupWMClass=io.github.a_gud_boy.InterstellarDesktop
-X-AppImage-Version=0.1.5-beta.3
+X-AppImage-Version=0.1.6-beta.0

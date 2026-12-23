@@ -172,9 +172,7 @@ impl GpuPassProfiler {
         &mut self,
         category: PassCategory,
     ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        if self.query_set.is_none() {
-            return None;
-        }
+        self.query_set.as_ref()?;
         let (begin_idx, end_idx) = self.allocate_slot_pair(category)?;
         let qs = self.query_set.as_ref()?;
         Some(wgpu::RenderPassTimestampWrites {
@@ -188,9 +186,7 @@ impl GpuPassProfiler {
         &mut self,
         category: PassCategory,
     ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        if self.query_set.is_none() {
-            return None;
-        }
+        self.query_set.as_ref()?;
         let (begin_idx, end_idx) = self.allocate_slot_pair(category)?;
         let qs = self.query_set.as_ref()?;
         Some(wgpu::ComputePassTimestampWrites {
