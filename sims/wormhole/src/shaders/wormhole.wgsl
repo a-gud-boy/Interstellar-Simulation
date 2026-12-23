@@ -224,7 +224,7 @@ fn findDnegTurningL(b: f32, rho: f32, a: f32, M: f32) -> f32 {
   for (var iter: i32 = 0; iter < 6; iter++) {
     let mv = evalMetric(L, 0, rho, a, safeM);
     let err = mv.r - b;
-    if (abs(err) < 1e-5) {
+    if (abs(err) < 1e-7) {
       break;
     }
     L = max(a + 1e-5, L - err / max(mv.drdl, 1e-4));
@@ -593,7 +593,8 @@ fn traceWormholeGeodesic(
   if (r0 <= 1e-4) {
     r0 = evalMetricR(camL, metricType, rho, a, M);
   }
-  var pl = dot(d, n0);
+  let pl0 = dot(d, n0);
+  var pl = pl0;
   let t = d - pl * n0;
   let sinAlpha = length(t);
   let tHat = t / max(sinAlpha, 1e-7);
@@ -903,11 +904,16 @@ fn traceWormholeGeodesic(
   }
   let skyDir = normalize(rotateSkyDirTrig(dSky, trig));
 
+  let sameSide = (camL >= 0.0) == onSideA;
+  let plOut = select(-pl0, pl0, camL >= 0.0);
+  let psiFlat = acos(clamp(plOut, -1.0, 1.0));
+  let psiDefl = select(psiFinal, max(psiFinal - psiFlat, 0.0), sameSide && absCamL > 1e-4);
+
   let bRel = abs(b - rho) / max(rho, 0.25);
   let photonRingHint = exp(-bRel * bRel * 18.0);
   let curvScaleEnd = select(rho, max(M, 0.35), metricType == 0);
   let throatNear = 1.0 - smoothstep(a + curvScaleEnd * 0.5, a + curvScaleEnd * 3.5, minAbsL);
-  let windingHint = smoothstep(2.0, 4.2, psi);
+  let windingHint = smoothstep(1.2, 3.2, psiDefl);
   let trappedHint = select(0.0, 1.0, !escaped);
   let curvHint = clamp(
     max(max(photonRingHint * throatNear, windingHint * throatNear), trappedHint),
@@ -922,7 +928,7 @@ fn traceWormholeGeodesic(
   resOut.onSideA = onSideA;
   resOut.escaped = escaped;
   resOut.curvHint = curvHint;
-  resOut.winding = psi * INV_TAU;
+  resOut.winding = psiDefl * INV_TAU;
   resOut.impactB = b;
   resOut.minAbsL = minAbsL;
   return resOut;
@@ -961,25 +967,18 @@ fn shadeWormholeSky(
 ) -> vec3f {
   var dUVdx = uvDiffWrap(uvX1, uvX0) * gradScale;
   var dUVdy = uvDiffWrap(uvY1, uvY0) * gradScale;
-
-  let edgeMask = sideEdge + select(1.0, 0.0, tr.escaped);
-  let ringFootprint = clamp(0.002 + 0.012 * max(tr.winding - 0.30, 0.0), 0.002, 0.065) * gradScale;
   var dirFw = length(abs(dirX1 - dirX0) + abs(dirY1 - dirY0)) * gradScale;
 
+  let edgeMask = sideEdge + select(1.0, 0.0, tr.escaped);
+
   if (edgeMask > 0.01) {
-    let fFoot = max(0.004 * gradScale, ringFootprint);
+    let fFoot = 0.002 * gradScale;
     dUVdx = vec2f(fFoot, 0.0);
     dUVdy = vec2f(0.0, fFoot);
-    dirFw = max(0.025 * gradScale, ringFootprint * 5.0);
+    dirFw = 0.012 * gradScale;
   } else {
-    if (tr.winding > 0.30) {
-      let minUv = vec2f(ringFootprint);
-      dUVdx = select(dUVdx, sign(dUVdx + vec2f(1e-6)) * ringFootprint, abs(dUVdx) < minUv);
-      dUVdy = select(dUVdy, sign(dUVdy + vec2f(1e-6)) * ringFootprint, abs(dUVdy) < minUv);
-      dirFw = max(dirFw, ringFootprint * 4.0);
-    }
-    dUVdx = clamp(dUVdx, vec2f(-0.065), vec2f(0.065));
-    dUVdy = clamp(dUVdy, vec2f(-0.065), vec2f(0.065));
+    dUVdx = clamp(dUVdx, vec2f(-0.045), vec2f(0.045));
+    dUVdy = clamp(dUVdy, vec2f(-0.045), vec2f(0.045));
   }
 
   let sampleUv = vec2f(uvSelf.x, clamp(uvSelf.y, 0.005, 0.995));
@@ -1069,7 +1068,7 @@ fn cs_primary(
     if (uProbeReq.z > 0.5 &&
         abs(f32(clamped.x) - floor(uProbeReq.x)) < 0.5 &&
         abs(f32(clamped.y) - floor(uProbeReq.y)) < 0.5) {
-      let hitCode = select(select(2.0, 1.0, tr.onSideA), 3.0, tr.winding > 0.45);
+      let hitCode = select(select(2.0, 1.0, tr.onSideA), 3.0, tr.winding > 0.35);
       uProbeOut.metrics0 = vec4f(tr.minAbsL, tr.impactB, tr.winding, select(0.0, 1.0, tr.onSideA));
       uProbeOut.metrics1 = vec4f(tr.curvHint, degrees(tr.winding * TAU), u.jitter_fov_camL.w, u.camRight_rho.w);
       uProbeOut.world_hit = vec4f(tr.skyDir, hitCode);
