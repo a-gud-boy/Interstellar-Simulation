@@ -24,6 +24,35 @@ permissions:
   contents: write
 
 jobs:
+  verify-linux:
+    name: Verify Linux (x86_64, ubuntu-latest Lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify packaging manifests match Cargo.toml version
+        run: node scripts/render-packaging.mjs --check
+
+      - name: Install Vulkan software ICD (Lavapipe) for headless wgpu validation
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Run deterministic lib, physics parity & WGSL shader validation tests
+        run: cargo test --manifest-path desktop/Cargo.toml --lib --test physics_parity --test shader_validation -- --test-threads=1
+
   build-linux:
     name: Build Linux (x86_64, ubuntu-22.04)
     runs-on: ubuntu-22.04
@@ -47,11 +76,11 @@ jobs:
       - name: Verify packaging manifests match Cargo.toml version
         run: node scripts/render-packaging.mjs --check
 
-      - name: Install Vulkan software ICD (Lavapipe) and AppImage runtime libs
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libfuse2
+      - name: Install AppImage runtime libs
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libfuse2
 
-      - name: Run deterministic lib, physics parity & WGSL shader validation tests
-        run: cargo test --manifest-path desktop/Cargo.toml --lib --test physics_parity --test shader_validation -- --test-threads=1
+      - name: Run deterministic lib & physics parity tests
+        run: cargo test --manifest-path desktop/Cargo.toml --lib --test physics_parity -- --test-threads=1
 
       - name: Build Linux release binary
         run: cargo build --release --manifest-path desktop/Cargo.toml
@@ -179,7 +208,7 @@ jobs:
   publish-release:
     name: Publish Unified GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows, build-macos]
+    needs: [verify-linux, build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform build artifacts
