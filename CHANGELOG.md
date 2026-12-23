@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.1.6.1-beta] - 2026-12-23
+
+- **Traversable Wormhole Sky Sharpness & Deflection Hotfix (WebGPU + Native Rust `wgpu` Desktop)**:
+  - **Eliminated Exterior Sky Blur, Petal Seams & Diagonal Anisotropic Streaks (`sims/wormhole/src/shaders/wormhole.wgsl`)**: Removed the synthetic component-wise `sign(dUV + 1e-6) * ringFootprint` gradient floor in `shadeWormholeSky()` that previously pushed exterior sky fetches to coarse MIP levels (`4–5`) and forced collinear diagonal filter footprints, replacing it with true wrapped 2×2 quad gradients clamped to `[-0.045, 0.045]` (matching `blackhole.wgsl`) and an isotropic fallback strictly on Universe A/B horizon seams.
+  - **True Gravitational Deflection Winding & Turning-Point Precision**: Subtracted the flat-space polar sweep `acos(clamp(plOut, -1.0, 1.0))` for same-side rays so `tr.winding`, adaptive-tile `curvHint`, and cursor-probe `THROAT RING` classification reflect genuine gravitational deflection instead of flat-space viewing angle, and tightened `findDnegTurningL()` Newton convergence from `1e-5` to `1e-7` to remove the subtle radial iteration step.
+  - **Release Hygiene**: Regenerated `sims/wormhole/src/shaders/wormhole.wgsl.js`, bumped PWA service worker cache (`sw.js`) to `v10`, refreshed `desktop/Cargo.lock` and desktop packaging manifests (`AppImage`, `Flatpak`, `Homebrew`, `Winget`), and bumped web and desktop versions to `0.1.6.1 beta` (`desktop/Cargo.toml` `0.1.6-beta.1`).
+
 ## [v0.1.6.0-beta] - 2026-12-23
 
 - **Major Performance, Relativistic Physics, Native Desktop, Deduplication & Verification Upgrade (WebGPU + Native Rust `wgpu` Desktop)**:
